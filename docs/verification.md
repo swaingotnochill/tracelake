@@ -96,6 +96,7 @@ catches that. That is the boundary, stated plainly.
 | `query::allows` (prune bounds) | PROVEN + PROPERTY | a pruned `ge`, `le`, or `eq` bound proves no value in the segment can satisfy it; a value inside the range is never pruned | `record_query.rs::verify` (Kani), `record_query/verification.rs` |
 | `compact::column_writer` | INTEGRATION | record and span columns round-trip through Parquet; missing values become nulls; JSON fields stay out of columns | `column_writer.rs` tests |
 | server read limits | INTEGRATION | a fast request succeeds, a slow request times out, the cap rejects the next request until one finishes, caps and rates are per tenant, an over-limit HTTP read or aggregate returns 429, and an over-rate ingest batch is rejected | `limits.rs` tests, server `over_limit_queries_are_rejected_with_429`, `the_ingest_rate_cap_rejects_the_next_batch` |
+| benchmark oracles | BENCHMARK | every search's result count must equal a corpus-derived oracle capped by the query limit; the aggregate must return the exact group count; each run writes a scorecard with dataset, store, commit, units, and competitor references | `tracelake-bench` smoke, scaled D1, and `--store env` runs |
 | compaction segment rewrite | INTEGRATION | a segment whose bloom names a tombstoned id is rewritten without it, an emptied segment is removed, old files are deleted, and fetch, search, record query, and aggregate results stay correct; the test asserts a smaller segment and an absent trace in the new pack | server `deletes_are_visible_in_every_read_path_after_compaction` |
 | delete tombstones and retention | INTEGRATION | a deleted trace and record are absent from fetch, structural search, text search, record query, and both aggregate endpoints after compaction; retention removes traces before a cutoff and keeps newer ones | server `deletes_are_visible_in_every_read_path_after_compaction`, `retention_deletes_traces_before_a_cutoff` |
 | `compact` watermark and hot-key deletion | INTEGRATION | the manifest records the last compacted key, a second compaction with no new data writes no segment and deletes nothing, and query and aggregate results hold each record once | `compactor.rs`, `record_compactor.rs`, server `repeat_compaction_writes_nothing_and_does_not_duplicate_results` |
@@ -171,10 +172,10 @@ non-blocking) on `tracelake-core`.
   filesystems fall back to an unconditional PUT, so one writer per local
   directory remains the supported topology. Tombstone collection assumes a
   deleted trace or record id is not reused.
-- Text search over the hot store builds an index per query. It is correct but
-  not benchmarked.
-- Aggregation accepts no filter yet. A filtered aggregate reads every column
-  file for the table.
+- The hot text index is cached with bounded deltas; the benchmark measures the
+  compacted text index, not hot-index build time.
+- A path-filtered span aggregate reads trace packs and builds a temporary
+  batch; only an unfiltered aggregate reads the segment column files.
 - The span and record Kani harnesses are the only decoder proofs; the
   DataFusion SQL generation and Parquet writing are INTEGRATION tier.
 - The record pack Kani harness (`record_pack.rs::verify`) exists and the

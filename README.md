@@ -332,7 +332,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 ### Benchmark and profile
 
 ```bash
-cargo run --release -p tracelake-bench
+cargo run --release -p tracelake-bench -- --dataset smoke
+cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
+cargo run --release -p tracelake-bench -- --dataset smoke --store env
 cargo build --profile profiling --bin tracelake-server
 cargo flamegraph --profile profiling --bin tracelake-server
 ```

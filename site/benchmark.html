@@ -115,6 +115,7 @@
 <p>Debug counters:</p>
 <ul><li>Hot rows scanned.</li><li>Compacted rows scanned.</li><li>Merge conflicts.</li><li>Visibility lag histogram.</li></ul>
 <h2 id="4-benchmark-datasets">4. Benchmark Datasets</h2>
+<p><code>tracelake-bench --dataset d1|d2|d3</code> implements these shapes (with <code>--traces</code>/<code>--spans</code>/<code>--payload</code> overrides for smaller machines). Every run writes a scorecard with the commit, exact dataset shape, store, per-phase result, oracle, and the SmithDB/Brainstore reference numbers.</p>
 <h3 id="d1-smoke-dataset">D1: Smoke Dataset</h3>
 <p>Purpose: fast local debugging.</p>
 <p>Shape:</p>

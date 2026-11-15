@@ -136,12 +136,65 @@ index returns four candidate trace ids and only those traces are range-read from
 the pack. This is a smoke run: 2,000 spans, one segment, no concurrency, and no
 cold object-store latency. It is not a production benchmark.
 
+## Production-shaped suite (2026-11-16)
+
+The harness now has named dataset presets, an exact oracle, an external-store
+mode, and a machine-readable scorecard.
+
+- `--dataset smoke` keeps the 200-trace smoke shape.
+- `--dataset d1` is 10K traces x 20 spans x 1 KiB payload (200K spans).
+- `--dataset d2` is 3.9M traces x 20 spans x 10 KiB payload (78M spans).
+- `--dataset d3` is 50M traces x 20 spans x 10 KiB payload (1B spans).
+- `--traces`, `--spans`, and `--payload` override a preset, so a laptop can run
+  a disclosed subset of D1 rather than claiming full-scale results.
+- `--store memory` (default) uses the in-memory object store; `--store env`
+  uses `TRACELAKE_STORE`, `TRACELAKE_BUCKET`, `TRACELAKE_ENDPOINT`,
+  `TRACELAKE_PREFIX`, and `TRACELAKE_DATA_DIR`, including MinIO through an S3
+  endpoint.
+- Every search compares its result count to an oracle computed from the
+  generated corpus; the aggregate checks its exact group count.
+- `--scorecard path.json` writes commit, dataset shape, store, every phase with
+  its unit and oracle, and the SmithDB/Brainstore reference numbers.
+
+Scaled D1 subset, release build, in-memory store:
+
+```text
+dataset: 1,000 traces x 10 spans = 10,000 spans, 1 KiB per payload field, ~26 MB
+oracle: 112 failed traces, 20 user-1 traces, 112 text matches, 1 aggregate group
+ingest: 64 ms (155k spans/s)
+compact: 518 ms (19.3k spans/s)
+fetch_hot: 43 us/trace
+fetch_cold_warm: 68 us/trace
+search_cold (status=error): 43.4 ms, 100 of 112 traces (query limit 100)
+search_concurrent (10 iterations, concurrency 4): p50 52.9 ms, p99 61.6 ms
+path_search_cold (attributes.user_id=user-1): 1.3 ms, 20 traces
+text_search_cold ("timeout"): 39.7 ms, 100 of 112 traces
+aggregate_spans (group by model, path-filtered): 7.0 ms, 1 group
+scorecard: target/benchmark-d1-scaled.json
+```
+
+The same smoke corpus against a local filesystem object store through
+`--store env` (`TRACELAKE_STORE=local`) completed every phase and wrote its own
+scorecard, which exercises the non-memory store path. A MinIO run uses the same
+`--store env` mode; start MinIO first, for example:
+
+```bash
+docker run -p 9000:9000 minio/minio server /data
+TRACELAKE_STORE=s3 TRACELAKE_BUCKET=tracelake TRACELAKE_ENDPOINT=http://127.0.0.1:9000 \
+  TRACELAKE_REGION=us-east-1 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
+  cargo run --release -p tracelake-bench -- --dataset smoke --store env
+```
+
+A live MinIO run is not recorded here because the Docker daemon was unavailable
+on the recording machine.
+
 ## Reproduce
 
 ```bash
-cargo run --release -p tracelake-bench
-cargo run --release -p tracelake-bench -- --traces 100 --spans 10 --payload 2048
+cargo run --release -p tracelake-bench -- --dataset smoke
+cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
+cargo run --release -p tracelake-bench -- --dataset smoke --store env
 ```
 
-The output states the dataset shape, the elapsed time, the rate, and a
-correctness count for each phase.
+The output states the dataset shape, the elapsed time, the rate, a correctness
+count derived from the corpus, and the scorecard path.

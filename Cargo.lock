@@ -4879,6 +4879,7 @@ dependencies = [
  "tracelake-core",
  "tracelake-ingest",
  "tracelake-query",
+ "tracelake-server",
 ]
 
 [[package]]

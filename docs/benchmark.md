@@ -220,6 +220,11 @@ Debug counters:
 
 ## 4. Benchmark Datasets
 
+`tracelake-bench --dataset d1|d2|d3` implements these shapes (with
+`--traces`/`--spans`/`--payload` overrides for smaller machines). Every run
+writes a scorecard with the commit, exact dataset shape, store, per-phase
+result, oracle, and the SmithDB/Brainstore reference numbers.
+
 ### D1: Smoke Dataset
 
 Purpose: fast local debugging.
