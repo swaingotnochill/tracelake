@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 /// Default longest a single read request may run.
@@ -14,6 +14,8 @@ pub const DEFAULT_TENANT_CONCURRENCY: usize = 16;
 pub struct Limits {
     pub query_timeout: Duration,
     pub max_concurrent_per_tenant: usize,
+    /// Read requests per second per tenant; zero disables the rate cap.
+    pub max_reads_per_second: u32,
 }
 
 impl Default for Limits {
@@ -21,6 +23,7 @@ impl Default for Limits {
         Self {
             query_timeout: DEFAULT_QUERY_TIMEOUT,
             max_concurrent_per_tenant: DEFAULT_TENANT_CONCURRENCY,
+            max_reads_per_second: 0,
         }
     }
 }
@@ -31,6 +34,14 @@ pub enum LimitError {
     Timeout,
     /// The tenant already has the maximum number of reads in flight.
     Busy,
+    /// The tenant exceeded its read rate.
+    RateLimited,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
 }
 
 /// Per-tenant concurrency and a timeout applied to read requests. One process
@@ -38,6 +49,7 @@ pub enum LimitError {
 pub struct TenantLimiter {
     limits: Limits,
     tenants: Mutex<HashMap<String, Arc<Semaphore>>>,
+    rates: Mutex<HashMap<String, RateBucket>>,
 }
 
 impl TenantLimiter {
@@ -45,6 +57,7 @@ impl TenantLimiter {
         Self {
             limits,
             tenants: Mutex::new(HashMap::new()),
+            rates: Mutex::new(HashMap::new()),
         }
     }
 
@@ -55,6 +68,9 @@ impl TenantLimiter {
     /// Runs one read request under the tenant's concurrency cap and the query
     /// timeout. The permit is released when this returns.
     pub async fn run<F: Future>(&self, tenant: &str, future: F) -> Result<F::Output, LimitError> {
+        if !self.take_token(tenant) {
+            return Err(LimitError::RateLimited);
+        }
         let semaphore = self.semaphore(tenant);
         let permit = semaphore
             .try_acquire_owned()
@@ -64,6 +80,33 @@ impl TenantLimiter {
         drop(permit);
 
         result.map_err(|_| LimitError::Timeout)
+    }
+
+    fn take_token(&self, tenant: &str) -> bool {
+        let rate = f64::from(self.limits.max_reads_per_second);
+        if rate <= 0.0 {
+            return true;
+        }
+
+        let now = Instant::now();
+        let mut rates = match self.rates.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let bucket = rates.entry(tenant.to_string()).or_insert(RateBucket {
+            tokens: rate,
+            last: now,
+        });
+        let elapsed = now.duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
+        bucket.last = now;
+
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 
     fn semaphore(&self, tenant: &str) -> Arc<Semaphore> {
@@ -88,7 +131,24 @@ mod tests {
         Arc::new(TenantLimiter::new(Limits {
             query_timeout: timeout,
             max_concurrent_per_tenant: permits,
+            max_reads_per_second: 0,
         }))
+    }
+
+    #[tokio::test]
+    async fn the_rate_cap_rejects_only_the_over_budget_tenant() {
+        let limiter = Arc::new(TenantLimiter::new(Limits {
+            query_timeout: Duration::from_secs(1),
+            max_concurrent_per_tenant: 4,
+            max_reads_per_second: 1,
+        }));
+
+        assert_eq!(limiter.run("tenant-a", async { 1 }).await, Ok(1));
+        assert_eq!(
+            limiter.run("tenant-a", async { 1 }).await,
+            Err(LimitError::RateLimited)
+        );
+        assert_eq!(limiter.run("tenant-b", async { 2 }).await, Ok(2));
     }
 
     #[tokio::test]

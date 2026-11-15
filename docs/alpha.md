@@ -58,8 +58,8 @@ is explicitly out of scope.
 | Compaction does not duplicate records | Yes | Watermark plus hot-key deletion; repeat-compaction test |
 | Deletes and retention exist | Yes | Tombstones mask compacted copies; delete and retention tests |
 | Deleted bytes are reclaimed | Yes | Compaction rewrites affected segments, drops deleted rows, removes empty segments, and deletes old files; the test asserts smaller files and an absent trace in the new pack |
-| Authentication exists | No | Loopback bind only |
-| Request-rate limiting exists | No | Concurrency and timeouts exist, a per-second rate cap does not |
+| Authentication exists | Optional bearer token | `TRACELAKE_API_TOKEN`, auth test; no RBAC |
+| Request-rate limiting exists | Read cap per tenant | `TRACELAKE_TENANT_RATE`, limiter test; ingest is not rate-capped |
 
 ## Required before the alpha tag
 
@@ -69,11 +69,12 @@ is explicitly out of scope.
 
 ## Operational notes
 
-- Read limits are set by `TRACELAKE_QUERY_TIMEOUT_MS` (default 30000) and
-  `TRACELAKE_TENANT_CONCURRENCY` (default 16). The cap is per process and per
-  tenant name. A request over the cap gets 429. A request past the timeout gets
-  504. The timeout wraps the database call; the permit is released when the call
-  returns, times out, or is cancelled.
+- Read limits are set by `TRACELAKE_QUERY_TIMEOUT_MS` (default 30000),
+  `TRACELAKE_TENANT_CONCURRENCY` (default 16), and `TRACELAKE_TENANT_RATE`
+  (default 0, disabled). The cap and rate are per process and per tenant name.
+  A request over the cap or rate gets 429. A request past the timeout gets 504.
+  The timeout wraps the database call; the permit is released when the call
+  returns, times out, or is cancelled. Ingest writes are not rate-capped.
 - S3 requests use path-style addressing when `TRACELAKE_ENDPOINT` is set, which
   is what MinIO, Moto, and similar servers expect.
 - `TRACELAKE_STORE` selects `local` (default), `s3`, or `gcs`.
@@ -144,7 +145,9 @@ is explicitly out of scope.
 - The server compacts on an interval by default, in addition to
   `POST /v1/compact`. Manifest publication is generation-fenced on stores with
   conditional PUT; local filesystems fall back to an unconditional PUT.
-- Bind to loopback or a private network. There is no authentication.
+- Authentication is optional. Set `TRACELAKE_API_TOKEN` to require
+  `Authorization: Bearer <token>` on every route. Without it, bind to loopback
+  or a private network. There is still no per-tenant authorization.
 
 ## Out of scope for alpha
 

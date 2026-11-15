@@ -5,8 +5,9 @@ milestone on 2026-10-31.
 
 ## Threat model
 
-The alpha runs as one process per deployment, on a private network, with no
-authentication. The operator trusts the network. The attacker controls the
+The alpha runs as one process per deployment. Authentication is an optional
+bearer token. Without `TRACELAKE_API_TOKEN`, the operator trusts the network.
+The attacker controls the
 things a client can send: span payloads, table schemas, record bodies, query
 filters, and eval logs. If the attacker can write to the object store, they
 control segment files too, so every parser must treat stored bytes as hostile.
@@ -22,7 +23,7 @@ multi-region replication.
 | High | The text index container names files. A crafted `.text` object could make the reader write outside its temporary directory. | Fixed |
 | Medium | Request bodies had no size limit, so one request could exhaust memory. | Fixed |
 | Medium | 500 responses returned internal error text, including object store paths. | Fixed |
-| Medium | No authentication. | Accepted for alpha, loopback bind |
+| Medium | No authentication. | Fixed as an optional bearer token; no RBAC or per-tenant authorization |
 | Medium | Read requests had no timeout or per-tenant cap, so one client could occupy a worker indefinitely. | Fixed: 30 s timeout, 16 concurrent reads per tenant, 429 and 504 responses |
 | High | A local `cargo audit` found 17 vulnerabilities in transitive dependencies, mostly in the TLS stack and the zstd bindings. | 12 fixed by `cargo update`; 5 remain and are recorded as explicit exceptions |
 | Medium | No delete, tombstone, or retention path. GDPR deletion is not supported. | Open, alpha blocker for regulated data |
@@ -100,8 +101,8 @@ knows that tenant's name, which is the same trust model as the rest of the alpha
 ## Post-alpha work
 
 - Authentication and per-tenant authorization.
-- Request-rate limits. Timeouts and a per-tenant concurrency cap exist; a
-  request-rate limit does not.
+- Ingest rate limits. Read timeouts, a per-tenant concurrency cap, and an
+  optional per-tenant read rate cap exist; ingest writes are not rate-capped.
 - Delete and retention with tombstones that survive compaction.
 - License checking. The audit job covers advisories, not licenses.
 - Encryption at rest is delegated to the object store, and should be stated in

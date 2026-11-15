@@ -28,8 +28,10 @@ async fn main() {
     let limits = Limits {
         query_timeout: Duration::from_millis(env_u64("TRACELAKE_QUERY_TIMEOUT_MS", 30_000)),
         max_concurrent_per_tenant: env_u64("TRACELAKE_TENANT_CONCURRENCY", 16) as usize,
+        max_reads_per_second: env_u64("TRACELAKE_TENANT_RATE", 0) as u32,
     };
-    let state = AppState::with_limits(db, store, &settings.segment_path(), limits);
+    let state = AppState::with_limits(db, store, &settings.segment_path(), limits)
+        .with_api_token(std::env::var("TRACELAKE_API_TOKEN").ok());
     let compact_interval_ms = env_u64("TRACELAKE_COMPACT_INTERVAL_MS", 30_000);
     if compact_interval_ms > 0 {
         let background = state.clone();

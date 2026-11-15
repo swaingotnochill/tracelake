@@ -94,8 +94,8 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **Path filters fall back for root, all, trace, and negated predicates.** The
   span path index cannot answer a whole-trace condition, so those segments are
   read from the pack and filtered exactly.
-- **No per-second request-rate limit.** A 30 s query timeout and a per-tenant
-  concurrency cap exist; a token bucket does not.
+- **Read rate limiting is opt-in.** `TRACELAKE_TENANT_RATE` caps reads per
+  tenant per second; ingest writes are not rate-capped.
 
 ## Path filter run (2026-11-15)
 

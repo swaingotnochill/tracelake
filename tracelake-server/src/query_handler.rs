@@ -204,6 +204,12 @@ pub(crate) fn limit_response(error: LimitError) -> (StatusCode, Json<ErrorBody>)
                 error: "too many concurrent queries for tenant".to_string(),
             }),
         ),
+        LimitError::RateLimited => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorBody {
+                error: "tenant read rate exceeded".to_string(),
+            }),
+        ),
     }
 }
 

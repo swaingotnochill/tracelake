@@ -6,6 +6,10 @@ pub mod query_handler;
 pub mod store;
 pub mod table_handler;
 
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::Response;
 use limits::{Limits, TenantLimiter};
 use slatedb::object_store::ObjectStore;
 use std::sync::Arc;
@@ -36,6 +40,7 @@ pub struct AppState {
     pub base_path: String,
     pub limits: Arc<TenantLimiter>,
     pub compact_lock: Arc<tokio::sync::Mutex<()>>,
+    api_token: Option<Arc<String>>,
 }
 
 impl AppState {
@@ -62,7 +67,14 @@ impl AppState {
             base_path: base_path.to_string(),
             limits: Arc::new(TenantLimiter::new(limits)),
             compact_lock: Arc::new(tokio::sync::Mutex::new(())),
+            api_token: None,
         }
+    }
+
+    /// Requires a bearer token on every route when configured.
+    pub fn with_api_token(mut self, token: Option<String>) -> Self {
+        self.api_token = token.filter(|token| !token.is_empty()).map(Arc::new);
+        self
     }
 
     /// Runs one compaction pass under the shared gate. Manual and background
@@ -91,8 +103,42 @@ impl AppState {
     }
 }
 
+async fn require_token(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let Some(expected) = &state.api_token else {
+        return Ok(next.run(request).await);
+    };
+    let provided = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+
+    match provided {
+        Some(token) if tokens_equal(token.as_bytes(), expected.as_bytes()) => {
+            Ok(next.run(request).await)
+        }
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
+fn tokens_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in left.iter().zip(right) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
 /// Builds the full API router.
 pub fn build_router(state: AppState) -> axum::Router {
+    let auth_state = state.clone();
     axum::Router::new()
         .route("/v1/spans", axum::routing::post(ingest_handler::post_spans))
         .route(
@@ -146,6 +192,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route("/v1/evals", axum::routing::post(table_handler::post_evals))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            require_token,
+        ))
         .with_state(state)
 }
 
@@ -510,6 +560,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bearer_token_is_required_when_configured() {
+        let state = test_state()
+            .await
+            .with_api_token(Some("secret".to_string()));
+        let app = build_router(state);
+
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-1/default/missing",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/v1/traces/tenantid-1/default/missing")
+            .header("authorization", "Bearer secret")
+            .body(Body::empty())
+            .expect("request should build");
+        let response = app.oneshot(request).await.expect("request should complete");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn invalid_span_is_rejected_with_400() {
         let app = build_router(test_state().await);
 
@@ -638,6 +714,7 @@ mod tests {
             test_state_with_limits(crate::limits::Limits {
                 query_timeout: std::time::Duration::from_secs(5),
                 max_concurrent_per_tenant: 0,
+                max_reads_per_second: 0,
             })
             .await,
         );
