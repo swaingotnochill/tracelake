@@ -1272,6 +1272,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn published_segments_record_their_storage_tier() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let db = TraceLakeDb::open_in_memory("/test-segment-tier")
+            .await
+            .expect("db should open");
+        db.put_spans(&[make_span("tenant-1", "default", "trace-1", "span-a", 1)])
+            .await
+            .expect("span should write");
+
+        let entries = Compactor::new(Arc::clone(&store), BASE_PATH)
+            .with_tier(tracelake_core::SegmentTier::Cold)
+            .compact(&db)
+            .await
+            .expect("compaction should succeed");
+        assert_eq!(entries[0].tier, tracelake_core::SegmentTier::Cold);
+
+        let manifest = read_manifest(&store, BASE_PATH, "tenant-1", "default")
+            .await
+            .expect("manifest should read")
+            .expect("manifest should exist");
+        assert_eq!(manifest.segments[0].tier, tracelake_core::SegmentTier::Cold);
+    }
+
+    #[tokio::test]
     async fn declared_text_paths_limit_the_segment_text_index() {
         use tracelake_core::{ExtractLimits, NamespaceSchema, extract_paths};
 
