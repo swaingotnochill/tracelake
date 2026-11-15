@@ -17,7 +17,7 @@ use tracelake_compact::{
     build_record_batch, build_span_batch, encode_parquet, read_record_manifest,
 };
 use tracelake_core::{
-    FieldType, NamespaceSchema, SegmentEntry, SegmentFileKind, Span, TableSchema,
+    FieldType, NamespaceSchema, PathType, SegmentEntry, SegmentFileKind, Span, TableSchema,
 };
 
 use crate::path_filter::PathFilter;
@@ -198,7 +198,15 @@ impl TraceLakeReader {
         namespace: &str,
         request: &AggregateRequest,
     ) -> Result<AggregateResult, QueryError> {
-        let columns = span_columns();
+        let path_schema = tracelake_compact::read_path_schema(
+            &self.store,
+            &self.base_path,
+            tenant_id,
+            namespace,
+            "spans",
+        )
+        .await?;
+        let columns = span_columns_with_schema(path_schema.as_ref());
         validate_request(request, &columns)?;
         if let Some(filter) = &request.filter {
             filter.validate()?;
@@ -214,14 +222,6 @@ impl TraceLakeReader {
         let hot_spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
 
         if let Some(filter) = &request.filter {
-            let path_schema = tracelake_compact::read_path_schema(
-                &self.store,
-                &self.base_path,
-                tenant_id,
-                namespace,
-                "spans",
-            )
-            .await?;
             let (spans, scanned, pruned) = self
                 .collect_filtered_spans(
                     manifest.as_ref(),
@@ -787,6 +787,36 @@ fn record_columns(schema: &TableSchema) -> BTreeMap<String, FieldType> {
         .collect()
 }
 
+fn span_columns_with_schema(schema: Option<&NamespaceSchema>) -> BTreeMap<String, FieldType> {
+    let mut columns = span_columns();
+    if let Some(schema) = schema {
+        for path in schema.paths.values() {
+            if !path.materialize
+                || !path.path.starts_with("attributes.")
+                || path.path.contains("[]")
+            {
+                continue;
+            }
+            let Some(field_type) = path_field_type(&path.field_type) else {
+                continue;
+            };
+            columns.insert(path.path.clone(), field_type);
+        }
+    }
+    columns
+}
+
+fn path_field_type(path_type: &PathType) -> Option<FieldType> {
+    match path_type {
+        PathType::Bool => Some(FieldType::Bool),
+        PathType::I64 => Some(FieldType::I64),
+        PathType::F64 => Some(FieldType::F64),
+        PathType::Timestamp => Some(FieldType::Timestamp),
+        PathType::String => Some(FieldType::String),
+        PathType::Json | PathType::Array(_) => None,
+    }
+}
+
 fn span_columns() -> BTreeMap<String, FieldType> {
     [
         ("trace_id", FieldType::String),
@@ -1104,6 +1134,86 @@ mod tests {
 
         assert_eq!(result.rows[0].get("count"), Some(&json!(1)));
         assert_eq!(result.rows[0].get("sum_score"), Some(&json!(5.0)));
+    }
+
+    #[tokio::test]
+    async fn a_materialized_path_can_be_grouped() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut schema = tracelake_core::NamespaceSchema::new("tenantid-1", "default", "spans");
+        schema
+            .declare(
+                "attributes.user_id",
+                &tracelake_core::PathDeclaration {
+                    field_type: Some(tracelake_core::PathType::String),
+                    materialize: Some(true),
+                    ..tracelake_core::PathDeclaration::default()
+                },
+            )
+            .expect("path declaration should succeed");
+        tracelake_compact::write_path_schema(&store, BASE_PATH, &schema)
+            .await
+            .expect("path schema should write");
+
+        let spans = [
+            span(
+                "trace-one",
+                "one-a",
+                json!({ "user_id": "u1" }),
+                "gpt-4o",
+                0.1,
+                1,
+            ),
+            span(
+                "trace-one",
+                "one-b",
+                json!({ "user_id": "u1" }),
+                "gpt-4o",
+                0.2,
+                2,
+            ),
+            span(
+                "trace-two",
+                "two-a",
+                json!({ "user_id": "u2" }),
+                "claude",
+                0.3,
+                3,
+            ),
+        ];
+        let source = TraceLakeDb::open_in_memory("/aggregate-materialized")
+            .await
+            .expect("source should open");
+        source.put_spans(&spans).await.expect("spans should write");
+        Compactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&source)
+            .await
+            .expect("compaction should succeed");
+
+        let cold = TraceLakeReader::new(
+            TraceLakeDb::open_in_memory("/aggregate-materialized-read")
+                .await
+                .expect("read db should open"),
+            store,
+            BASE_PATH,
+        );
+        let request = AggregateRequest {
+            group_by: vec!["attributes.user_id".to_string()],
+            metrics: vec![AggregateMetric::Count],
+            filter: None,
+            limit: 10,
+        };
+        let result = cold
+            .aggregate_spans("tenantid-1", "default", &request)
+            .await
+            .expect("materialized aggregate should succeed");
+
+        assert_eq!(result.rows.len(), 2);
+        let u1 = result
+            .rows
+            .iter()
+            .find(|row| row.get("attributes.user_id") == Some(&json!("u1")))
+            .expect("u1 row");
+        assert_eq!(u1.get("count"), Some(&json!(2)));
     }
 
     #[tokio::test]

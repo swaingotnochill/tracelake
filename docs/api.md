@@ -276,6 +276,10 @@ Declare a trace rollup with a `trace.*` path and a `rollup` source:
 The resulting value is available as `trace.max_score` in filters and
 `include_paths`.
 
+Set `"materialize": true` on an `attributes.*` path to write it as a Parquet
+column during compaction. A materialized path can be used in span aggregation
+`group_by` and metrics.
+
 The schema is descriptive and drives search filtering. `TraceSearch.filter`
 accepts the predicate tree documented under search, and `include_paths`
 returns selected values with each summary.

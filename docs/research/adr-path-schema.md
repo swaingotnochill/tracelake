@@ -29,8 +29,10 @@ summary. A declared `trace.*` path with a `root`, `max`, `min`, `sum`, or
 
 Phase 5 foundation is in span aggregation: `AggregateRequest.filter` uses the
 same predicate tree, hot spans are included, and filtered aggregation collects
-matching traces from the path index. Record aggregation includes hot records and
-still rejects path filters.
+matching traces from the path index. A declared `attributes.*` path with
+`materialize` is written into the Parquet columns and can be grouped or
+aggregated. Record aggregation includes hot records and still rejects path
+filters.
 
 Phase 6 foundation is a `text` path operator. It is an exact substring scan, not
 a path-aware Tantivy index; the existing `text_query` remains the indexed path.

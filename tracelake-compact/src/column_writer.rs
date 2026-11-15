@@ -3,8 +3,9 @@ use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use tracelake_core::{FieldType, Record, Span, TableSchema};
+use tracelake_core::{FieldType, PathColumn, PathIndex, Record, Span, TableSchema};
 
 use crate::compactor::CompactError;
 
@@ -27,6 +28,84 @@ pub fn record_schema(schema: &TableSchema) -> Arc<Schema> {
         .collect();
 
     Arc::new(Schema::new(fields))
+}
+
+/// Builds the fixed span columns and appends one nullable column for each
+/// declared materialized path that the path index can answer as a scalar.
+pub fn build_span_batch_with_paths(
+    spans: &[Span],
+    index: &PathIndex,
+    materialized: &BTreeSet<String>,
+) -> Result<RecordBatch, CompactError> {
+    let batch = build_span_batch(spans)?;
+    if materialized.is_empty() {
+        return Ok(batch);
+    }
+
+    let mut fields: Vec<Field> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.as_ref().clone())
+        .collect();
+    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+
+    for path in materialized {
+        let Some(entry) = index.entry(path) else {
+            continue;
+        };
+        let Some((field, column)) = path_column(spans.len(), entry) else {
+            continue;
+        };
+        fields.push(field);
+        columns.push(column);
+    }
+
+    if fields.len() == batch.num_columns() {
+        return Ok(batch);
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(Into::into)
+}
+
+fn path_column(length: usize, entry: &tracelake_core::PathEntry) -> Option<(Field, ArrayRef)> {
+    let field = |data_type| Field::new(&entry.path, data_type, true);
+    match &entry.column {
+        PathColumn::Presence(_) => None,
+        PathColumn::Bool(values) => {
+            let mut column = vec![None; length];
+            for (doc, value) in values {
+                column[*doc as usize] = Some(*value);
+            }
+            Some((
+                field(DataType::Boolean),
+                Arc::new(BooleanArray::from(column)),
+            ))
+        }
+        PathColumn::I64(values) | PathColumn::Timestamp(values) => {
+            let mut column = vec![None; length];
+            for (doc, value) in values {
+                column[*doc as usize] = Some(*value);
+            }
+            Some((field(DataType::Int64), Arc::new(Int64Array::from(column))))
+        }
+        PathColumn::F64(values) => {
+            let mut column = vec![None; length];
+            for (doc, value) in values {
+                column[*doc as usize] = Some(*value);
+            }
+            Some((
+                field(DataType::Float64),
+                Arc::new(Float64Array::from(column)),
+            ))
+        }
+        PathColumn::String(values) => {
+            let mut column = vec![None; length];
+            for (doc, value) in values {
+                column[*doc as usize] = Some(value.clone());
+            }
+            Some((field(DataType::Utf8), Arc::new(StringArray::from(column))))
+        }
+    }
 }
 
 pub fn build_record_batch(

@@ -73,6 +73,7 @@ catches that. That is the boundary, stated plainly.
 | path projection | INTEGRATION | `include_paths` returns deduplicated span values and derived trace values on the summary | `search.rs` projection test |
 | path declaration | INTEGRATION | `PUT .../schema` stores a declaration, a declared type survives observation as a conflict, and an invalid root is rejected | `path_schema_catalog.rs` tests, server e2e |
 | declared trace rollups | INTEGRATION | a `trace.*` rollup over a span source is computed in the trace view, filters by its value, and projects through `include_paths` | `path_filter.rs` rollup test |
+| materialized path aggregation | INTEGRATION | a declared `attributes.*` path with `materialize` is written into the segment columns and can be grouped by in span aggregation | `aggregate.rs` materialized test |
 | background compaction | INTEGRATION | manual and background compaction share one process-local gate | `AppState::compact_once`, server compaction tests |
 | manifest fencing | INTEGRATION | the first publish sets generation 1 and records the owner; a stale generation is rejected and the newer watermark remains | `manifest_writer.rs` tests |
 | bearer authentication | INTEGRATION | with `TRACELAKE_API_TOKEN` set, a request without the bearer token gets 401 and the matching token reaches the handler | server `bearer_token_is_required_when_configured` |

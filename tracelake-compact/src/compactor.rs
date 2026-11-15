@@ -3,7 +3,7 @@ use crate::manifest_writer::{publish_manifest, read_manifest};
 use crate::stats_writer::build_segment_stats;
 use slatedb::object_store::{ObjectStore, path::Path};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 use tracelake_core::{
@@ -468,18 +468,44 @@ impl Compactor {
             .iter()
             .flat_map(|trace| trace.spans.iter().cloned())
             .collect();
+        let path_index = tracelake_core::PathIndex::from_spans(&spans)?;
+        let materialized: BTreeSet<String> = crate::read_path_schema(
+            &self.store,
+            &self.base_path,
+            &group.tenant_id,
+            &group.namespace,
+            "spans",
+        )
+        .await?
+        .map(|schema| {
+            schema
+                .paths
+                .into_values()
+                .filter(|path| {
+                    path.materialize
+                        && path.path.starts_with("attributes.")
+                        && !path.path.contains("[]")
+                        && path.field_type.is_ordered()
+                })
+                .map(|path| path.path)
+                .collect()
+        })
+        .unwrap_or_default();
         let columns_file = self
             .put_file(
                 group,
                 segment_id,
                 SegmentFileKind::Columns,
-                crate::column_writer::encode_parquet(&crate::column_writer::build_span_batch(
-                    &spans,
-                )?)?,
+                crate::column_writer::encode_parquet(
+                    &crate::column_writer::build_span_batch_with_paths(
+                        &spans,
+                        &path_index,
+                        &materialized,
+                    )?,
+                )?,
             )
             .await?;
 
-        let path_index = tracelake_core::PathIndex::from_spans(&spans)?;
         let paths_file = self
             .put_file(
                 group,

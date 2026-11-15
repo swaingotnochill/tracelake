@@ -368,9 +368,10 @@ projection. Span aggregation includes hot spans and path filters, a `text` path
 operator scans exact values, record and span aggregation include hot data, the
 server compacts on an interval, manifest publications are generation-fenced on
 stores with conditional PUT, compaction passes are bounded, hot text search
-uses incremental deltas, and declared trace rollups are queryable. A
-read-only server mode supports additional serving processes; a path-aware text
-index and tiered storage remain. See
+uses incremental deltas, declared trace rollups are queryable, and declared
+paths can be materialized into aggregation columns. A read-only server mode
+supports additional serving processes; a path-aware text index and range reads
+for `.paths` remain. See
 [docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and

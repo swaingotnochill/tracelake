@@ -138,6 +138,8 @@ is explicitly out of scope.
 - Span aggregation accepts the same predicate tree and includes hot spans.
   Record aggregation includes hot records and still rejects a path filter. Both
   deduplicate a hot/compacted pair by primary key, with the hot row winning.
+  A declared `attributes.*` path with `materialize: true` is written as a
+  Parquet column and can be used in span aggregation `group_by` and metrics.
   `TraceSearch.include_paths` projects selected span or trace paths into each
   summary. A declared `trace.*` path with a `root`, `max`, `min`, `sum`, or
   `count` rollup is computed from its span source and is queryable and
