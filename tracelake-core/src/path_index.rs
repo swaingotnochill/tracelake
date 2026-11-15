@@ -20,6 +20,10 @@ use thiserror::Error;
 pub const PATH_INDEX_MAGIC: [u8; 8] = *b"TLPATH01";
 /// Format version. Bump when the byte layout changes.
 pub const PATH_INDEX_VERSION: u32 = 1;
+/// Magic bytes at the start of a path-index directory.
+pub const PATH_DIRECTORY_MAGIC: [u8; 8] = *b"TLPATHD1";
+/// Directory format version.
+pub const PATH_DIRECTORY_VERSION: u32 = 1;
 /// Most paths one segment indexes. Higher-cardinality segments keep the
 /// remaining paths in the pack and report `truncated`.
 pub const MAX_INDEXED_PATHS_PER_SEGMENT: usize = 512;
@@ -322,6 +326,118 @@ impl PathEntry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// One path's byte range inside a `.paths` object.
+pub struct PathDirectoryEntry {
+    pub path: String,
+    pub offset: u64,
+    pub len: u32,
+}
+
+/// Sidecar metadata that lets a reader fetch one path entry instead of
+/// decoding the whole `.paths` object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathDirectory {
+    pub doc_count: u32,
+    pub trace_count: u32,
+    pub trace_offset: u64,
+    pub trace_len: u32,
+    pub doc_trace_offset: u64,
+    pub entries: Vec<PathDirectoryEntry>,
+    pub truncated: bool,
+}
+
+impl PathDirectory {
+    /// Encodes the directory with a trailing CRC32.
+    pub fn encode(&self) -> Result<Vec<u8>, PathIndexError> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PATH_DIRECTORY_MAGIC);
+        put_u32(&mut out, PATH_DIRECTORY_VERSION);
+        out.push(u8::from(self.truncated));
+        put_u32(&mut out, self.doc_count);
+        put_u32(&mut out, self.trace_count);
+        out.extend_from_slice(&self.trace_offset.to_le_bytes());
+        put_u32(&mut out, self.trace_len);
+        out.extend_from_slice(&self.doc_trace_offset.to_le_bytes());
+        put_u32(
+            &mut out,
+            u32::try_from(self.entries.len()).map_err(|_| PathIndexError::TooManyPaths)?,
+        );
+        for entry in &self.entries {
+            put_str(&mut out, &entry.path)?;
+            out.extend_from_slice(&entry.offset.to_le_bytes());
+            put_u32(&mut out, entry.len);
+        }
+        let crc = checksum(&out);
+        put_u32(&mut out, crc);
+        Ok(out)
+    }
+
+    /// Decodes a directory.
+    pub fn decode(bytes: &[u8]) -> Result<Self, PathIndexError> {
+        if bytes.len() < 4 {
+            return Err(PathIndexError::Truncated);
+        }
+        let (payload, crc) = bytes.split_at(bytes.len() - 4);
+        let expected = u32::from_le_bytes(crc.try_into().map_err(|_| PathIndexError::Truncated)?);
+        let actual = checksum(payload);
+        if expected != actual {
+            return Err(PathIndexError::Checksum { expected, actual });
+        }
+
+        let mut reader = Reader::new(payload);
+        if reader.take(8)? != PATH_DIRECTORY_MAGIC {
+            return Err(PathIndexError::BadMagic);
+        }
+        let version = reader.u32()?;
+        if version != PATH_DIRECTORY_VERSION {
+            return Err(PathIndexError::UnsupportedVersion(version));
+        }
+        let truncated = reader.u8()? & 1 == 1;
+        let doc_count = reader.u32()?;
+        let trace_count = reader.u32()?;
+        let trace_offset = reader.u64()?;
+        let trace_len = reader.u32()?;
+        let doc_trace_offset = reader.u64()?;
+        let count = reader.u32()? as usize;
+        if count > MAX_DECODED_PATHS {
+            return Err(PathIndexError::TooManyPaths);
+        }
+        if count > reader.remaining() / 17 {
+            return Err(PathIndexError::Truncated);
+        }
+
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let path = reader.string()?;
+            Path::parse(&path)?;
+            entries.push(PathDirectoryEntry {
+                path,
+                offset: reader.u64()?,
+                len: reader.u32()?,
+            });
+        }
+        if reader.remaining() != 0 {
+            return Err(PathIndexError::TrailingBytes);
+        }
+
+        Ok(Self {
+            doc_count,
+            trace_count,
+            trace_offset,
+            trace_len,
+            doc_trace_offset,
+            entries,
+            truncated,
+        })
+    }
+
+    /// One path's directory entry.
+    pub fn entry(&self, path: &str) -> Option<&PathDirectoryEntry> {
+        self.entries.iter().find(|entry| entry.path == path)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 /// The path index for one segment.
 pub struct PathIndex {
     /// Unique trace ids, referenced by `doc_trace`.
@@ -395,6 +511,12 @@ impl PathIndex {
 
     /// Encodes the index; the last four bytes are a CRC32.
     pub fn encode(&self) -> Result<Vec<u8>, PathIndexError> {
+        Ok(self.encode_with_directory()?.0)
+    }
+
+    /// Encodes the index and a sidecar directory that records the byte range
+    /// of every path entry and of the trace/document mapping.
+    pub fn encode_with_directory(&self) -> Result<(Vec<u8>, PathDirectory), PathIndexError> {
         let doc_count =
             u32::try_from(self.doc_trace.len()).map_err(|_| PathIndexError::TooManyDocuments)?;
         let trace_count =
@@ -410,21 +532,93 @@ impl PathIndex {
         put_u32(&mut out, trace_count);
         put_u32(&mut out, path_count);
 
+        let trace_offset = out.len() as u64;
         for trace_id in &self.trace_ids {
             put_str(&mut out, trace_id)?;
         }
+        let trace_len = u32::try_from(out.len() - trace_offset as usize)
+            .map_err(|_| PathIndexError::TooManyValues)?;
+        let doc_trace_offset = out.len() as u64;
         for index in &self.doc_trace {
             put_u32(&mut out, *index);
         }
+
+        let mut directory_entries = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
+            let offset = out.len() as u64;
             put_str(&mut out, &entry.path)?;
             put_str(&mut out, &entry.field_type.name())?;
             encode_column(&mut out, &entry.column)?;
+            directory_entries.push(PathDirectoryEntry {
+                path: entry.path.clone(),
+                offset,
+                len: u32::try_from(out.len() - offset as usize)
+                    .map_err(|_| PathIndexError::TooManyValues)?,
+            });
         }
+
+        let directory = PathDirectory {
+            doc_count,
+            trace_count,
+            trace_offset,
+            trace_len,
+            doc_trace_offset,
+            entries: directory_entries,
+            truncated: self.truncated,
+        };
 
         let crc = checksum(&out);
         put_u32(&mut out, crc);
-        Ok(out)
+        Ok((out, directory))
+    }
+
+    /// Decodes one path entry from a byte range produced by
+    /// [`PathIndex::encode_with_directory`].
+    pub fn decode_entry(bytes: &[u8], doc_count: u32) -> Result<PathEntry, PathIndexError> {
+        let mut reader = Reader::new(bytes);
+        let path = reader.string()?;
+        Path::parse(&path)?;
+        let field_type = PathType::parse_name(&reader.string()?)?;
+        let column = decode_column(&mut reader, doc_count)?;
+        if reader.remaining() != 0 {
+            return Err(PathIndexError::TrailingBytes);
+        }
+        Ok(PathEntry {
+            path,
+            field_type,
+            column,
+        })
+    }
+
+    /// Decodes the trace dictionary and document-to-trace map from bytes.
+    pub fn decode_mapping(
+        trace_bytes: &[u8],
+        trace_count: u32,
+        doc_trace_bytes: &[u8],
+        doc_count: u32,
+    ) -> Result<(Vec<String>, Vec<u32>), PathIndexError> {
+        let mut trace_reader = Reader::new(trace_bytes);
+        let mut trace_ids = Vec::with_capacity(trace_count as usize);
+        for _ in 0..trace_count {
+            trace_ids.push(trace_reader.string()?);
+        }
+        if trace_reader.remaining() != 0 {
+            return Err(PathIndexError::TrailingBytes);
+        }
+
+        let mut doc_reader = Reader::new(doc_trace_bytes);
+        let mut doc_trace = Vec::with_capacity(doc_count as usize);
+        for _ in 0..doc_count {
+            let index = doc_reader.u32()?;
+            if index >= trace_count {
+                return Err(PathIndexError::BadTraceIndex { index, trace_count });
+            }
+            doc_trace.push(index);
+        }
+        if doc_reader.remaining() != 0 {
+            return Err(PathIndexError::TrailingBytes);
+        }
+        Ok((trace_ids, doc_trace))
     }
 
     /// Decodes an index. Arbitrary bytes are rejected, never trusted.
@@ -1105,6 +1299,36 @@ mod tests {
                 .stats()
                 .may_match(PathComparison::Eq, &PathScalar::String("x".to_string()))
         );
+    }
+
+    #[test]
+    fn a_directory_addresses_each_path_and_the_document_mapping() {
+        let index = index();
+        let (bytes, directory) = index.encode_with_directory().unwrap();
+        let decoded = PathDirectory::decode(&directory.encode().unwrap()).unwrap();
+        assert_eq!(decoded, directory);
+
+        for entry in &directory.entries {
+            let start = entry.offset as usize;
+            let end = start + entry.len as usize;
+            let path_entry =
+                PathIndex::decode_entry(&bytes[start..end], directory.doc_count).unwrap();
+            assert_eq!(&path_entry, index.entry(&entry.path).unwrap());
+        }
+
+        let trace_start = directory.trace_offset as usize;
+        let trace_end = trace_start + directory.trace_len as usize;
+        let doc_start = directory.doc_trace_offset as usize;
+        let doc_end = doc_start + directory.doc_count as usize * 4;
+        let (trace_ids, doc_trace) = PathIndex::decode_mapping(
+            &bytes[trace_start..trace_end],
+            directory.trace_count,
+            &bytes[doc_start..doc_end],
+            directory.doc_count,
+        )
+        .unwrap();
+        assert_eq!(trace_ids, index.trace_ids);
+        assert_eq!(doc_trace, index.doc_trace);
     }
 
     #[test]

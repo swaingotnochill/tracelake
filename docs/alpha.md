@@ -124,9 +124,12 @@ is explicitly out of scope.
   Paths are typed, and a changed type is kept as an epoch; an incompatible change
   becomes `json` and records a conflict. The schema is persisted only when its
   shape changes and is exposed at `GET /v1/namespaces/{tenant}/{namespace}/schema`.
-- Compaction writes `{segment}.paths` with path presence and typed scalar values.
-  The segment manifest carries per-path min/max bounds and a `paths_indexed` flag.
-  A path predicate can therefore prune a segment before its trace pack is read.
+- Compaction writes `{segment}.paths` with path presence and typed scalar values,
+  plus `{segment}.pathdir` recording the byte range of every path entry and of
+  the trace mapping. The segment manifest carries per-path min/max bounds and a
+  `paths_indexed` flag. A single span-scoped path predicate range-reads its own
+  entry, the trace dictionary, and the document map instead of decoding the
+  whole `.paths` object; composite and trace-scoped predicates still fall back.
   Old segments and truncated path indexes fall back to the pack.
 - `TraceSearch.filter` evaluates a predicate tree with `span`, `root`, `any`,
   `all`, and `trace` scopes. The path index supplies candidate trace ids; only
@@ -134,10 +137,12 @@ is explicitly out of scope.
   check. `trace` scope exposes root attributes plus status, span count, models,
   token and cost totals, duration, score bounds, and error counts.
 - `PathOperator::Text` matches query tokens case-insensitively. A single-token
-  predicate on an `attributes.*` path uses the segment JSON text index when the
-  path exists, so only candidate traces are read. Multi-token predicates and
-  other roots scan the exact span set. The `full_text_search` declaration flag
-  is still metadata; attribute paths are indexed by default.
+  predicate on an `attributes.*` path uses the segment JSON text index when that
+  path was indexed, so only candidate traces are read. Multi-token predicates
+  and other roots scan the exact span set. A namespace with a path schema
+  indexes only paths declared with `full_text_search: true`; a namespace
+  without a schema keeps indexing every attribute. Predicates on paths that
+  were not indexed fall back to the exact scan.
 - Span aggregation accepts the same predicate tree and includes hot spans.
   Record aggregation includes hot records and still rejects a path filter. Both
   deduplicate a hot/compacted pair by primary key, with the hot row winning.

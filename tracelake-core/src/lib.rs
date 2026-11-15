@@ -20,8 +20,9 @@ pub use key::{
 };
 
 pub use path_index::{
-    MAX_DECODED_PATHS, MAX_INDEXED_PATHS_PER_SEGMENT, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
-    PathColumn, PathComparison, PathEntry, PathIndex, PathIndexBuilder, PathIndexError, PathScalar,
+    MAX_DECODED_PATHS, MAX_INDEXED_PATHS_PER_SEGMENT, PATH_DIRECTORY_MAGIC, PATH_DIRECTORY_VERSION,
+    PATH_INDEX_MAGIC, PATH_INDEX_VERSION, PathColumn, PathComparison, PathDirectory,
+    PathDirectoryEntry, PathEntry, PathIndex, PathIndexBuilder, PathIndexError, PathScalar,
     PathStats,
 };
 

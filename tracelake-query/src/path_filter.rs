@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use tracelake_core::{
-    NamespaceSchema, Path, PathComparison, PathIndex, PathScalar, PathSegment, Rollup,
+    NamespaceSchema, Path, PathComparison, PathEntry, PathIndex, PathScalar, PathSegment, Rollup,
     SegmentStats, Span, SpanStatus, Trace,
 };
 
@@ -133,6 +133,16 @@ impl PathFilter {
             trace_ids.insert(index.trace_for_doc(doc)?.to_string());
         }
         Some(trace_ids)
+    }
+
+    /// The predicate when the whole filter is one span-scoped predicate that a
+    /// single path entry can answer. A composite or trace-scoped filter needs
+    /// the whole index or the pack.
+    pub fn single_path_predicate(&self) -> Option<&PathPredicate> {
+        match self {
+            PathFilter::Predicate(predicate) => Some(predicate),
+            PathFilter::And(_) | PathFilter::Or(_) | PathFilter::Not(_) => None,
+        }
     }
 
     fn matching_docs(&self, index: &PathIndex) -> Option<BTreeSet<u32>> {
@@ -480,6 +490,48 @@ impl PathPredicate {
                 let present: BTreeSet<u32> = index.present_docs(&self.path)?.into_iter().collect();
                 let equal: BTreeSet<u32> = index
                     .matching_docs(&self.path, PathComparison::Eq, &target)?
+                    .into_iter()
+                    .collect();
+                Some(present.difference(&equal).copied().collect())
+            }
+            PathOperator::ContainsAny | PathOperator::ContainsAll | PathOperator::Text => None,
+        }
+    }
+
+    /// Documents that satisfy this predicate when only one path entry was
+    /// read. `None` means the predicate shape is not answerable from one
+    /// entry and the caller must fall back.
+    pub(crate) fn matching_entry_docs(&self, entry: &PathEntry) -> Option<BTreeSet<u32>> {
+        if !matches!(self.scope, FilterScope::Span | FilterScope::Any) {
+            return None;
+        }
+
+        match self.op {
+            PathOperator::Exists => Some(entry.column.distinct_docs()),
+            PathOperator::Eq
+            | PathOperator::Gt
+            | PathOperator::Ge
+            | PathOperator::Lt
+            | PathOperator::Le => {
+                let target = self.value.as_ref().and_then(PathScalar::from_json)?;
+                entry
+                    .matching_docs(comparison_for(self.op), &target)
+                    .map(|docs| docs.into_iter().collect())
+            }
+            PathOperator::In => {
+                let targets = self.value.as_ref().and_then(Value::as_array)?;
+                let mut docs = BTreeSet::new();
+                for target in targets {
+                    let target = PathScalar::from_json(target)?;
+                    docs.extend(entry.matching_docs(PathComparison::Eq, &target)?);
+                }
+                Some(docs)
+            }
+            PathOperator::Ne => {
+                let target = self.value.as_ref().and_then(PathScalar::from_json)?;
+                let present = entry.column.distinct_docs();
+                let equal: BTreeSet<u32> = entry
+                    .matching_docs(PathComparison::Eq, &target)?
                     .into_iter()
                     .collect();
                 Some(present.difference(&equal).copied().collect())

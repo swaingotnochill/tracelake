@@ -1,5 +1,5 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path as FsPath;
@@ -91,6 +91,15 @@ impl CachedTextIndex {
 
 /// Builds an index in a temporary directory that the result keeps alive.
 pub fn build_cached_text_index(traces: &[Trace]) -> Result<CachedTextIndex, TextIndexError> {
+    build_cached_text_index_with_paths(traces, None)
+}
+
+/// Builds a cached index that stores only the declared attribute paths when
+/// `paths` is `Some`. `None` indexes every attribute.
+pub fn build_cached_text_index_with_paths(
+    traces: &[Trace],
+    paths: Option<&BTreeSet<String>>,
+) -> Result<CachedTextIndex, TextIndexError> {
     let dir = TempDir::new()?;
     let fields = text_schema();
     let index = Index::create_in_dir(dir.path(), fields.schema.clone())?;
@@ -117,7 +126,11 @@ pub fn build_cached_text_index(traces: &[Trace]) -> Result<CachedTextIndex, Text
                     .map(|error| clip(&error))
                     .unwrap_or_default(),
             );
-            if let Value::Object(map) = &span.attributes {
+            let attributes = match paths {
+                Some(paths) => retain_attribute_paths(&span.attributes, paths),
+                None => span.attributes.clone(),
+            };
+            if let Value::Object(map) = &attributes {
                 let object: BTreeMap<String, OwnedValue> = map
                     .iter()
                     .map(|(key, value)| (key.clone(), OwnedValue::from(value.clone())))
@@ -134,10 +147,48 @@ pub fn build_cached_text_index(traces: &[Trace]) -> Result<CachedTextIndex, Text
     Ok(CachedTextIndex { _dir: dir, index })
 }
 
+/// Keeps only the branches of an attribute object that end in a declared
+/// path, preserving nesting so `attributes.user.id` stays addressable.
+fn retain_attribute_paths(value: &Value, paths: &BTreeSet<String>) -> Value {
+    retain_branch(value, "attributes", paths)
+}
+
+fn retain_branch(value: &Value, prefix: &str, paths: &BTreeSet<String>) -> Value {
+    let Value::Object(map) = value else {
+        return Value::Null;
+    };
+    let mut kept = serde_json::Map::new();
+    for (key, child) in map {
+        let path = format!("{prefix}.{key}");
+        if paths.contains(&path) {
+            kept.insert(key.clone(), child.clone());
+        } else if paths
+            .iter()
+            .any(|declared| declared.starts_with(path.as_str()) && declared.len() > path.len())
+        {
+            let nested = retain_branch(child, &path, paths);
+            if !nested.is_null() {
+                kept.insert(key.clone(), nested);
+            }
+        }
+    }
+    Value::Object(kept)
+}
+
 /// Builds a Tantivy index over every span's name, input, output, and error, and
 /// serializes it into one object that can be stored beside a segment.
 pub fn build_text_index(traces: &[Trace]) -> Result<Vec<u8>, TextIndexError> {
     let cached = build_cached_text_index(traces)?;
+    collect_container(cached._dir.path())
+}
+
+/// Builds a serialized segment index that stores only declared attribute
+/// paths when `paths` is `Some`, or every attribute when it is `None`.
+pub fn build_text_index_with_paths(
+    traces: &[Trace],
+    paths: Option<&BTreeSet<String>>,
+) -> Result<Vec<u8>, TextIndexError> {
+    let cached = build_cached_text_index_with_paths(traces, paths)?;
     collect_container(cached._dir.path())
 }
 

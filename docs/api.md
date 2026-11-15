@@ -281,9 +281,10 @@ column during compaction. A materialized path can be used in span aggregation
 `group_by` and metrics.
 
 Path text matching is case-insensitive token matching. A single-token
-`attributes.*` text predicate uses the segment's JSON text index; multi-token
-predicates and other roots scan exact span values. `full_text_search: true` is
-stored as a declaration flag; attribute paths are indexed by default.
+`attributes.*` text predicate uses the segment's JSON text index when that path
+was declared with `full_text_search: true`; a namespace without a path schema
+indexes every attribute. Multi-token predicates and other roots scan exact span
+values.
 
 The schema is descriptive and drives search filtering. `TraceSearch.filter`
 accepts the predicate tree documented under search, and `include_paths`

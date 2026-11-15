@@ -19,6 +19,7 @@ use tracelake_core::{
 };
 
 use crate::path_filter::PathFilter;
+use crate::path_index::PathLookup;
 use crate::trace_fetch::{HotTextState, QueryError, TraceLakeReader, tombstone_ids};
 
 /// How many delta indexes may accumulate before a full hot rebuild.
@@ -186,6 +187,25 @@ impl TraceLakeReader {
                     continue;
                 }
 
+                if let Some(filter) = &search.filter {
+                    match self.lookup_path(entry, filter).await? {
+                        PathLookup::Found(slice) => {
+                            for trace_id in slice.trace_ids {
+                                if let Some(spans) =
+                                    self.read_segment_trace(entry, &trace_id).await?
+                                {
+                                    for span in spans {
+                                        keep(span);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        PathLookup::Absent => continue,
+                        PathLookup::Unsupported => {}
+                    }
+                }
+
                 if let Some(filter) = &search.filter
                     && let Some(index) = self.read_path_index(entry).await?
                     && let Some(trace_ids) = filter.matching_trace_ids(&index)
@@ -275,6 +295,11 @@ impl TraceLakeReader {
         text_query: &str,
         limit: usize,
     ) -> Result<Option<HashSet<String>>, QueryError> {
+        if let Some(indexed) = &entry.stats.text_paths
+            && !indexed.iter().any(|declared| declared == path)
+        {
+            return Ok(None);
+        }
         let Some(text_file) = entry
             .files
             .iter()

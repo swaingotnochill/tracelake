@@ -64,8 +64,8 @@ catches that. That is the boundary, stated plainly.
 | path schema HTTP endpoint | INTEGRATION | ingesting attributes and reading the namespace schema returns the inferred paths and types; an unknown namespace returns 404 | server `ingested_attributes_are_exposed_as_a_path_schema` |
 | `path_index::PathIndex` encode/decode | PROPERTY | generated indexes round-trip exactly; arbitrary bytes never panic the decoder; document-to-trace mapping survives the round trip | `tests/prop_path_index.rs`, `path_index.rs` tests |
 | `path_index::PathStats::may_match` / `SegmentStats::path_may_match` | PROPERTY + INTEGRATION | interval pruning is sound: a pruned value has no matching document; a missing path prunes only a complete index; truncation and old segments fall back to the pack | `tests/prop_path_index.rs`, `segment.rs` tests |
-| compactor path index | INTEGRATION | compaction writes `.paths`, manifest bounds, and matching documents; the file decodes back to the same index | `compactor.rs` `ten_k_span_segment...` |
-| query path-index read | INTEGRATION | a published segment's path index reads and maps a matching document to its trace | `query::path_index` tests |
+| compactor path index | INTEGRATION | compaction writes `.paths`, `.pathdir`, manifest bounds, and matching documents; the file decodes back to the same index; only declared `full_text_search` paths enter the segment text index | `compactor.rs` `ten_k_span_segment...`, `declared_text_paths_limit_the_segment_text_index` |
+| query path-index read | INTEGRATION | a published segment's path index reads and maps a matching document to its trace; a single-path predicate is answered from a range read and absent/composite filters report the expected lookup state | `query::path_index` tests |
 | `query::PathFilter` validation and scopes | PROPERTY + INTEGRATION | span/root/any/all/trace semantics, in and contains operators, invalid paths and values, segment-bound pruning, index candidates, and fallback for root/all/trace/negation | `path_filter.rs` tests |
 | path-filtered search | INTEGRATION | the same filter returns the same trace from hot and compacted sources; invalid filters fail before reading | `search.rs` tests |
 | path-filtered span aggregation | INTEGRATION | hot spans are included without a filter; a path filter returns only spans of matching traces from hot and compacted sources | `aggregate.rs` tests |
@@ -158,9 +158,10 @@ non-blocking) on `tracelake-core`.
   decoder are PROPERTY and INTEGRATION tier. Kani is not wired for symbolic
   `String`, `serde_json::Value`, or the byte-slice reader; `merge_types` is finite
   but recursive and can gain a harness later.
-- Path text is indexed only for single-token `attributes.*` predicates; other
-  shapes scan. The `full_text_search` declaration flag is stored but attribute
-  paths are indexed by default rather than per declaration. Record aggregation
+- Path text is indexed for single-token `attributes.*` predicates; other shapes
+  scan. A namespace without a path schema indexes every attribute, while a
+  namespace with one indexes only paths declared `full_text_search: true`;
+  the segment's `text_paths` records the choice. Record aggregation
   includes hot records and rejects path filters; hot and compacted duplicates
   are deduplicated by primary key with the hot row winning. Manifest
   publication is generation-fenced on stores with conditional PUT; local

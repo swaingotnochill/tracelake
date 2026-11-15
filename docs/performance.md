@@ -82,19 +82,21 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
   at 8 indexes or 10,000 spans. The benchmark's text search runs after
   compaction, so it measures the segment index, not the hot cache.
 - **Attribute text is indexed as JSON.** A single-token `attributes.*` path
-  predicate can use the segment JSON index; multi-token and non-attribute paths
-  scan exact spans. `text_query` still searches the fixed name/input/output/error
-  fields.
+  predicate can use the segment JSON index when the path is declared
+  `full_text_search: true` (or every attribute, when no schema exists);
+  multi-token and non-attribute paths scan exact spans. `text_query` still
+  searches the fixed name/input/output/error fields.
 - **Filtered span aggregation reads packs.** With a path filter, aggregation
   collects matching traces through the path index and builds a temporary
   Parquet batch, so it does not use the segment column files. Unfiltered
   aggregation still reads the columns. Record and span aggregation include hot
   rows and deduplicate a hot/compacted pair by primary key, with the hot row
   winning.
-- **Path filters read the index whole.** A path predicate prunes segments from
-  manifest bounds, then decodes the surviving segment's `.paths` object to get
-  candidate trace ids. A byte-budgeted, range-readable layout is a later
-  optimization.
+- **Path filters use a single-path range read.** A single span-scoped predicate
+  prunes segments from manifest bounds, reads the segment's `.pathdir`, one
+  `.paths` entry, and the trace mapping, then reads only matching traces from
+  the pack. Composite and trace-scoped predicates decode the whole `.paths`
+  object; segments written before `.pathdir` still take that path.
 - **Path filters fall back for root, all, trace, and negated predicates.** The
   span path index cannot answer a whole-trace condition, so those segments are
   read from the pack and filtered exactly.

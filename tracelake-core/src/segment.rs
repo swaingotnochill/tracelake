@@ -69,6 +69,7 @@ pub enum SegmentFileKind {
     Text,
     Columns,
     Paths,
+    PathDirectory,
 }
 
 impl SegmentFileKind {
@@ -82,6 +83,7 @@ impl SegmentFileKind {
             SegmentFileKind::Text => "text",
             SegmentFileKind::Columns => "columns",
             SegmentFileKind::Paths => "paths",
+            SegmentFileKind::PathDirectory => "pathdir",
         }
     }
 }
@@ -122,6 +124,10 @@ pub struct SegmentStats {
     /// Whether the path-count budget stopped indexing this segment.
     #[serde(default, skip_serializing_if = "is_false")]
     pub paths_truncated: bool,
+    /// Declared attribute paths stored in the text index. `None` means every
+    /// attribute was indexed; `Some(paths)` means only those paths were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_paths: Option<Vec<String>>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -320,6 +326,7 @@ mod tests {
                 paths: BTreeMap::new(),
                 paths_indexed: false,
                 paths_truncated: false,
+                text_paths: None,
             },
             record_stats: None,
         }
@@ -432,6 +439,7 @@ mod tests {
             paths: BTreeMap::new(),
             paths_indexed: false,
             paths_truncated: false,
+            text_paths: None,
         };
 
         let value = serde_json::to_value(&stats).expect("stats should encode");

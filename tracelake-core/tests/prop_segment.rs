@@ -80,6 +80,7 @@ fn stats() -> impl Strategy<Value = SegmentStats> {
                     paths: Default::default(),
                     paths_indexed: false,
                     paths_truncated: false,
+                    text_paths: None,
                 }
             },
         )

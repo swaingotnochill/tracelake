@@ -235,9 +235,14 @@ Rules:
 - At most 512 paths are indexed per segment. A path present in a truncated index
   still uses its own bounds.
 - A segment without `.paths` is still readable. The format is additive.
-- Phase 2 reads the whole `.paths` object. A later revision can replace the
-  entry list with a byte-budgeted dictionary and range-readable path sections;
-  the manifest contract and query semantics stay the same.
+- `.pathdir` is a sidecar: it records each path entry's offset and length, the
+  trace dictionary range, and the document-to-trace range. A single span-scoped
+  predicate reads only those ranges. The `.paths` byte layout is unchanged, so
+  older readers still decode it whole.
+- When a namespace has a path schema, only paths declared with
+  `full_text_search: true` enter the segment text index; a namespace without a
+  schema indexes every attribute. The segment's `text_paths` records which
+  regime produced it.
 
 The trace pack keeps full payloads. List queries read `.traces` and `.columns`;
 only a full trace fetch reads `.tracepack`. This is late materialization.

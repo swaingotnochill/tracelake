@@ -454,43 +454,58 @@ impl Compactor {
             )
             .await?;
 
-        let text_file = self
-            .put_file(
-                group,
-                segment_id,
-                SegmentFileKind::Text,
-                crate::text_indexer::build_text_index(&group.traces)?,
-            )
-            .await?;
-
         let spans: Vec<Span> = group
             .traces
             .iter()
             .flat_map(|trace| trace.spans.iter().cloned())
             .collect();
         let path_index = tracelake_core::PathIndex::from_spans(&spans)?;
-        let materialized: BTreeSet<String> = crate::read_path_schema(
+        let schema = crate::read_path_schema(
             &self.store,
             &self.base_path,
             &group.tenant_id,
             &group.namespace,
             "spans",
         )
-        .await?
-        .map(|schema| {
+        .await?;
+        let materialized: BTreeSet<String> = schema
+            .as_ref()
+            .map(|schema| {
+                schema
+                    .paths
+                    .values()
+                    .filter(|path| {
+                        path.materialize
+                            && path.path.starts_with("attributes.")
+                            && !path.path.contains("[]")
+                            && path.field_type.is_ordered()
+                    })
+                    .map(|path| path.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A namespace with a schema indexes only the attribute paths declared
+        // for full-text search. A namespace without one indexes every
+        // attribute, which preserves the pre-declaration behavior.
+        let text_paths: Option<BTreeSet<String>> = schema.as_ref().map(|schema| {
             schema
                 .paths
-                .into_values()
-                .filter(|path| {
-                    path.materialize
-                        && path.path.starts_with("attributes.")
-                        && !path.path.contains("[]")
-                        && path.field_type.is_ordered()
-                })
-                .map(|path| path.path)
+                .values()
+                .filter(|path| path.full_text_search && path.path.starts_with("attributes."))
+                .map(|path| path.path.clone())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
+        let text_file = self
+            .put_file(
+                group,
+                segment_id,
+                SegmentFileKind::Text,
+                crate::text_indexer::build_text_index_with_paths(
+                    &group.traces,
+                    text_paths.as_ref(),
+                )?,
+            )
+            .await?;
         let columns_file = self
             .put_file(
                 group,
@@ -506,12 +521,16 @@ impl Compactor {
             )
             .await?;
 
+        let (paths_bytes, path_directory) = path_index.encode_with_directory()?;
         let paths_file = self
+            .put_file(group, segment_id, SegmentFileKind::Paths, paths_bytes)
+            .await?;
+        let path_directory_file = self
             .put_file(
                 group,
                 segment_id,
-                SegmentFileKind::Paths,
-                path_index.encode()?,
+                SegmentFileKind::PathDirectory,
+                path_directory.encode()?,
             )
             .await?;
 
@@ -519,6 +538,7 @@ impl Compactor {
         stats.paths = path_index.stats();
         stats.paths_indexed = true;
         stats.paths_truncated = path_index.truncated;
+        stats.text_paths = text_paths.map(|paths| paths.into_iter().collect());
         let stats_file = self
             .put_file(
                 group,
@@ -539,6 +559,7 @@ impl Compactor {
                 text_file,
                 columns_file,
                 paths_file,
+                path_directory_file,
             ],
             stats,
             record_stats: None,
@@ -1018,7 +1039,7 @@ mod tests {
         assert_eq!(entry.segment_id, "segment-000001");
         assert_eq!(entry.trace_count, TRACE_COUNT as u64);
         assert_eq!(entry.span_count, SPAN_COUNT as u64);
-        assert_eq!(entry.files.len(), 6);
+        assert_eq!(entry.files.len(), 7);
 
         let kinds: Vec<_> = entry
             .files
@@ -1238,6 +1259,65 @@ mod tests {
                 .await
                 .expect("lookup should succeed"),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_text_paths_limit_the_segment_text_index() {
+        use tracelake_core::{ExtractLimits, NamespaceSchema, extract_paths};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let db = TraceLakeDb::open_in_memory("/test-declared-text-paths")
+            .await
+            .expect("db should open");
+        let mut span = make_span("tenant-1", "default", "trace-1", "span-a", 1);
+        span.attributes = json!({
+            "tool_output": "Tool timeout after 30s",
+            "secret": "hidden token",
+            "user": { "id": "u1" }
+        });
+        db.put_spans(&[span.clone()])
+            .await
+            .expect("span should write");
+
+        let mut schema = NamespaceSchema::new("tenant-1", "default", "spans");
+        let extracted =
+            extract_paths("attributes", &span.attributes, &ExtractLimits::default()).unwrap();
+        schema.observe(&extracted).unwrap();
+        schema
+            .paths
+            .get_mut("attributes.tool_output")
+            .expect("declared path")
+            .full_text_search = true;
+        crate::write_path_schema(&store, BASE_PATH, &schema)
+            .await
+            .expect("schema should write");
+
+        let entries = Compactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&db)
+            .await
+            .expect("compaction should succeed");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.stats.text_paths,
+            Some(vec!["attributes.tool_output".to_string()])
+        );
+
+        let text_file = entry
+            .files
+            .iter()
+            .find(|file| file.kind == SegmentFileKind::Text)
+            .expect("text file");
+        let bytes = store_get(&store, &text_file.path).await;
+        assert_eq!(
+            crate::search_path_text_index(&bytes, "attributes.tool_output", "timeout", 10)
+                .expect("declared path search"),
+            vec!["trace-1".to_string()]
+        );
+        assert!(
+            crate::search_path_text_index(&bytes, "attributes.secret", "hidden", 10)
+                .expect("undeclared path search")
+                .is_empty()
         );
     }
 }
