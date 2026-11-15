@@ -134,7 +134,9 @@ is explicitly out of scope.
   token and cost totals, duration, score bounds, and error counts.
 - `PathOperator::Text` is a case-insensitive substring test. It runs on the
   exact span set, not through the Tantivy index, so a text predicate does not
-  prune segments; the existing `text_query` remains the indexed path.
+  prune segments; the existing `text_query` remains the indexed path. The
+  `full_text_search` declaration flag is stored but not yet used to build a
+  per-path text field.
 - Span aggregation accepts the same predicate tree and includes hot spans.
   Record aggregation includes hot records and still rejects a path filter. Both
   deduplicate a hot/compacted pair by primary key, with the hot row winning.

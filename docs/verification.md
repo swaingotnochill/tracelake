@@ -158,14 +158,15 @@ non-blocking) on `tracelake-core`.
   decoder are PROPERTY and INTEGRATION tier. Kani is not wired for symbolic
   `String`, `serde_json::Value`, or the byte-slice reader; `merge_types` is finite
   but recursive and can gain a harness later.
-- Path text is a substring scan and does not use the Tantivy index. Record
-  aggregation includes hot records and rejects path filters; hot and compacted
-  duplicates are deduplicated by primary key with the hot row winning. Manifest
-  publication is generation-fenced on stores with conditional PUT; local
-  filesystems fall back to an unconditional PUT, so one writer per local
-  directory remains the supported topology. Tombstone collection assumes a
-  deleted trace or record id is not reused. Declared rollups are not wired to an
-  endpoint.
+- Path text is a substring scan and does not use the Tantivy index. The
+  `full_text_search` declaration flag is stored but compaction still uses the
+  fixed name/input/output/error text fields. Record aggregation includes hot
+  records and rejects path filters; hot and compacted duplicates are
+  deduplicated by primary key with the hot row winning. Manifest publication is
+  generation-fenced on stores with conditional PUT; local filesystems fall back
+  to an unconditional PUT, so one writer per local directory remains the
+  supported topology. Tombstone collection assumes a deleted trace or record id
+  is not reused.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column

@@ -280,6 +280,10 @@ Set `"materialize": true` on an `attributes.*` path to write it as a Parquet
 column during compaction. A materialized path can be used in span aggregation
 `group_by` and metrics.
 
+`full_text_search: true` is stored as a declaration flag; the path text
+operator currently scans exact span values and does not build a per-path
+Tantivy field yet.
+
 The schema is descriptive and drives search filtering. `TraceSearch.filter`
 accepts the predicate tree documented under search, and `include_paths`
 returns selected values with each summary.
