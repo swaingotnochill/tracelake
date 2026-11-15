@@ -108,7 +108,7 @@ pub fn build_router(state: AppState) -> axum::Router {
         )
         .route(
             "/v1/namespaces/{tenant_id}/{namespace}/schema",
-            axum::routing::get(query_handler::get_path_schema),
+            axum::routing::get(query_handler::get_path_schema).put(query_handler::put_path_schema),
         )
         .route(
             "/v1/tables/{tenant_id}/{namespace}/{table}/schema",
@@ -389,6 +389,50 @@ mod tests {
 
         let (status, _) = call(app, "GET", "/v1/namespaces/tenantid-1/absent/schema", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn path_schema_declarations_are_stored_and_reported() {
+        let app = build_router(test_state().await);
+
+        let (status, body) = call(
+            app.clone(),
+            "PUT",
+            "/v1/namespaces/tenantid-1/default/schema",
+            Some(json!({
+                "paths": {
+                    "attributes.user_id": {
+                        "field_type": "string",
+                        "filterable": true,
+                        "strict": true
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["paths"]["attributes.user_id"]["field_type"], "string");
+        assert_eq!(body["paths"]["attributes.user_id"]["declared"], true);
+        assert_eq!(body["paths"]["attributes.user_id"]["strict"], true);
+
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/namespaces/tenantid-1/default/schema",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["paths"]["attributes.user_id"]["field_type"], "string");
+
+        let (status, _) = call(
+            app,
+            "PUT",
+            "/v1/namespaces/tenantid-1/default/schema",
+            Some(json!({ "paths": { "not-a-root.user_id": { "field_type": "string" } } })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

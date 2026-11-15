@@ -235,10 +235,33 @@ the namespace has observed at least one path.
 `field_type` is one of `bool`, `i64`, `f64`, `timestamp`, `string`, `json`, or
 an array such as `[]string`.
 
+Declare or override a path:
+
+```text
+PUT /v1/namespaces/{tenant_id}/{namespace}/schema
+```
+
+```json
+{
+  "paths": {
+    "attributes.user_id": {
+      "field_type": "string",
+      "filterable": true,
+      "group_by": true,
+      "strict": true
+    }
+  }
+}
+```
+
+A new path requires `field_type`. Unspecified flags keep their inferred values.
+Declared paths pin their type; incompatible observed values increment
+`conflicts` instead of changing the declared type. Paths must start with
+`attributes`, `input`, or `output`.
+
 The schema is descriptive and drives search filtering. `TraceSearch.filter`
 accepts the predicate tree documented under search, and `include_paths`
-returns selected values with each summary. Declared strict types and
-materialization flags are not exposed through an endpoint yet.
+returns selected values with each summary.
 
 ## Tables
 

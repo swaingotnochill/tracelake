@@ -4,7 +4,8 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
-use tracelake_core::{NamespaceSchema, Trace};
+use std::collections::BTreeMap;
+use tracelake_core::{NamespaceSchema, PathDeclaration, Trace};
 use tracelake_query::{AggregateRequest, AggregateResult, QueryError, TraceSearch, TraceSummary};
 
 use crate::limits::LimitError;
@@ -94,6 +95,55 @@ pub async fn post_span_aggregate(
         .map_err(|error| query_error_response(&error))?;
 
     Ok((StatusCode::OK, Json(result)))
+}
+
+#[derive(Debug, Deserialize)]
+/// Body of `PUT /v1/namespaces/{tenant}/{namespace}/schema`.
+pub struct PathSchemaBody {
+    pub paths: BTreeMap<String, PathDeclaration>,
+}
+
+/// Declares or updates custom paths for one namespace.
+pub async fn put_path_schema(
+    State(state): State<AppState>,
+    Path((tenant_id, namespace)): Path<(String, String)>,
+    Json(body): Json<PathSchemaBody>,
+) -> Result<(StatusCode, Json<NamespaceSchema>), (StatusCode, Json<ErrorBody>)> {
+    validate_namespace(&tenant_id, &namespace)?;
+    if body.paths.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "at least one path declaration is required".to_string(),
+            }),
+        ));
+    }
+
+    let schema = state
+        .schemas
+        .declare_paths(&tenant_id, &namespace, &body.paths)
+        .await
+        .map_err(|error| {
+            let status = match &error {
+                tracelake_compact::CompactError::PathSchema(_) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                eprintln!("internal error: {error}");
+            }
+            (
+                status,
+                Json(ErrorBody {
+                    error: if status == StatusCode::BAD_REQUEST {
+                        error.to_string()
+                    } else {
+                        "internal error".to_string()
+                    },
+                }),
+            )
+        })?;
+
+    Ok((StatusCode::OK, Json(schema)))
 }
 
 /// Reads the inferred path schema for one namespace.

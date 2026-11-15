@@ -3,10 +3,12 @@
 use crate::compactor::CompactError;
 use crate::path_schema_store::{read_path_schema, write_path_schema};
 use slatedb::object_store::ObjectStore;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
-use tracelake_core::{ExtractLimits, NamespaceSchema, PathSchemaError, Span, extract_paths};
+use tracelake_core::{
+    ExtractLimits, NamespaceSchema, PathDeclaration, PathSchemaError, Span, extract_paths,
+};
 
 /// The span collection. Trace documents get their own collection later.
 const SPAN_COLLECTION: &str = "spans";
@@ -67,6 +69,33 @@ impl PathSchemaCatalog {
         }
 
         Ok(())
+    }
+
+    /// Declares or updates paths for one namespace and persists the result.
+    pub async fn declare_paths(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        declarations: &BTreeMap<String, PathDeclaration>,
+    ) -> Result<NamespaceSchema, CompactError> {
+        let key = SchemaKey {
+            tenant_id: tenant_id.to_string(),
+            namespace: namespace.to_string(),
+        };
+        let lock = self.key_lock(&key).await;
+        let _guard = lock.lock().await;
+
+        let mut schema = self.load_schema(&key).await?;
+        let mut changed = false;
+        for (path, declaration) in declarations {
+            changed |= schema.declare(path, declaration)?;
+        }
+
+        if changed {
+            write_path_schema(&self.store, &self.base_path, &schema).await?;
+        }
+        self.cache_schema(key, schema.clone()).await;
+        Ok(schema)
     }
 
     /// Reads one namespace's schema, loading it on a cache miss.
@@ -233,6 +262,54 @@ mod tests {
             .await
             .unwrap()
             .expect("persisted schema exists");
+        assert_eq!(persisted, schema);
+    }
+
+    #[tokio::test]
+    async fn declarations_are_persisted_and_pin_the_type() {
+        let store = store();
+        let catalog = PathSchemaCatalog::new(Arc::clone(&store), "base");
+        let declarations = BTreeMap::from([(
+            "attributes.created_at".to_string(),
+            PathDeclaration {
+                field_type: Some(PathType::Timestamp),
+                strict: true,
+                ..PathDeclaration::default()
+            },
+        )]);
+
+        let schema = catalog
+            .declare_paths("tenant-1", "default", &declarations)
+            .await
+            .unwrap();
+        let declared = schema.path("attributes.created_at").unwrap();
+        assert_eq!(declared.field_type, PathType::Timestamp);
+        assert!(declared.declared);
+        assert!(declared.strict);
+
+        catalog
+            .observe_spans(&[span(
+                "tenant-1",
+                "default",
+                json!({ "created_at": "2026-01-01T00:00:00Z" }),
+            )])
+            .await
+            .unwrap();
+        let schema = catalog
+            .read_schema("tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
+        let declared = schema.path("attributes.created_at").unwrap();
+        assert_eq!(declared.field_type, PathType::Timestamp);
+        assert_eq!(declared.conflicts, 1);
+
+        let reopened = PathSchemaCatalog::new(store, "base");
+        let persisted = reopened
+            .read_schema("tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(persisted, schema);
     }
 

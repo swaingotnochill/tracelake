@@ -182,7 +182,20 @@
   "truncated": false
 }</code></pre>
 <p><code>field_type</code> is one of <code>bool</code>, <code>i64</code>, <code>f64</code>, <code>timestamp</code>, <code>string</code>, <code>json</code>, or an array such as <code>[]string</code>.</p>
-<p>The schema is descriptive and drives search filtering. <code>TraceSearch.filter</code> accepts the predicate tree documented under search, and <code>include_paths</code> returns selected values with each summary. Declared strict types and materialization flags are not exposed through an endpoint yet.</p>
+<p>Declare or override a path:</p>
+<pre><code class="language-text">PUT /v1/namespaces/{tenant_id}/{namespace}/schema</code></pre>
+<pre><code class="language-json">{
+  "paths": {
+    "attributes.user_id": {
+      "field_type": "string",
+      "filterable": true,
+      "group_by": true,
+      "strict": true
+    }
+  }
+}</code></pre>
+<p>A new path requires <code>field_type</code>. Unspecified flags keep their inferred values. Declared paths pin their type; incompatible observed values increment <code>conflicts</code> instead of changing the declared type. Paths must start with <code>attributes</code>, <code>input</code>, or <code>output</code>.</p>
+<p>The schema is descriptive and drives search filtering. <code>TraceSearch.filter</code> accepts the predicate tree documented under search, and <code>include_paths</code> returns selected values with each summary.</p>
 <h2 id="tables">Tables</h2>
 <p>A table is a typed schema with a primary key. One schema is registered per tenant, namespace, and table. A compatible change becomes the next version. Field names use letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>, up to 128 bytes.</p>
 <h3 id="register-a-schema">Register a schema</h3>

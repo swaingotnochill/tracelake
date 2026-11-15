@@ -16,6 +16,7 @@ is explicitly out of scope.
 | Define a table | `PUT /v1/tables/{t}/{ns}/{table}/schema` | schema registry tests |
 | Evolve a table | register a compatible shape | `evolve` property tests, server e2e |
 | Inspect inferred span paths | `GET /v1/namespaces/{t}/{ns}/schema` | `path_schema` property tests, catalog and server tests |
+| Declare a custom path | `PUT /v1/namespaces/{t}/{ns}/schema` | declaration tests, server e2e |
 | Path bounds for pruning | compaction writes `.paths`; `SegmentStats::path_may_match` | `path_index` property tests, compactor test |
 | Filter by custom path | `TraceSearch.filter` | `path_filter` tests, hot/cold search test |
 | Filter span aggregation | `AggregateRequest.filter` | aggregate hot/cold test |

@@ -810,6 +810,28 @@ fn default_max_indexed_bytes() -> usize {
     DEFAULT_MAX_INDEXED_VALUE_BYTES
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Optional user declaration for one path. Unspecified flags keep their
+/// inferred values.
+pub struct PathDeclaration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_type: Option<PathType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filterable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sortable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text_search: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialize: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_indexed_bytes: Option<usize>,
+    #[serde(default)]
+    pub strict: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 /// The inferred and declared path schema for one collection.
 pub struct NamespaceSchema {
@@ -870,6 +892,13 @@ impl NamespaceSchema {
                     existing.observations = existing.observations.saturating_add(1);
                     let previous = existing.field_type.clone();
                     let merged = merge_types(&previous, observed_type);
+                    if existing.declared {
+                        if merged != previous && !is_widening(&previous, &merged) {
+                            existing.conflicts = existing.conflicts.saturating_add(1);
+                            changed = true;
+                        }
+                        continue;
+                    }
                     if merged != previous {
                         if !is_widening(&previous, &merged) {
                             existing.conflicts = existing.conflicts.saturating_add(1);
@@ -890,9 +919,95 @@ impl NamespaceSchema {
         Ok(changed)
     }
 
-    /// One path entry, if it has been observed.
+    /// One path entry, if it has been observed or declared.
     pub fn path(&self, path: &str) -> Option<&PathSchema> {
         self.paths.get(path)
+    }
+
+    /// Declares or updates one path. Unspecified settings keep their inferred
+    /// values. Returns whether the shape changed.
+    pub fn declare(
+        &mut self,
+        path: &str,
+        declaration: &PathDeclaration,
+    ) -> Result<bool, PathSchemaError> {
+        let parsed = Path::parse(path)?;
+        let Some(PathSegment::Key(root)) = parsed.segments().first() else {
+            return Err(PathSchemaError::InvalidRoot {
+                path: path.to_string(),
+            });
+        };
+        if !matches!(root.as_str(), "attributes" | "input" | "output") {
+            return Err(PathSchemaError::InvalidRoot {
+                path: path.to_string(),
+            });
+        }
+
+        let changed = match self.paths.get_mut(path) {
+            Some(existing) => {
+                let mut changed = !existing.declared;
+                existing.declared = true;
+                if declaration.strict && !existing.strict {
+                    existing.strict = true;
+                    changed = true;
+                }
+                if let Some(field_type) = &declaration.field_type
+                    && &existing.field_type != field_type
+                {
+                    existing.field_type = field_type.clone();
+                    existing.epoch = existing.epoch.saturating_add(1);
+                    changed = true;
+                }
+                changed |= apply_flag(&mut existing.filterable, declaration.filterable);
+                changed |= apply_flag(&mut existing.sortable, declaration.sortable);
+                changed |= apply_flag(&mut existing.group_by, declaration.group_by);
+                changed |= apply_flag(&mut existing.full_text_search, declaration.full_text_search);
+                changed |= apply_flag(&mut existing.materialize, declaration.materialize);
+                if let Some(max_indexed_bytes) = declaration.max_indexed_bytes
+                    && existing.max_indexed_bytes != max_indexed_bytes
+                {
+                    existing.max_indexed_bytes = max_indexed_bytes;
+                    changed = true;
+                }
+                changed
+            }
+            None => {
+                let Some(field_type) = &declaration.field_type else {
+                    return Err(PathSchemaError::DeclarationNeedsType {
+                        path: path.to_string(),
+                    });
+                };
+                let mut schema = PathSchema::inferred(path, field_type.clone());
+                schema.declared = true;
+                schema.strict = declaration.strict;
+                schema.observations = 0;
+                if let Some(value) = declaration.filterable {
+                    schema.filterable = value;
+                }
+                if let Some(value) = declaration.sortable {
+                    schema.sortable = value;
+                }
+                if let Some(value) = declaration.group_by {
+                    schema.group_by = value;
+                }
+                if let Some(value) = declaration.full_text_search {
+                    schema.full_text_search = value;
+                }
+                if let Some(value) = declaration.materialize {
+                    schema.materialize = value;
+                }
+                if let Some(value) = declaration.max_indexed_bytes {
+                    schema.max_indexed_bytes = value;
+                }
+                self.paths.insert(path.to_string(), schema);
+                true
+            }
+        };
+
+        if changed {
+            self.version = self.version.saturating_add(1);
+        }
+        Ok(changed)
     }
 
     /// Checks the stored shape before a segment or reader trusts it.
@@ -954,6 +1069,22 @@ pub enum PathSchemaError {
 
     #[error("path '{path}' has a type nested deeper than {MAX_TYPE_DEPTH} arrays")]
     TypeTooDeep { path: String },
+
+    #[error("new path '{path}' needs a field_type in its declaration")]
+    DeclarationNeedsType { path: String },
+
+    #[error("path '{path}' must start with attributes, input, or output")]
+    InvalidRoot { path: String },
+}
+
+fn apply_flag(target: &mut bool, value: Option<bool>) -> bool {
+    match value {
+        Some(value) if *target != value => {
+            *target = value;
+            true
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1196,6 +1327,49 @@ mod tests {
         assert!(!schema.observe(&extracted).unwrap());
         assert_eq!(schema.version, version);
         assert_eq!(schema.path("attributes.user_id").unwrap().observations, 2);
+    }
+
+    #[test]
+    fn a_declaration_pins_a_type_and_survives_observation() {
+        let mut schema = NamespaceSchema::new("tenant-1", "default", "spans");
+        let declaration = PathDeclaration {
+            field_type: Some(PathType::I64),
+            filterable: Some(false),
+            strict: true,
+            ..PathDeclaration::default()
+        };
+        assert!(
+            schema
+                .declare("attributes.score", &declaration)
+                .expect("declaration should succeed")
+        );
+
+        let observed = extract_paths(
+            "attributes",
+            &json!({ "score": "text" }),
+            &ExtractLimits::default(),
+        )
+        .unwrap();
+        schema.observe(&observed).unwrap();
+
+        let score = schema.path("attributes.score").unwrap();
+        assert_eq!(score.field_type, PathType::I64);
+        assert!(!score.filterable);
+        assert!(score.declared);
+        assert!(score.strict);
+        assert_eq!(score.conflicts, 1);
+    }
+
+    #[test]
+    fn a_new_declaration_requires_a_type() {
+        let mut schema = NamespaceSchema::new("tenant-1", "default", "spans");
+        let error = schema
+            .declare("attributes.score", &PathDeclaration::default())
+            .expect_err("a new path needs a type");
+        assert!(matches!(
+            error,
+            PathSchemaError::DeclarationNeedsType { .. }
+        ));
     }
 
     #[test]
