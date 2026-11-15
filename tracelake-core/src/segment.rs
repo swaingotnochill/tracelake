@@ -31,6 +31,24 @@ pub struct SegmentManifest {
     pub segments: Vec<SegmentEntry>,
 }
 
+/// Storage tier for one segment. Hot and warm packs may be cached on local
+/// disk; cold packs are read from object storage only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SegmentTier {
+    #[default]
+    Hot,
+    Warm,
+    Cold,
+}
+
+impl SegmentTier {
+    /// Whether a reader may keep a local copy of this segment's packs.
+    pub fn is_cached(self) -> bool {
+        !matches!(self, SegmentTier::Cold)
+    }
+}
+
 /// One compacted segment: one trace pack plus its sidecar files.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SegmentEntry {
@@ -38,6 +56,9 @@ pub struct SegmentEntry {
     pub segment_id: String,
     pub trace_count: u64,
     pub span_count: u64,
+    /// Storage tier. Older manifests default to `hot`.
+    #[serde(default)]
+    pub tier: SegmentTier,
     /// Files belonging to this segment, with sizes and checksums.
     pub files: Vec<SegmentFile>,
     /// Embedded stats so the planner can prune without extra reads.
@@ -296,6 +317,7 @@ mod tests {
             segment_id: segment_id.to_string(),
             trace_count: 2,
             span_count: 20,
+            tier: Default::default(),
             files: vec![SegmentFile {
                 kind: SegmentFileKind::TracePack,
                 path: format!("base/tenant/default/{segment_id}.tracepack"),

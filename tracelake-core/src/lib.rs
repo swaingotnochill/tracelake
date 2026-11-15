@@ -41,7 +41,7 @@ pub use schema::{
 
 pub use segment::{
     FieldRange, MAX_TRACKED_DISTINCT_VALUES, RecordStats, SegmentEntry, SegmentFile,
-    SegmentFileKind, SegmentManifest, SegmentStats, Tombstone, segment_id,
+    SegmentFileKind, SegmentManifest, SegmentStats, SegmentTier, Tombstone, segment_id,
 };
 
 pub use span::{EvalScore, Span, SpanStatus, SpanType, TokenUsage, Trace};

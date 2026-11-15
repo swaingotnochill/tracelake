@@ -152,6 +152,11 @@ is explicitly out of scope.
   summary. A declared `trace.*` path with a `root`, `max`, `min`, `sum`, or
   `count` rollup is computed from its span source and is queryable and
   projectable like a built-in trace field.
+- Trace packs are version 3: each trace block is framed with a codec byte and
+  stored as Zstd when that is smaller, with the block CRC covering the framed
+  bytes. Version 2 packs still decode. Segments record a `hot`, `warm`, or
+  `cold` tier; with `TRACELAKE_PACK_CACHE` a server caches hot and warm pack
+  blocks on local disk and reads cold packs from object storage only.
 - The server compacts on an interval by default, in addition to
   `POST /v1/compact`. Manifest publication is generation-fenced on stores with
   conditional PUT; local filesystems fall back to an unconditional PUT.

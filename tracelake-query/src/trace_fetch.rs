@@ -141,6 +141,13 @@ impl TraceLakeReader {
         }
     }
 
+    /// Caches hot and warm segment blocks under `dir`, which is expected to be
+    /// disposable local storage.
+    pub fn with_pack_cache(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.packs = self.packs.clone().with_cache(dir);
+        self
+    }
+
     /// Number of hot text indexes built by this reader. A repeated search with
     /// no writes between leaves it unchanged.
     pub fn hot_text_index_builds(&self) -> u64 {
@@ -231,7 +238,10 @@ impl TraceLakeReader {
             },
         )?;
 
-        Ok(self.packs.read_trace(&pack_file.path, trace_id).await?)
+        Ok(self
+            .packs
+            .read_trace_tiered(&pack_file.path, trace_id, entry.tier)
+            .await?)
     }
 }
 

@@ -382,6 +382,7 @@ impl RecordCompactor {
             segment_id: segment_id.to_string(),
             trace_count: 0,
             span_count: 0,
+            tier: Default::default(),
             files: vec![pack_file, bloom_file, stats_file, columns_file],
             stats: tracelake_core::SegmentStats::default(),
             record_stats: Some(record_stats),

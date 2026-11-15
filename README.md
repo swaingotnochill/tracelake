@@ -247,6 +247,8 @@ The default bind address is loopback because the alpha has no authentication. Ke
 | `TRACELAKE_COMPACT_INTERVAL_MS` | `30000` | Background compaction interval; `0` disables it |
 | `TRACELAKE_COMPACT_MAX_SPANS` | `100000` | Spans per segment; `0` is unbounded |
 | `TRACELAKE_COMPACT_MAX_SEGMENTS` | `8` | Segments per compaction pass; `0` is unbounded |
+| `TRACELAKE_SEGMENT_TIER` | `hot` | Tier recorded on new segments: `hot`, `warm`, or `cold` |
+| `TRACELAKE_PACK_CACHE` | unset | Local directory caching hot and warm segment pack blocks; cold segments bypass it |
 
 S3 and GCS use the provider credential chain (`AWS_*` or `GOOGLE_*`). The server does not read access keys from its own settings. For S3-compatible storage:
 

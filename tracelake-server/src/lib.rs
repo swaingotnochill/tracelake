@@ -14,6 +14,7 @@ use limits::{Limits, TenantLimiter};
 use slatedb::object_store::ObjectStore;
 use std::sync::Arc;
 use tracelake_compact::{Compactor, PathSchemaCatalog, RecordCompactor};
+use tracelake_core::SegmentTier;
 use tracelake_ingest::TraceLakeDb;
 use tracelake_query::TraceLakeReader;
 
@@ -57,7 +58,12 @@ impl AppState {
         base_path: &str,
         limits: Limits,
     ) -> Self {
-        let reader = TraceLakeReader::new(db.clone(), Arc::clone(&store), base_path);
+        let mut reader = TraceLakeReader::new(db.clone(), Arc::clone(&store), base_path);
+        if let Ok(dir) = std::env::var("TRACELAKE_PACK_CACHE")
+            && !dir.is_empty()
+        {
+            reader = reader.with_pack_cache(dir);
+        }
         let schemas = Arc::new(PathSchemaCatalog::new(Arc::clone(&store), base_path));
         Self {
             db,
@@ -87,9 +93,19 @@ impl AppState {
         }
         let _guard = self.compact_lock.lock().await;
 
+        let tier = match std::env::var("TRACELAKE_SEGMENT_TIER")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "warm" => SegmentTier::Warm,
+            "cold" => SegmentTier::Cold,
+            _ => SegmentTier::Hot,
+        };
         let entries = Compactor::new(Arc::clone(&self.store), self.base_path.clone())
             .with_max_spans_per_segment(env_usize("TRACELAKE_COMPACT_MAX_SPANS", 100_000))
             .with_max_segments_per_pass(env_usize("TRACELAKE_COMPACT_MAX_SEGMENTS", 8))
+            .with_tier(tier)
             .compact(&self.db)
             .await?;
         let record_entries = RecordCompactor::new(Arc::clone(&self.store), self.base_path.clone())

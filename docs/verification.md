@@ -45,6 +45,8 @@ catches that. That is the boundary, stated plainly.
 | `bloom::BloomFilter::decode` | PROVEN + PROPERTY | totality on arbitrary bytes; accepted filters answer contains safely | same |
 | bloom false-positive rate | statistical | absent-key hit rate < 0.05 at 0.01 target (deterministic hasher) | `tests/prop_bloom.rs` |
 | `trace_pack::encode/decode_trace_pack` | PROVEN (decoder totality) + PROPERTY (round-trip) | restamped single-byte corruptions never panic through checksum, header, and directory walk (serde-free hand-built pack); exact round-trip and read_trace robustness on random corpora are proptest-tier — serde_json span payloads stay out of the solver by design | `trace_pack.rs::verify`, `tests/prop_trace_pack.rs` |
+| trace pack Zstd blocks | INTEGRATION | a repeated payload compresses below its raw span size and round-trips; a hand-built version 2 pack still decodes | `trace_pack.rs` tests |
+| tiered pack cache | INTEGRATION | a hot read populates the local cache and still serves after the stored block is corrupted; a cold read bypasses the cache and rejects the corruption | `trace_pack_writer.rs` test |
 | `TracePack::read_trace` / `trace_ids` | PROVEN + PROPERTY | only requested block decoded; sorted ids | same |
 | `segment::*` manifest types | PROPERTY | JSON round-trip equality; `next_segment_number` law; `segment_id` formatting (exhaustive 0..=999_999) | `tests/prop_segment.rs` |
 | `query::merge_spans` | PROVEN + PROPERTY | L1 empty→empty; L2 sorted output; L3 last-layer-wins; L4 no-loss/no-spurious; L5 idempotence. Uses a deterministic hasher (`BuildHasherDefault<DefaultHasher>`) — OS-seeded `RandomState` is unprovable under Kani and made merges unreproducible | `merge.rs::verify`, `tests/prop_merge.rs` |

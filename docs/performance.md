@@ -100,6 +100,15 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **Path filters fall back for root, all, trace, and negated predicates.** The
   span path index cannot answer a whole-trace condition, so those segments are
   read from the pack and filtered exactly.
+- **Trace packs are block-compressed.** Version 3 packs frame each trace block
+  with a codec byte and store it as Zstd when that makes the block smaller;
+  blocks under 256 bytes stay raw. A block's CRC covers the codec byte and the
+  stored payload, so corruption is detected before decompression. Version 2
+  packs still decode.
+- **Pack storage is tiered.** Each segment carries a `hot`, `warm`, or `cold`
+  tier. `TRACELAKE_PACK_CACHE` keeps fetched hot and warm blocks on local disk;
+  cold blocks always read object storage. The cache is disposable and keyed by
+  pack path and trace id, so a lost cache only costs a refetch.
 - **Rate limiting is opt-in.** `TRACELAKE_TENANT_RATE` caps reads and ingest
   per tenant per second.
 

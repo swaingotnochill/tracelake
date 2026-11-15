@@ -1,21 +1,50 @@
 use crate::crc::checksum;
 use crate::span::{Span, Trace};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use thiserror::Error;
 
-/// Format marker at the start of every trace pack. The trailing digits are the
-/// format version; bump them when the layout changes incompatibly.
-const MAGIC: [u8; 8] = *b"TRCPAK02";
+/// Format marker for version 3, which frames every trace block with a codec
+/// byte and may store the block as Zstd. The trailing digits are the format
+/// version; bump them when the layout changes incompatibly.
+const MAGIC: [u8; 8] = *b"TRCPAK03";
 
-/// Header length: magic (8) + trace_count (4) + span_count (8) + directory
-/// offset (8), all little-endian.
-const HEADER_LEN: usize = 8 + 4 + 8 + 8;
+/// Version 2 packs remain readable: their blocks are raw span JSON and their
+/// header is one byte shorter.
+const MAGIC_V2: [u8; 8] = *b"TRCPAK02";
+
+/// Version 2 header length: magic (8) + trace_count (4) + span_count (8) +
+/// directory offset (8).
+const HEADER_LEN_V2: usize = 8 + 4 + 8 + 8;
+
+/// Version 3 header length: the version 2 prefix plus one flags byte.
+const HEADER_LEN: usize = HEADER_LEN_V2 + 1;
 
 /// Header length, exported so a range reader can fetch exactly the header.
+/// Reading this many bytes from a version 2 pack is safe because the version 2
+/// minimum pack size exceeds it by more than one byte.
 pub const TRACE_PACK_HEADER_LEN: usize = HEADER_LEN;
 
 /// Footer length: crc32 (4) over every byte before the footer.
 const FOOTER_LEN: usize = 4;
+
+/// Header flag: trace blocks carry a codec byte and may be Zstd-compressed.
+const COMPRESSED_BLOCKS: u8 = 1;
+
+/// Block codec byte values.
+const BLOCK_RAW: u8 = 0;
+const BLOCK_ZSTD: u8 = 1;
+
+/// Zstd level for block compression. Prompts and outputs repeat, so a low
+/// level captures most of the win at little CPU cost.
+const ZSTD_LEVEL: i32 = 3;
+
+/// Blocks below this size are stored raw; framing overhead would dominate.
+const MIN_COMPRESS_BYTES: usize = 256;
+
+/// Hard ceiling on a decompressed block, so a corrupt length cannot ask for an
+/// unbounded allocation.
+const MAX_BLOCK_BYTES: usize = 1 << 30;
 
 /// Errors returned while encoding or reading a trace pack.
 #[derive(Debug, Error)]
@@ -57,6 +86,15 @@ pub enum TracePackError {
     #[error("trace block checksum mismatch: expected {expected:#x}, found {found:#x}")]
     BlockChecksumMismatch { expected: u32, found: u32 },
 
+    #[error("trace block codec {codec} is not supported")]
+    UnsupportedBlockCodec { codec: u8 },
+
+    #[error("trace block decompressed length {len} exceeds the block limit")]
+    BlockTooLarge { len: u32 },
+
+    #[error("trace block compression failed: {0}")]
+    Compression(#[from] std::io::Error),
+
     #[error("span decode failed: {0}")]
     SpanDecode(#[from] serde_json::Error),
 }
@@ -68,11 +106,14 @@ pub enum TracePackError {
 /// The layout is:
 ///
 /// ```text
-/// [header: magic, trace_count, span_count, directory_offset]
-/// [trace blocks: per span a u32 length + JSON bytes]
+/// [header: magic, trace_count, span_count, directory_offset, flags]
+/// [trace blocks: codec byte + either raw span JSON or a u32 length + Zstd]
 /// [directory: u64 entry offsets (sorted by trace_id), then entries]
 /// [footer: crc32 over all preceding bytes]
 /// ```
+///
+/// Each block's checksum covers the codec byte and the stored payload, so a
+/// reader can validate the block before decompressing it.
 pub fn encode_trace_pack(traces: &[Trace]) -> Result<Vec<u8>, TracePackError> {
     let mut sorted: Vec<&Trace> = traces.iter().collect();
     sorted.sort_by(|a, b| a.trace_id.cmp(&b.trace_id));
@@ -97,11 +138,13 @@ pub fn encode_trace_pack(traces: &[Trace]) -> Result<Vec<u8>, TracePackError> {
         }
 
         let block_start = blocks.len();
+        let mut raw: Vec<u8> = Vec::new();
         for span in &trace.spans {
             let value = serde_json::to_vec(span)?;
-            blocks.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            blocks.extend_from_slice(&value);
+            raw.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&value);
         }
+        blocks.extend_from_slice(&encode_block(&raw)?);
 
         let block_len = blocks.len() - block_start;
         entries.push((
@@ -140,6 +183,7 @@ pub fn encode_trace_pack(traces: &[Trace]) -> Result<Vec<u8>, TracePackError> {
     pack.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     pack.extend_from_slice(&span_count.to_le_bytes());
     pack.extend_from_slice(&entry_offsets_pos.to_le_bytes());
+    pack.push(COMPRESSED_BLOCKS);
     pack.extend_from_slice(&blocks);
     for offset in entry_offsets {
         pack.extend_from_slice(&offset.to_le_bytes());
@@ -150,6 +194,26 @@ pub fn encode_trace_pack(traces: &[Trace]) -> Result<Vec<u8>, TracePackError> {
     pack.extend_from_slice(&checksum.to_le_bytes());
 
     Ok(pack)
+}
+
+/// Frames one trace block: a codec byte followed by the payload. Compression
+/// is used only when it actually makes the block smaller.
+fn encode_block(raw: &[u8]) -> Result<Vec<u8>, TracePackError> {
+    if raw.len() >= MIN_COMPRESS_BYTES
+        && let Ok(compressed) = zstd::bulk::compress(raw, ZSTD_LEVEL)
+        && compressed.len() + 5 < raw.len()
+    {
+        let mut block = Vec::with_capacity(compressed.len() + 5);
+        block.push(BLOCK_ZSTD);
+        block.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        block.extend_from_slice(&compressed);
+        return Ok(block);
+    }
+
+    let mut block = Vec::with_capacity(raw.len() + 1);
+    block.push(BLOCK_RAW);
+    block.extend_from_slice(raw);
+    Ok(block)
 }
 
 /// A decoded, read-only view over trace pack bytes.
@@ -169,6 +233,9 @@ pub struct TracePackHeader {
     pub trace_count: usize,
     pub span_count: u64,
     pub directory_offset: usize,
+    /// Version 3 packs frame each block with a codec byte. Version 2 packs do
+    /// not.
+    pub block_framed: bool,
 }
 
 /// One trace's location inside a pack.
@@ -183,23 +250,35 @@ pub struct TraceBlockRef {
 /// Decodes the header without reading the rest of the pack. A range reader
 /// fetches these bytes first, then the directory, then one block.
 pub fn decode_trace_pack_header(bytes: &[u8]) -> Result<TracePackHeader, TracePackError> {
-    if bytes.len() < HEADER_LEN {
+    if bytes.len() < MAGIC.len() {
         return Err(TracePackError::Truncated { len: bytes.len() });
     }
-    if bytes[..MAGIC.len()] != MAGIC {
+
+    let block_framed = if bytes[..MAGIC.len()] == MAGIC {
+        if bytes.len() < HEADER_LEN {
+            return Err(TracePackError::Truncated { len: bytes.len() });
+        }
+        // Version 3 always frames blocks; the flag records the framing for
+        // future codec changes.
+        let flags = bytes[HEADER_LEN_V2];
+        flags & COMPRESSED_BLOCKS == COMPRESSED_BLOCKS
+    } else if bytes[..MAGIC.len()] == MAGIC_V2 {
+        false
+    } else {
         return Err(TracePackError::BadMagic);
-    }
+    };
 
     Ok(TracePackHeader {
         trace_count: read_u32(bytes, MAGIC.len())? as usize,
         span_count: read_u64(bytes, MAGIC.len() + 4)?,
         directory_offset: read_u64(bytes, MAGIC.len() + 12)? as usize,
+        block_framed,
     })
 }
 
 /// Decodes and validates a trace pack from its bytes.
 pub fn decode_trace_pack(bytes: &[u8]) -> Result<TracePack<'_>, TracePackError> {
-    if bytes.len() < HEADER_LEN + FOOTER_LEN {
+    if bytes.len() < HEADER_LEN_V2 + FOOTER_LEN {
         return Err(TracePackError::Truncated { len: bytes.len() });
     }
 
@@ -264,11 +343,13 @@ pub fn find_trace_block(
     Ok(None)
 }
 
-/// Decodes one trace block and verifies its checksum.
+/// Decodes one trace block and verifies its checksum. A version 3 block starts
+/// with a codec byte; a version 2 block is raw span JSON.
 pub fn decode_trace_block(
     block: &[u8],
     span_count: u32,
     block_crc32: u32,
+    block_framed: bool,
 ) -> Result<Vec<Span>, TracePackError> {
     let found = checksum(block);
     if found != block_crc32 {
@@ -278,29 +359,58 @@ pub fn decode_trace_block(
         });
     }
 
+    let payload = if block_framed {
+        decode_block_payload(block)?
+    } else {
+        Cow::Borrowed(block)
+    };
+
     let mut spans = Vec::with_capacity(span_count as usize);
     let mut pos = 0;
 
-    while pos < block.len() {
-        let span_len = read_u32(block, pos)? as usize;
+    while pos < payload.len() {
+        let span_len = read_u32(&payload, pos)? as usize;
         let value_start = pos + 4;
         let value_end = value_start
             .checked_add(span_len)
-            .ok_or(TracePackError::Truncated { len: block.len() })?;
-        let value = block
+            .ok_or(TracePackError::Truncated { len: payload.len() })?;
+        let value = payload
             .get(value_start..value_end)
-            .ok_or(TracePackError::Truncated { len: block.len() })?;
+            .ok_or(TracePackError::Truncated { len: payload.len() })?;
         spans.push(serde_json::from_slice(value)?);
         pos = value_end;
     }
 
-    if pos != block.len() {
+    if pos != payload.len() {
         return Err(TracePackError::TrailingBytes {
-            extra: block.len() - pos,
+            extra: payload.len() - pos,
         });
     }
 
     Ok(spans)
+}
+
+/// Unwraps a version 3 block's codec byte into raw span bytes.
+fn decode_block_payload(block: &[u8]) -> Result<Cow<'_, [u8]>, TracePackError> {
+    let Some((&codec, rest)) = block.split_first() else {
+        return Err(TracePackError::Truncated { len: block.len() });
+    };
+
+    match codec {
+        BLOCK_RAW => Ok(Cow::Borrowed(rest)),
+        BLOCK_ZSTD => {
+            let raw_len = read_u32(rest, 0)?;
+            if raw_len as usize > MAX_BLOCK_BYTES {
+                return Err(TracePackError::BlockTooLarge { len: raw_len });
+            }
+            let compressed = rest
+                .get(4..)
+                .ok_or(TracePackError::Truncated { len: rest.len() })?;
+            let raw = zstd::bulk::decompress(compressed, raw_len as usize)?;
+            Ok(Cow::Owned(raw))
+        }
+        other => Err(TracePackError::UnsupportedBlockCodec { codec: other }),
+    }
 }
 
 impl TracePack<'_> {
@@ -348,7 +458,13 @@ impl TracePack<'_> {
                 total: self.bytes.len(),
             })?;
 
-        decode_trace_block(bytes, block.span_count, block.block_crc32).map(Some)
+        decode_trace_block(
+            bytes,
+            block.span_count,
+            block.block_crc32,
+            self.header.block_framed,
+        )
+        .map(Some)
     }
 }
 
@@ -658,6 +774,74 @@ mod tests {
             decode_trace_pack(&bytes[..10]).expect_err("pack shorter than a header should fail");
         assert!(matches!(tiny, TracePackError::Truncated { .. }));
     }
+
+    #[test]
+    fn repeated_payloads_compress_and_round_trip() {
+        let mut trace = sample_trace("trace-compressed", &["a"]);
+        trace.spans[0].output = Some(json!({
+            "text": "the same long model output ".repeat(4096),
+        }));
+        let raw_len = serde_json::to_vec(&trace.spans[0]).unwrap().len();
+
+        let bytes = encode_trace_pack(std::slice::from_ref(&trace)).expect("pack should encode");
+        let pack = decode_trace_pack(&bytes).expect("pack should decode");
+
+        assert_eq!(
+            pack.read_trace("trace-compressed")
+                .expect("lookup should succeed")
+                .expect("trace should exist"),
+            trace.spans
+        );
+        assert!(
+            bytes.len() < raw_len,
+            "compressed pack {} should be smaller than raw span {}",
+            bytes.len(),
+            raw_len
+        );
+        assert!(pack.header.block_framed);
+    }
+
+    #[test]
+    fn a_version_2_pack_still_decodes() {
+        let trace = sample_trace("trace-v2", &["a", "b"]);
+        let mut block = Vec::new();
+        for span in &trace.spans {
+            let value = serde_json::to_vec(span).expect("span should encode");
+            block.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            block.extend_from_slice(&value);
+        }
+
+        let entry_offsets_pos = HEADER_LEN_V2 + block.len();
+        let entries_pos = entry_offsets_pos + 8;
+        let mut pack = Vec::new();
+        pack.extend_from_slice(&MAGIC_V2);
+        pack.extend_from_slice(&1u32.to_le_bytes());
+        pack.extend_from_slice(&(trace.spans.len() as u64).to_le_bytes());
+        pack.extend_from_slice(&(entry_offsets_pos as u64).to_le_bytes());
+        pack.extend_from_slice(&block);
+        pack.extend_from_slice(&(entries_pos as u64).to_le_bytes());
+        pack.extend_from_slice(&(trace.trace_id.len() as u16).to_le_bytes());
+        pack.extend_from_slice(trace.trace_id.as_bytes());
+        pack.extend_from_slice(&(trace.spans.len() as u32).to_le_bytes());
+        pack.extend_from_slice(&(HEADER_LEN_V2 as u64).to_le_bytes());
+        pack.extend_from_slice(&(block.len() as u64).to_le_bytes());
+        pack.extend_from_slice(&checksum(&block).to_le_bytes());
+
+        let checksum = checksum(&pack);
+        pack.extend_from_slice(&checksum.to_le_bytes());
+
+        let header = decode_trace_pack_header(&pack[..TRACE_PACK_HEADER_LEN])
+            .expect("version 2 header should decode");
+        assert!(!header.block_framed);
+        let decoded = decode_trace_pack(&pack).expect("version 2 pack should decode");
+        assert_eq!(
+            decoded
+                .read_trace("trace-v2")
+                .expect("lookup should succeed")
+                .expect("trace should exist"),
+            trace.spans
+        );
+    }
 }
 
 #[cfg(kani)]
@@ -668,7 +852,11 @@ mod verify {
     /// opaque payload bytes, one directory entry. No serde is involved, so
     /// this harness stays solver-friendly; span payloads are never parsed.
     fn minimal_pack(trace_id: &str, payload: &[u8]) -> Vec<u8> {
-        let block_len = payload.len() + 4;
+        let mut block = Vec::new();
+        block.push(0);
+        block.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        block.extend_from_slice(payload);
+        let block_len = block.len();
         let entry_offsets_pos = HEADER_LEN + block_len;
         let entries_pos = entry_offsets_pos + 8;
 
@@ -677,15 +865,15 @@ mod verify {
         pack.extend_from_slice(&1u32.to_le_bytes());
         pack.extend_from_slice(&1u64.to_le_bytes());
         pack.extend_from_slice(&(entry_offsets_pos as u64).to_le_bytes());
-        pack.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        pack.extend_from_slice(payload);
+        pack.push(COMPRESSED_BLOCKS);
+        pack.extend_from_slice(&block);
         pack.extend_from_slice(&(entries_pos as u64).to_le_bytes());
         pack.extend_from_slice(&(trace_id.len() as u16).to_le_bytes());
         pack.extend_from_slice(trace_id.as_bytes());
         pack.extend_from_slice(&1u32.to_le_bytes());
         pack.extend_from_slice(&(HEADER_LEN as u64).to_le_bytes());
         pack.extend_from_slice(&(block_len as u64).to_le_bytes());
-        pack.extend_from_slice(&checksum(payload).to_le_bytes());
+        pack.extend_from_slice(&checksum(&block).to_le_bytes());
 
         let checksum = checksum(&pack);
         pack.extend_from_slice(&checksum.to_le_bytes());

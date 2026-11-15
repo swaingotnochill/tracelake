@@ -7,9 +7,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 use tracelake_core::{
-    BloomFilter, SegmentEntry, SegmentFile, SegmentFileKind, SegmentManifest, Span, Tombstone,
-    TombstoneKey, Trace, decode_tombstone_key, decode_trace_pack, encode_span_storage_key,
-    encode_trace_pack,
+    BloomFilter, SegmentEntry, SegmentFile, SegmentFileKind, SegmentManifest, SegmentTier, Span,
+    Tombstone, TombstoneKey, Trace, decode_tombstone_key, decode_trace_pack,
+    encode_span_storage_key, encode_trace_pack,
 };
 use tracelake_ingest::TraceLakeDb;
 
@@ -212,6 +212,7 @@ pub struct Compactor {
     owner: String,
     max_spans_per_segment: usize,
     max_segments_per_pass: usize,
+    tier: SegmentTier,
 }
 
 impl Compactor {
@@ -224,7 +225,14 @@ impl Compactor {
             owner: crate::owner_token(),
             max_spans_per_segment: usize::MAX,
             max_segments_per_pass: usize::MAX,
+            tier: SegmentTier::Hot,
         }
+    }
+
+    /// Sets the storage tier recorded on segments this compactor publishes.
+    pub fn with_tier(mut self, tier: SegmentTier) -> Self {
+        self.tier = tier;
+        self
     }
 
     /// Bounds one segment by span count, splitting at trace boundaries. A
@@ -552,6 +560,7 @@ impl Compactor {
             segment_id: segment_id.to_string(),
             trace_count: stats.trace_count,
             span_count: stats.span_count,
+            tier: self.tier,
             files: vec![
                 pack_file,
                 bloom_file,

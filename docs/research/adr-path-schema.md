@@ -244,8 +244,11 @@ Rules:
   schema indexes every attribute. The segment's `text_paths` records which
   regime produced it.
 
-The trace pack keeps full payloads. List queries read `.traces` and `.columns`;
-only a full trace fetch reads `.tracepack`. This is late materialization.
+The trace pack keeps full payloads, compressed per trace block with Zstd when
+that is smaller. List queries read `.traces` and `.columns`; only a full trace
+fetch reads `.tracepack`. This is late materialization. Segments also carry a
+`hot`/`warm`/`cold` tier: hot and warm blocks may be cached on local disk,
+while cold blocks always read object storage.
 
 ## Query semantics
 
