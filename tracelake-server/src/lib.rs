@@ -9,6 +9,7 @@ pub mod table_handler;
 use limits::{Limits, TenantLimiter};
 use slatedb::object_store::ObjectStore;
 use std::sync::Arc;
+use tracelake_compact::PathSchemaCatalog;
 use tracelake_ingest::TraceLakeDb;
 use tracelake_query::TraceLakeReader;
 
@@ -24,6 +25,7 @@ pub struct AppState {
     pub db: TraceLakeDb,
     pub store: Arc<dyn ObjectStore>,
     pub reader: TraceLakeReader,
+    pub schemas: Arc<PathSchemaCatalog>,
     pub base_path: String,
     pub limits: Arc<TenantLimiter>,
 }
@@ -43,10 +45,12 @@ impl AppState {
         limits: Limits,
     ) -> Self {
         let reader = TraceLakeReader::new(db.clone(), Arc::clone(&store), base_path);
+        let schemas = Arc::new(PathSchemaCatalog::new(Arc::clone(&store), base_path));
         Self {
             db,
             store,
             reader,
+            schemas,
             base_path: base_path.to_string(),
             limits: Arc::new(TenantLimiter::new(limits)),
         }
@@ -76,6 +80,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             "/v1/retention",
             axum::routing::post(ingest_handler::post_retention),
+        )
+        .route(
+            "/v1/namespaces/{tenant_id}/{namespace}/schema",
+            axum::routing::get(query_handler::get_path_schema),
         )
         .route(
             "/v1/tables/{tenant_id}/{namespace}/{table}/schema",
@@ -316,6 +324,49 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.as_array().map(Vec::len), Some(1));
         assert_eq!(body[0]["trace_id"], "trace-1");
+    }
+
+    #[tokio::test]
+    async fn ingested_attributes_are_exposed_as_a_path_schema() {
+        let app = build_router(test_state().await);
+        let mut span = example_span("trace-1", "span-a", 1);
+        span.attributes = json!({
+            "user_id": "u1",
+            "experiment": { "variant": 2 },
+            "score": 0.5,
+            "tags": ["a", "b"]
+        });
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [span] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/namespaces/tenantid-1/default/schema",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["paths"]["attributes.user_id"]["field_type"], "string");
+        assert_eq!(
+            body["paths"]["attributes.experiment.variant"]["field_type"],
+            "i64"
+        );
+        assert_eq!(body["paths"]["attributes.score"]["field_type"], "f64");
+        assert_eq!(
+            body["paths"]["attributes.tags"]["field_type"],
+            json!({ "array": "string" })
+        );
+
+        let (status, _) = call(app, "GET", "/v1/namespaces/tenantid-1/absent/schema", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

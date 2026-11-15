@@ -41,6 +41,12 @@ pub async fn post_spans(
         .await
         .map_err(|error| ingest_error_response(&error))?;
 
+    // Schema inference is derived metadata. A durable span write must not be
+    // reported as failed because its schema could not be updated.
+    if let Err(error) = state.schemas.observe_spans(&body.spans).await {
+        eprintln!("path schema observation failed: {error}");
+    }
+
     Ok((
         StatusCode::OK,
         Json(WrittenBody {

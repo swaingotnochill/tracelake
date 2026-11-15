@@ -351,7 +351,13 @@ tracelake/
 Steps 1 to 11 of the build order are implemented: ingest, trace fetch, search,
 Tantivy text search, Parquet column files with DataFusion aggregation, the HTTP
 API, custom table schemas with evolution, inspect-ai eval storage, and the
-benchmark suite. Alpha readiness, security posture, and gaps against SmithDB and
+benchmark suite.
+
+Phase 1 of the custom-trace-field path schema is also in place: ingestion infers
+`Span.attributes` paths and their types into a per-namespace catalog, and
+`GET /v1/namespaces/{tenant}/{namespace}/schema` returns it. The path index,
+path filters, projection, and declared rollups are the next phases; see
+[docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and
 [docs/research/gap-analysis.md](docs/research/gap-analysis.md). Measured

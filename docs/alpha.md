@@ -15,6 +15,7 @@ is explicitly out of scope.
 | Aggregate spans | `POST /v1/spans/aggregate` | `aggregate.rs`, server e2e |
 | Define a table | `PUT /v1/tables/{t}/{ns}/{table}/schema` | schema registry tests |
 | Evolve a table | register a compatible shape | `evolve` property tests, server e2e |
+| Inspect inferred span paths | `GET /v1/namespaces/{t}/{ns}/schema` | `path_schema` property tests, catalog and server tests |
 | Write and query records | `POST .../records`, `GET .../records/{id}`, `POST .../query` | `record_query` tests |
 | Aggregate records | `POST .../aggregate` | `aggregate.rs`, server e2e |
 | Ingest inspect-ai evals | `POST /v1/evals` | `inspect_ai.rs`, example log |
@@ -94,6 +95,11 @@ is explicitly out of scope.
   segment whose bloom names a tombstoned id, drops the deleted rows, removes a
   segment that becomes empty, and deletes the old files. Retention deletes
   traces whose latest span starts before the cutoff.
+- Ingest observes `Span.attributes` and infers a per-namespace path schema.
+  Paths are typed, and a changed type is kept as an epoch; an incompatible change
+  becomes `json` and records a conflict. The schema is persisted only when its
+  shape changes and is exposed at `GET /v1/namespaces/{tenant}/{namespace}/schema`.
+  Path filters, projection, and declared rollups are not implemented yet.
 - Bind to loopback or a private network. There is no authentication.
 
 ## Out of scope for alpha

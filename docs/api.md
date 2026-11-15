@@ -150,6 +150,50 @@ Response:
 }
 ```
 
+## Path schema
+
+```text
+GET /v1/namespaces/{tenant_id}/{namespace}/schema
+```
+
+Returns the inferred path schema for spans in one namespace. Ingestion observes
+`Span.attributes` and records each path with its inferred type, epoch, and index
+flags. A path that changes type keeps its old segments; an incompatible change
+becomes `json` and increments the conflict count. The endpoint returns 404 until
+the namespace has observed at least one path.
+
+```json
+{
+  "version": 2,
+  "tenant_id": "acme",
+  "namespace": "prod",
+  "collection": "spans",
+  "paths": {
+    "attributes.user_id": {
+      "path": "attributes.user_id",
+      "field_type": "string",
+      "nullable": true,
+      "filterable": true,
+      "sortable": true,
+      "group_by": true,
+      "full_text_search": false,
+      "materialize": false,
+      "strict": false,
+      "declared": false,
+      "max_indexed_bytes": 65536,
+      "epoch": 1,
+      "observations": 1,
+      "conflicts": 0
+    }
+  },
+  "truncated": false
+}
+```
+
+Path filtering, projection, and declarations are the next phase. Today the
+schema is descriptive: it tells a client which custom fields exist and how they
+were typed, but search still uses the core filters.
+
 ## Tables
 
 A table is a typed schema with a primary key. One schema is registered per

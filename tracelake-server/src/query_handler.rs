@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
-use tracelake_core::Trace;
+use tracelake_core::{NamespaceSchema, Trace};
 use tracelake_query::{AggregateRequest, AggregateResult, QueryError, TraceSearch, TraceSummary};
 
 use crate::limits::LimitError;
@@ -94,6 +94,49 @@ pub async fn post_span_aggregate(
         .map_err(|error| query_error_response(&error))?;
 
     Ok((StatusCode::OK, Json(result)))
+}
+
+/// Reads the inferred path schema for one namespace.
+pub async fn get_path_schema(
+    State(state): State<AppState>,
+    Path((tenant_id, namespace)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<NamespaceSchema>), (StatusCode, Json<ErrorBody>)> {
+    validate_namespace(&tenant_id, &namespace)?;
+
+    match state.schemas.read_schema(&tenant_id, &namespace).await {
+        Ok(Some(schema)) => Ok((StatusCode::OK, Json(schema))),
+        Ok(None) => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                error: format!("no path schema for {tenant_id}/{namespace}"),
+            }),
+        )),
+        Err(error) => {
+            eprintln!("internal error: {error}");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorBody {
+                    error: "internal error".to_string(),
+                }),
+            ))
+        }
+    }
+}
+
+fn validate_namespace(
+    tenant_id: &str,
+    namespace: &str,
+) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    tracelake_core::validate_path_segment("tenant_id", tenant_id)
+        .and_then(|_| tracelake_core::validate_path_segment("namespace", namespace))
+        .map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorBody {
+                    error: error.to_string(),
+                }),
+            )
+        })
 }
 
 /// Maps a rejected request: too many in flight, or the timeout elapsed.

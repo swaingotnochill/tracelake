@@ -152,6 +152,7 @@ tracelake/
       manifest_writer.rs        # builds .manifest
       schema_store.rs           # registers and loads table schemas
       path_schema_store.rs      # per-namespace path schema objects
+      path_schema_catalog.rs    # caches and persists inferred span path schemas
       record_compactor.rs       # builds record segments per table
       record_stats_writer.rs    # per-field bounds for record pruning
       text_indexer.rs           # Tantivy index build, storage, and search

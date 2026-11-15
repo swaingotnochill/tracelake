@@ -127,6 +127,35 @@
   "scanned_segments": 4,
   "pruned_segments": 0
 }</code></pre>
+<h2 id="path-schema">Path schema</h2>
+<pre><code class="language-text">GET /v1/namespaces/{tenant_id}/{namespace}/schema</code></pre>
+<p>Returns the inferred path schema for spans in one namespace. Ingestion observes <code>Span.attributes</code> and records each path with its inferred type, epoch, and index flags. A path that changes type keeps its old segments; an incompatible change becomes <code>json</code> and increments the conflict count. The endpoint returns 404 until the namespace has observed at least one path.</p>
+<pre><code class="language-json">{
+  "version": 2,
+  "tenant_id": "acme",
+  "namespace": "prod",
+  "collection": "spans",
+  "paths": {
+    "attributes.user_id": {
+      "path": "attributes.user_id",
+      "field_type": "string",
+      "nullable": true,
+      "filterable": true,
+      "sortable": true,
+      "group_by": true,
+      "full_text_search": false,
+      "materialize": false,
+      "strict": false,
+      "declared": false,
+      "max_indexed_bytes": 65536,
+      "epoch": 1,
+      "observations": 1,
+      "conflicts": 0
+    }
+  },
+  "truncated": false
+}</code></pre>
+<p>Path filtering, projection, and declarations are the next phase. Today the schema is descriptive: it tells a client which custom fields exist and how they were typed, but search still uses the core filters.</p>
 <h2 id="tables">Tables</h2>
 <p>A table is a typed schema with a primary key. One schema is registered per tenant, namespace, and table. A compatible change becomes the next version. Field names use letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>, up to 128 bytes.</p>
 <h3 id="register-a-schema">Register a schema</h3>

@@ -4,6 +4,11 @@ Date: 2026-11-15.
 
 Status: accepted.
 
+Implementation status: Phase 1 foundation landed. Paths are parsed, inferred
+from `Span.attributes` at ingest, cached and persisted per namespace, and
+exposed at `GET /v1/namespaces/{tenant}/{namespace}/schema`. Segment path
+indexes, path filters, projection, and trace rollups are still ahead.
+
 ## Problem
 
 The database stores one fixed span envelope. Everything a user adds that is not
