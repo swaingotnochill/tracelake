@@ -55,6 +55,11 @@ catches that. That is the boundary, stated plainly.
 | compact writers (bloom/stats/manifest/pack) | INTEGRATION | byte-exact segment round-trips | `compactor.rs` tests |
 | ingest `TraceLakeDb` | INTEGRATION | write/read/isolation/100K | `db.rs` tests |
 | `schema::TableSchema::validate` / `record_id` / `fingerprint` / `validate_shape` | PROPERTY | generated shapes: a record built from its schema validates, a dropped required field, an undeclared field, and a wrong-typed value are each reported; fingerprint is stable for one shape and changes with the shape; a loaded shape without its primary key is refused | `tests/prop_schema.rs` |
+| `path_schema::Path::parse` / `Display` | PROPERTY | generated paths round-trip through canonical text; every emitted path reparses; malformed strings are refused | `tests/prop_path_schema.rs`, `path_schema.rs` tests |
+| `path_schema::merge_types` | PROPERTY | merging is commutative, associative, and idempotent on generated types | `tests/prop_path_schema.rs` |
+| `path_schema::extract_paths` | PROPERTY | deterministic extraction; every emitted path reparses and keeps its root prefix; depth and path-count bounds truncate instead of failing | `tests/prop_path_schema.rs`, `path_schema.rs` tests |
+| `path_schema::NamespaceSchema::observe` / `validate_shape` | PROPERTY + INTEGRATION | observing generated extractions yields a valid shape; numeric widening bumps the epoch without a conflict, an incompatible change becomes `json` and records a conflict; an unchanged observation does not bump the version | `tests/prop_path_schema.rs`, `path_schema.rs` tests |
+| `compact::path_schema_store` | INTEGRATION | absent schema reads as none, a schema round-trips, tenant/namespace/collection are isolated, and a stored shape with an invalid path is refused | `path_schema_store.rs` tests |
 | `record_pack::encode/decode_record_pack` | PROVEN (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
 | `query::record_matches` | PROPERTY | `and` and `or` follow their laws; `ge` equals `eq` or `gt`; `le` equals `eq` or `lt`; absent and null fields never match a comparison | `src/record_query/verification.rs` |
 | `query::record_stats_may_match` | PROPERTY | prune soundness: if a segment is pruned, no record it held satisfies the filter | same |
@@ -129,6 +134,9 @@ non-blocking) on `tracelake-core`.
   planned; Miri is insurance — the codebase has no `unsafe` today.
 - `summarize_trace` deserves direct PROPERTY-tier coverage once search
   summaries stabilize.
+- The path grammar, JSON extraction, and namespace path schema are PROPERTY and
+  INTEGRATION tier. Kani is not wired for symbolic `String` or `serde_json::Value`;
+  `merge_types` is finite but recursive and can gain a harness later.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column

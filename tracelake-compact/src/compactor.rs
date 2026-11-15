@@ -36,6 +36,9 @@ pub enum CompactError {
     #[error("schema cannot evolve: {0}")]
     Evolution(#[from] tracelake_core::EvolutionError),
 
+    #[error("path schema is invalid: {0}")]
+    PathSchema(#[from] tracelake_core::PathSchemaError),
+
     #[error("text index failed: {0}")]
     Text(#[from] crate::text_indexer::TextIndexError),
 

@@ -1,6 +1,7 @@
 pub mod bloom;
 mod crc;
 pub mod key;
+pub mod path_schema;
 pub mod record_pack;
 pub mod schema;
 pub mod segment;
@@ -15,6 +16,13 @@ pub use key::{
     namespace_record_prefix, record_prefix, record_root_prefix, record_tombstone_prefix,
     span_root_prefix, tenant_prefix, tombstone_root_prefix, trace_prefix, trace_tombstone_prefix,
     validate_path_segment,
+};
+
+pub use path_schema::{
+    DEFAULT_MAX_INDEXED_VALUE_BYTES, ExtractLimits, ExtractedPaths, MAX_EXTRACTED_PATHS,
+    MAX_EXTRACTION_DEPTH, MAX_INDEXED_VALUE_BYTES, MAX_PATH_BYTES, MAX_PATH_SEGMENTS,
+    MAX_SCHEMA_PATHS, NamespaceSchema, Path, PathError, PathSchema, PathSchemaError, PathSegment,
+    PathType, extract_paths, infer_value_type, merge_types,
 };
 
 pub use schema::{
