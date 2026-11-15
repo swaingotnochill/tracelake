@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path as FsPath;
-use tantivy::collector::TopDocs;
+use tantivy::collector::DocSetCollector;
 use tantivy::query::QueryParser;
 use tantivy::schema::{OwnedValue, STORED, STRING, Schema, TEXT, Value as TantivyValue};
 use tantivy::{Index, IndexWriter, TantivyDocument};
@@ -192,8 +192,8 @@ pub fn build_text_index_with_paths(
     collect_container(cached._dir.path())
 }
 
-/// Runs one text query against an open index and returns matching trace_ids,
-/// best score first.
+/// Runs one text query against an open index and returns up to `limit` unique
+/// trace ids. The caller re-ranks traces, so score order is not needed.
 pub fn search_index(
     index: &Index,
     text_query: &str,
@@ -207,11 +207,14 @@ pub fn search_index(
         vec![fields.name, fields.input, fields.output, fields.error],
     );
     let query = parser.parse_query(text_query)?;
-    let top = searcher.search(&query, &TopDocs::with_limit(limit.max(1)))?;
+    // Collect documents rather than a top-N document list: one trace can
+    // match on several spans, so a document limit would return fewer than
+    // `limit` traces.
+    let docs = searcher.search(&query, &DocSetCollector)?;
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut trace_ids = Vec::new();
-    for (_score, address) in top {
+    for address in docs {
         let document: TantivyDocument = searcher.doc(address)?;
         let Some(value) = document.get_first(fields.trace_id) else {
             continue;
@@ -221,6 +224,9 @@ pub fn search_index(
         };
         if seen.insert(trace_id.to_string()) {
             trace_ids.push(trace_id.to_string());
+            if trace_ids.len() >= limit.max(1) {
+                break;
+            }
         }
     }
 
@@ -242,23 +248,24 @@ pub fn search_text_index(
 }
 
 /// Searches one JSON path inside an open index. `path` is a full path such as
-/// `attributes.tool_output`; the JSON field stores the attribute object.
+/// `attributes.tool_output`; the JSON field stores the attribute object. Every
+/// matching trace is returned because the final result limit applies to
+/// traces, not documents.
 pub fn search_path_index(
     index: &Index,
     path: &str,
     text_query: &str,
-    limit: usize,
 ) -> Result<Vec<String>, TextIndexError> {
     let fields = text_schema();
     let reader = index.reader()?;
     let searcher = reader.searcher();
     let parser = QueryParser::for_index(index, vec![fields.attributes]);
     let query = parser.parse_query(&format!("{path}:{text_query}"))?;
-    let top = searcher.search(&query, &TopDocs::with_limit(limit.max(1)))?;
+    let docs = searcher.search(&query, &DocSetCollector)?;
 
     let mut seen = HashSet::new();
     let mut trace_ids = Vec::new();
-    for (_score, address) in top {
+    for address in docs {
         let document: TantivyDocument = searcher.doc(address)?;
         let Some(value) = document.get_first(fields.trace_id) else {
             continue;
@@ -278,12 +285,11 @@ pub fn search_path_text_index(
     bytes: &[u8],
     path: &str,
     text_query: &str,
-    limit: usize,
 ) -> Result<Vec<String>, TextIndexError> {
     let dir = TempDir::new()?;
     unpack_container(bytes, dir.path())?;
     let index = Index::open_in_dir(dir.path())?;
-    search_path_index(&index, path, text_query, limit)
+    search_path_index(&index, path, text_query)
 }
 
 fn clip(text: &str) -> String {
@@ -512,12 +518,12 @@ mod tests {
         let bytes = build_text_index(&traces).expect("index builds");
 
         assert_eq!(
-            search_path_text_index(&bytes, "attributes.tool_output", "timeout", 10)
+            search_path_text_index(&bytes, "attributes.tool_output", "timeout")
                 .expect("path search"),
             vec!["trace-attr".to_string()]
         );
         assert_eq!(
-            search_path_text_index(&bytes, "attributes.nested.user.id", "u1", 10)
+            search_path_text_index(&bytes, "attributes.nested.user.id", "u1")
                 .expect("nested path search"),
             vec!["trace-attr".to_string()]
         );

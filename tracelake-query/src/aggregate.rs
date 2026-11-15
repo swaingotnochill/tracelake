@@ -94,7 +94,8 @@ impl AggregateMetric {
     }
 
     fn expression(&self) -> String {
-        let alias = self.alias();
+        // Path fields contain dots, so the alias must be quoted as well.
+        let alias = quote(&self.alias());
         match self {
             AggregateMetric::Count => format!("count(*) AS {alias}"),
             AggregateMetric::Sum { field } => {
@@ -897,7 +898,7 @@ mod tests {
         assert!(sql.contains("GROUP BY \"model\""));
         assert!(sql.contains("ORDER BY \"model\""));
         assert!(sql.contains("LIMIT 10"));
-        assert!(sql.contains("approx_percentile_cont(\"latency_ms\", 0.95) AS p95_latency_ms"));
+        assert!(sql.contains("approx_percentile_cont(\"latency_ms\", 0.95) AS \"p95_latency_ms\""));
         assert!(
             build_sql(&request(), &["SELECT 1".to_string()], Some("trace_id"))
                 .contains("WHERE \"trace_id\" NOT IN (SELECT \"id\" FROM tombstones)")
@@ -1140,16 +1141,21 @@ mod tests {
     async fn a_materialized_path_can_be_grouped() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut schema = tracelake_core::NamespaceSchema::new("tenantid-1", "default", "spans");
-        schema
-            .declare(
-                "attributes.user_id",
-                &tracelake_core::PathDeclaration {
-                    field_type: Some(tracelake_core::PathType::String),
-                    materialize: Some(true),
-                    ..tracelake_core::PathDeclaration::default()
-                },
-            )
-            .expect("path declaration should succeed");
+        for (path, field_type) in [
+            ("attributes.user_id", tracelake_core::PathType::String),
+            ("attributes.latency_ms", tracelake_core::PathType::I64),
+        ] {
+            schema
+                .declare(
+                    path,
+                    &tracelake_core::PathDeclaration {
+                        field_type: Some(field_type),
+                        materialize: Some(true),
+                        ..tracelake_core::PathDeclaration::default()
+                    },
+                )
+                .expect("path declaration should succeed");
+        }
         tracelake_compact::write_path_schema(&store, BASE_PATH, &schema)
             .await
             .expect("path schema should write");
@@ -1158,7 +1164,7 @@ mod tests {
             span(
                 "trace-one",
                 "one-a",
-                json!({ "user_id": "u1" }),
+                json!({ "user_id": "u1", "latency_ms": 100 }),
                 "gpt-4o",
                 0.1,
                 1,
@@ -1166,7 +1172,7 @@ mod tests {
             span(
                 "trace-one",
                 "one-b",
-                json!({ "user_id": "u1" }),
+                json!({ "user_id": "u1", "latency_ms": 300 }),
                 "gpt-4o",
                 0.2,
                 2,
@@ -1174,7 +1180,7 @@ mod tests {
             span(
                 "trace-two",
                 "two-a",
-                json!({ "user_id": "u2" }),
+                json!({ "user_id": "u2", "latency_ms": 200 }),
                 "claude",
                 0.3,
                 3,
@@ -1198,7 +1204,12 @@ mod tests {
         );
         let request = AggregateRequest {
             group_by: vec!["attributes.user_id".to_string()],
-            metrics: vec![AggregateMetric::Count],
+            metrics: vec![
+                AggregateMetric::Count,
+                AggregateMetric::Avg {
+                    field: "attributes.latency_ms".to_string(),
+                },
+            ],
             filter: None,
             limit: 10,
         };
@@ -1214,6 +1225,7 @@ mod tests {
             .find(|row| row.get("attributes.user_id") == Some(&json!("u1")))
             .expect("u1 row");
         assert_eq!(u1.get("count"), Some(&json!(2)));
+        assert_eq!(u1.get("avg_attributes.latency_ms"), Some(&json!(200.0)));
     }
 
     #[tokio::test]

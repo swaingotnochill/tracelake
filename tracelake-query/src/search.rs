@@ -171,7 +171,7 @@ impl TraceLakeReader {
 
                 if let Some((path, text_query)) = path_text
                     && let Some(trace_ids) = self
-                        .search_segment_path_text(entry, path, text_query, search.limit)
+                        .search_segment_path_text(entry, path, text_query)
                         .await?
                 {
                     if trace_ids.is_empty() {
@@ -293,7 +293,6 @@ impl TraceLakeReader {
         entry: &SegmentEntry,
         path: &str,
         text_query: &str,
-        limit: usize,
     ) -> Result<Option<HashSet<String>>, QueryError> {
         if let Some(indexed) = &entry.stats.text_paths
             && !indexed.iter().any(|declared| declared == path)
@@ -315,7 +314,7 @@ impl TraceLakeReader {
             .bytes()
             .await?;
 
-        match search_path_text_index(&bytes, path, text_query, limit) {
+        match search_path_text_index(&bytes, path, text_query) {
             Ok(trace_ids) => Ok(Some(trace_ids.into_iter().collect())),
             // An older segment index has no JSON attribute field; the exact
             // span scan is still correct.

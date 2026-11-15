@@ -422,9 +422,9 @@ fn record_matches(
             }
             false
         }
-        RecordFilter::Eq { field, value } => compare(record, schema, field, value, |order| {
-            order == std::cmp::Ordering::Equal
-        })?,
+        // Boolean and JSON fields have equality but no ordering, so `Eq` uses
+        // `equals` rather than the ordering comparison.
+        RecordFilter::Eq { field, value } => field_equals(record, schema, field, value)?,
         RecordFilter::Gt { field, value } => compare(record, schema, field, value, |order| {
             order == std::cmp::Ordering::Greater
         })?,
@@ -438,6 +438,29 @@ fn record_matches(
             order != std::cmp::Ordering::Greater
         })?,
     })
+}
+
+fn field_equals(
+    record: &Record,
+    schema: &TableSchema,
+    field: &str,
+    value: &Value,
+) -> Result<bool, RecordError> {
+    let def = schema
+        .field(field)
+        .ok_or_else(|| RecordError::UnknownField {
+            name: field.to_string(),
+        })?;
+    let Some(stored) = record.get(field) else {
+        return Ok(false);
+    };
+    if stored.is_null() {
+        return Ok(false);
+    }
+
+    let stored = typed_value(def, stored)?;
+    let filter = typed_value(def, value)?;
+    Ok(stored.equals(&filter))
 }
 
 fn compare(

@@ -16,6 +16,7 @@ fn schema() -> TableSchema {
         .field("score", FieldType::F64)
         .field("completed_at", FieldType::Timestamp)
         .field("notes", FieldType::Json)
+        .field("passed", FieldType::Bool)
         .primary_key("sample_id")
         .build()
         .expect("schema should build")
@@ -31,6 +32,7 @@ fn record(id: &str, task: &str, score: f64) -> Record {
             "notes",
             json!({ "text": "a long payload the projection can skip" }),
         )
+        .set("passed", json!(id.len().is_multiple_of(2)))
 }
 
 async fn compact(store: &Arc<dyn ObjectStore>, records: &[Record]) {
@@ -79,6 +81,47 @@ async fn a_query_against_an_unregistered_table_is_rejected() {
         .expect_err("missing schema must fail");
 
     assert!(matches!(error, QueryError::SchemaMissing { .. }));
+}
+
+#[tokio::test]
+async fn equality_filters_match_bool_and_json_fields() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let records = vec![record("aa", "math", 0.5), record("bbb", "math", 0.5)];
+    let reader = reader_with_hot(&store, &records).await;
+
+    let passed = reader
+        .query_records(
+            "tenant-1",
+            "default",
+            "eval_samples",
+            &RecordQuery {
+                filter: Some(RecordFilter::eq("passed", json!(true))),
+                projection: Vec::new(),
+                limit: 10,
+            },
+        )
+        .await
+        .expect("boolean equality should query");
+    assert_eq!(passed.records.len(), 1);
+    assert_eq!(passed.records[0].get("sample_id"), Some(&json!("aa")));
+
+    let notes = reader
+        .query_records(
+            "tenant-1",
+            "default",
+            "eval_samples",
+            &RecordQuery {
+                filter: Some(RecordFilter::eq(
+                    "notes",
+                    json!({ "text": "a long payload the projection can skip" }),
+                )),
+                projection: Vec::new(),
+                limit: 10,
+            },
+        )
+        .await
+        .expect("JSON equality should query");
+    assert_eq!(notes.records.len(), 2);
 }
 
 #[tokio::test]

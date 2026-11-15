@@ -597,6 +597,17 @@ impl PathIndex {
         doc_trace_bytes: &[u8],
         doc_count: u32,
     ) -> Result<(Vec<String>, Vec<u32>), PathIndexError> {
+        // The counts come from a directory that may be corrupt. Bound them by
+        // the bytes actually read before allocating.
+        if trace_count as usize > trace_bytes.len() / 2 {
+            return Err(PathIndexError::Truncated);
+        }
+        if !doc_trace_bytes.len().is_multiple_of(4)
+            || doc_count as usize != doc_trace_bytes.len() / 4
+        {
+            return Err(PathIndexError::Truncated);
+        }
+
         let mut trace_reader = Reader::new(trace_bytes);
         let mut trace_ids = Vec::with_capacity(trace_count as usize);
         for _ in 0..trace_count {
@@ -1299,6 +1310,12 @@ mod tests {
                 .stats()
                 .may_match(PathComparison::Eq, &PathScalar::String("x".to_string()))
         );
+    }
+
+    #[test]
+    fn a_corrupt_mapping_count_is_rejected_before_allocating() {
+        assert!(PathIndex::decode_mapping(&[], 1_000_000, &[0u8; 8], 2).is_err());
+        assert!(PathIndex::decode_mapping(&[], 0, &[0u8; 4], 2).is_err());
     }
 
     #[test]
