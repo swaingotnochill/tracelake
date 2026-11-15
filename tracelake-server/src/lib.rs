@@ -82,6 +82,9 @@ impl AppState {
     pub async fn compact_once(
         &self,
     ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
+        if self.db.is_read_only() {
+            return Err(tracelake_compact::CompactError::ReadOnly);
+        }
         let _guard = self.compact_lock.lock().await;
 
         let entries = Compactor::new(Arc::clone(&self.store), self.base_path.clone())
@@ -557,6 +560,44 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["rows"][0]["count"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_read_only_server_serves_reads_and_rejects_writes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let writer = tracelake_ingest::TraceLakeDb::open(Arc::clone(&store), "hot")
+            .await
+            .expect("writer should open");
+        let span = example_span("trace-1", "span-a", 1);
+        writer
+            .put_spans(std::slice::from_ref(&span))
+            .await
+            .expect("span should write");
+        writer.flush().await.expect("writer should flush");
+        drop(writer);
+
+        let reader = tracelake_ingest::TraceLakeDb::open_read_only(Arc::clone(&store), "hot")
+            .await
+            .expect("reader should open");
+        let app = build_router(AppState::with_limits(
+            reader,
+            store,
+            BASE_PATH,
+            crate::limits::Limits::default(),
+        ));
+
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-1/default/trace-1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["spans"].as_array().map(Vec::len), Some(1));
+
+        let (status, _) = call(app, "POST", "/v1/spans", Some(json!({ "spans": [span] }))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

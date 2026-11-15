@@ -40,7 +40,8 @@ one process-local gate with `POST /v1/compact`. Manifests carry a generation and
 owner, and publication uses a conditional PUT on stores that support it; a stale
 writer is rejected. Bounded compaction passes are configured, and hot text
 search uses a base index plus deltas instead of rebuilding after every write.
-Multi-process serving remains ahead.
+A second server can open the hot store read-only with `TRACELAKE_READ_ONLY=1`;
+writes and compaction return 503, and one writer still owns the hot store.
 
 ## Problem
 

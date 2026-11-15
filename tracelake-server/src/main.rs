@@ -21,9 +21,16 @@ async fn main() {
     let settings = StoreSettings::from_env().expect("store settings should be valid");
     let store = settings.open().expect("object store should open");
 
-    let db = TraceLakeDb::open(Arc::clone(&store), &settings.hot_path())
-        .await
-        .expect("hot store should open");
+    let read_only = env_bool("TRACELAKE_READ_ONLY", false);
+    let db = if read_only {
+        TraceLakeDb::open_read_only(Arc::clone(&store), &settings.hot_path())
+            .await
+            .expect("read-only hot store should open")
+    } else {
+        TraceLakeDb::open(Arc::clone(&store), &settings.hot_path())
+            .await
+            .expect("hot store should open")
+    };
 
     let limits = Limits {
         query_timeout: Duration::from_millis(env_u64("TRACELAKE_QUERY_TIMEOUT_MS", 30_000)),
@@ -33,7 +40,7 @@ async fn main() {
     let state = AppState::with_limits(db, store, &settings.segment_path(), limits)
         .with_api_token(std::env::var("TRACELAKE_API_TOKEN").ok());
     let compact_interval_ms = env_u64("TRACELAKE_COMPACT_INTERVAL_MS", 30_000);
-    if compact_interval_ms > 0 {
+    if !read_only && compact_interval_ms > 0 {
         let background = state.clone();
         tokio::spawn(async move {
             loop {
@@ -57,7 +64,9 @@ async fn main() {
         limits.query_timeout.as_millis(),
         limits.max_concurrent_per_tenant
     );
-    println!("background compaction interval: {compact_interval_ms} ms (0 disables)");
+    println!(
+        "read only: {read_only}; background compaction interval: {compact_interval_ms} ms (0 disables)"
+    );
     println!("endpoints:");
     println!("  POST /v1/spans                                  ingest a batch of spans");
     println!("  POST /v1/compact                                compact the hot store");
@@ -73,5 +82,12 @@ fn env_u64(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
         .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(default)
 }

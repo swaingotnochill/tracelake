@@ -101,6 +101,14 @@ pub async fn post_retention(
 pub async fn post_compact(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
+    if state.db.is_read_only() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "database is read-only".to_string(),
+            }),
+        ));
+    }
     let (segments, record_segments) = state
         .compact_once()
         .await
@@ -117,6 +125,7 @@ pub async fn post_compact(
 fn ingest_error_response(error: &IngestError) -> (StatusCode, Json<ErrorBody>) {
     let status = match error {
         IngestError::Key(_) => StatusCode::BAD_REQUEST,
+        IngestError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 

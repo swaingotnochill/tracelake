@@ -15,4 +15,7 @@ pub enum IngestError {
 
     #[error("slatedb operation failed")]
     SlateDb(#[from] slatedb::Error),
+
+    #[error("hot store is read-only in this process")]
+    ReadOnly,
 }

@@ -317,6 +317,17 @@ impl TraceLakeReader {
             return Ok(HashSet::new());
         }
 
+        // A reader process has no write counter to invalidate the cache, so it
+        // rebuilds the hot index per query instead of serving a stale one.
+        if self.db.is_read_only() {
+            let traces = traces_of(hot_spans);
+            let index = build_cached_text_index(&traces)?;
+            self.hot_text.record_build();
+            return Ok(search_index(index.index(), text_query, limit)?
+                .into_iter()
+                .collect());
+        }
+
         let key = (tenant_id.to_string(), namespace.to_string());
         let version = self.db.write_version();
         let state = match self.hot_text.state(&key) {

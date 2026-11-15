@@ -308,6 +308,7 @@ async fn load_schema(
 fn ingest_error(error: IngestError) -> (StatusCode, Json<ErrorBody>) {
     let status = match &error {
         IngestError::Key(_) | IngestError::Record(_) => StatusCode::BAD_REQUEST,
+        IngestError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 

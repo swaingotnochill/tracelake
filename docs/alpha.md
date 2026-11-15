@@ -145,6 +145,11 @@ is explicitly out of scope.
 - The server compacts on an interval by default, in addition to
   `POST /v1/compact`. Manifest publication is generation-fenced on stores with
   conditional PUT; local filesystems fall back to an unconditional PUT.
+- `TRACELAKE_READ_ONLY=1` opens SlateDB with a reader handle. A read-only
+  server serves fetch, search, record query, and aggregation but rejects ingest,
+  delete, and compaction with 503. It sees data flushed by the writer and
+  published segments; its hot text index is rebuilt per query. One writer still
+  owns the hot store.
 - Authentication is optional. Set `TRACELAKE_API_TOKEN` to require
   `Authorization: Bearer <token>` on every route. Without it, bind to loopback
   or a private network. There is still no per-tenant authorization.

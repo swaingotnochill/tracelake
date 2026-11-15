@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use slatedb::object_store::{ObjectStore, memory::InMemory};
-use slatedb::{Db, WriteBatch};
+use slatedb::{Db, DbIterator, DbReader, WriteBatch};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracelake_core::{
@@ -27,9 +27,14 @@ pub struct StoredRecord {
 
 /// Thin SlateDB wrapper for writing and reading hot trace spans.
 /// Cloning shares the same underlying SlateDB handle.
+enum HotHandle {
+    Writer(Db),
+    Reader(Box<DbReader>),
+}
+
 #[derive(Clone)]
 pub struct TraceLakeDb {
-    db: Db,
+    handle: Arc<HotHandle>,
     writes: Arc<AtomicU64>,
 }
 
@@ -40,7 +45,20 @@ impl TraceLakeDb {
         let db = Db::builder(path, object_store).build().await?;
 
         Ok(Self {
-            db,
+            handle: Arc::new(HotHandle::Writer(db)),
+            writes: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Opens a read-only hot store. A write returns [`IngestError::ReadOnly`].
+    pub async fn open_read_only(
+        object_store: Arc<dyn ObjectStore>,
+        path: &str,
+    ) -> Result<Self, IngestError> {
+        let reader = DbReader::builder(path, object_store).build().await?;
+
+        Ok(Self {
+            handle: Arc::new(HotHandle::Reader(Box::new(reader))),
             writes: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -48,6 +66,59 @@ impl TraceLakeDb {
     /// Opens a TraceLake database backed by SlateDB's in-memory object store.
     pub async fn open_in_memory(path: &str) -> Result<Self, IngestError> {
         Self::open(Arc::new(InMemory::new()), path).await
+    }
+
+    /// Whether this process opened the hot store for reads only.
+    pub fn is_read_only(&self) -> bool {
+        matches!(&*self.handle, HotHandle::Reader(_))
+    }
+
+    /// Flushes the writer's memtable and WAL. Read-only handles reject it.
+    pub async fn flush(&self) -> Result<(), IngestError> {
+        match &*self.handle {
+            HotHandle::Writer(db) => {
+                db.flush().await?;
+                Ok(())
+            }
+            HotHandle::Reader(_) => Err(IngestError::ReadOnly),
+        }
+    }
+
+    async fn get_key(&self, key: Vec<u8>) -> Result<Option<Vec<u8>>, IngestError> {
+        let value = match &*self.handle {
+            HotHandle::Writer(db) => db.get(key).await?,
+            HotHandle::Reader(reader) => reader.get(key).await?,
+        };
+        Ok(value.map(|bytes| bytes.to_vec()))
+    }
+
+    async fn scan_prefix(&self, prefix: Vec<u8>) -> Result<DbIterator, IngestError> {
+        Ok(match &*self.handle {
+            HotHandle::Writer(db) => db.scan_prefix(prefix).await?,
+            HotHandle::Reader(reader) => reader.scan_prefix(prefix).await?,
+        })
+    }
+
+    async fn put_key(&self, key: Vec<u8>, value: Vec<u8>) -> Result<(), IngestError> {
+        match &*self.handle {
+            HotHandle::Writer(db) => {
+                db.put(key, value).await?;
+                self.record_write();
+                Ok(())
+            }
+            HotHandle::Reader(_) => Err(IngestError::ReadOnly),
+        }
+    }
+
+    async fn write_batch(&self, batch: WriteBatch) -> Result<(), IngestError> {
+        match &*self.handle {
+            HotHandle::Writer(db) => {
+                db.write(batch).await?;
+                self.record_write();
+                Ok(())
+            }
+            HotHandle::Reader(_) => Err(IngestError::ReadOnly),
+        }
     }
 
     /// Monotonic counter of writes to this hot store. Readers use it to know
@@ -65,10 +136,7 @@ impl TraceLakeDb {
         let key = encode_span_storage_key(span)?;
         let value = serde_json::to_vec(span)?;
 
-        self.db.put(key, value).await?;
-        self.record_write();
-
-        Ok(())
+        self.put_key(key, value).await
     }
 
     /// Writes multiple spans in one SlateDB batch.
@@ -81,9 +149,7 @@ impl TraceLakeDb {
             batch.put(key, value);
         }
 
-        self.db.write(batch).await?;
-        self.record_write();
-        Ok(())
+        self.write_batch(batch).await
     }
 
     /// Reads all spans for one trace from the hot SlateDB store in key order.
@@ -94,7 +160,7 @@ impl TraceLakeDb {
         trace_id: &str,
     ) -> Result<Vec<Span>, IngestError> {
         let prefix = trace_prefix(tenant_id, namespace, trace_id)?;
-        Self::scan_spans(&self.db, prefix).await
+        Self::scan_spans(self, prefix).await
     }
 
     /// Deletes every hot span of one trace and writes a tombstone that masks
@@ -106,7 +172,7 @@ impl TraceLakeDb {
         trace_id: &str,
     ) -> Result<usize, IngestError> {
         let prefix = trace_prefix(tenant_id, namespace, trace_id)?;
-        let mut iter = self.db.scan_prefix(prefix).await?;
+        let mut iter = self.scan_prefix(prefix).await?;
         let mut batch = WriteBatch::new();
         let mut deleted = 0;
 
@@ -119,8 +185,7 @@ impl TraceLakeDb {
             encode_trace_tombstone_key(tenant_id, namespace, trace_id)?,
             deleted_at_bytes(),
         );
-        self.db.write(batch).await?;
-        self.record_write();
+        self.write_batch(batch).await?;
 
         Ok(deleted)
     }
@@ -136,7 +201,7 @@ impl TraceLakeDb {
         record_id: &str,
     ) -> Result<bool, IngestError> {
         let key = encode_record_key(tenant_id, namespace, &schema.table, record_id)?;
-        let existed = self.db.get(key.clone()).await?.is_some();
+        let existed = self.get_key(key.clone()).await?.is_some();
 
         let mut batch = WriteBatch::new();
         batch.delete(key);
@@ -144,8 +209,7 @@ impl TraceLakeDb {
             encode_record_tombstone_key(tenant_id, namespace, &schema.table, record_id)?,
             deleted_at_bytes(),
         );
-        self.db.write(batch).await?;
-        self.record_write();
+        self.write_batch(batch).await?;
 
         Ok(existed)
     }
@@ -180,7 +244,7 @@ impl TraceLakeDb {
         &self,
         prefix: Vec<u8>,
     ) -> Result<Vec<(Vec<u8>, Tombstone)>, IngestError> {
-        let mut iter = self.db.scan_prefix(prefix).await?;
+        let mut iter = self.scan_prefix(prefix).await?;
         let mut tombstones = Vec::new();
 
         while let Some(kv) = iter.next().await? {
@@ -211,7 +275,6 @@ impl TraceLakeDb {
         cutoff: DateTime<Utc>,
     ) -> Result<usize, IngestError> {
         let mut iter = self
-            .db
             .scan_prefix(namespace_prefix(tenant_id, namespace)?)
             .await?;
         let mut by_trace: HashMap<String, TracePending> = HashMap::new();
@@ -243,8 +306,7 @@ impl TraceLakeDb {
             deleted += 1;
         }
 
-        self.db.write(batch).await?;
-        self.record_write();
+        self.write_batch(batch).await?;
         Ok(deleted)
     }
 
@@ -260,10 +322,7 @@ impl TraceLakeDb {
         for key in keys {
             batch.delete(key.clone());
         }
-        self.db.write(batch).await?;
-        self.record_write();
-
-        Ok(())
+        self.write_batch(batch).await
     }
 
     /// Reads every span for one (tenant, namespace) from the hot SlateDB
@@ -274,7 +333,7 @@ impl TraceLakeDb {
         namespace: &str,
     ) -> Result<Vec<Span>, IngestError> {
         let prefix = namespace_prefix(tenant_id, namespace)?;
-        Self::scan_spans(&self.db, prefix).await
+        Self::scan_spans(self, prefix).await
     }
 
     /// Scans every span in the hot store in key order: tenant, namespace,
@@ -291,7 +350,7 @@ impl TraceLakeDb {
     /// Scans every span with its storage key. The compactor uses the last key
     /// of a namespace as its watermark.
     pub async fn scan_all_spans_with_keys(&self) -> Result<Vec<(String, Span)>, IngestError> {
-        let mut iter = self.db.scan_prefix(span_root_prefix().to_vec()).await?;
+        let mut iter = self.scan_prefix(span_root_prefix().to_vec()).await?;
         let mut spans = Vec::new();
 
         while let Some(kv) = iter.next().await? {
@@ -320,9 +379,7 @@ impl TraceLakeDb {
             batch.put(key, serde_json::to_vec(record)?);
         }
 
-        self.db.write(batch).await?;
-        self.record_write();
-        Ok(())
+        self.write_batch(batch).await
     }
 
     /// Reads one record by primary key.
@@ -335,7 +392,7 @@ impl TraceLakeDb {
     ) -> Result<Option<Record>, IngestError> {
         let key = encode_record_key(tenant_id, namespace, &schema.table, record_id)?;
 
-        match self.db.get(key).await? {
+        match self.get_key(key).await? {
             Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
             None => Ok(None),
         }
@@ -349,7 +406,7 @@ impl TraceLakeDb {
         table: &str,
     ) -> Result<Vec<Record>, IngestError> {
         let prefix = record_prefix(tenant_id, namespace, table)?;
-        let mut iter = self.db.scan_prefix(prefix).await?;
+        let mut iter = self.scan_prefix(prefix).await?;
         let mut records = Vec::new();
 
         while let Some(kv) = iter.next().await? {
@@ -363,7 +420,6 @@ impl TraceLakeDb {
     /// table it was written under.
     pub async fn scan_all_records(&self) -> Result<Vec<StoredRecord>, IngestError> {
         let mut iter = self
-            .db
             .scan_prefix(tracelake_core::record_root_prefix().to_vec())
             .await?;
         let mut records = Vec::new();
@@ -383,7 +439,7 @@ impl TraceLakeDb {
     }
 
     /// Scans one key prefix and deserializes every value into a span.
-    async fn scan_spans(db: &Db, prefix: Vec<u8>) -> Result<Vec<Span>, IngestError> {
+    async fn scan_spans(db: &TraceLakeDb, prefix: Vec<u8>) -> Result<Vec<Span>, IngestError> {
         let mut iter = db.scan_prefix(prefix).await?;
 
         let mut spans = Vec::new();
@@ -454,6 +510,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_only_handle_reads_flushed_spans_and_rejects_writes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let writer = TraceLakeDb::open(Arc::clone(&store), "hot")
+            .await
+            .expect("writer should open");
+        let span = get_example_span();
+        writer
+            .put_spans(std::slice::from_ref(&span))
+            .await
+            .expect("span should write");
+        writer.flush().await.expect("writer should flush");
+        drop(writer);
+
+        let reader = TraceLakeDb::open_read_only(store, "hot")
+            .await
+            .expect("reader should open");
+        assert!(reader.is_read_only());
+        let spans = reader
+            .get_trace_spans("tenantid-1", "default", "trace-1")
+            .await
+            .expect("reader should read");
+        assert_eq!(spans, vec![span.clone()]);
+
+        assert!(matches!(
+            reader.put_span(&span).await,
+            Err(IngestError::ReadOnly)
+        ));
+    }
+
+    #[tokio::test]
     async fn put_span_writes_valid_span() {
         let db = TraceLakeDb::open_in_memory("/test-put-span")
             .await
@@ -495,8 +581,7 @@ mod tests {
         db.put_span(&span).await.expect("span should write");
 
         let stored = db
-            .db
-            .get(key)
+            .get_key(key)
             .await
             .expect("span should read")
             .expect("span should exist");
@@ -533,8 +618,7 @@ mod tests {
             let key = encode_span_storage_key(&span).expect("key should encode");
 
             let stored = db
-                .db
-                .get(key)
+                .get_key(key)
                 .await
                 .expect("span should read")
                 .expect("span should exist");
@@ -666,7 +750,7 @@ mod tests {
         db.put_spans(std::slice::from_ref(&span))
             .await
             .expect("span should write");
-        db.db.flush().await.expect("flush should succeed");
+        db.flush().await.expect("flush should succeed");
         drop(db);
 
         let reopened = TraceLakeDb::open(store, "hot")
@@ -785,7 +869,9 @@ mod tests {
         for (key, value) in keys.into_iter().zip(values) {
             batch.put(key, value);
         }
-        db.db.write(batch).await.expect("100k spans should write");
+        db.write_batch(batch)
+            .await
+            .expect("100k spans should write");
         let write_elapsed = write_started.elapsed();
 
         let read_started = Instant::now();

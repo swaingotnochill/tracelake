@@ -234,6 +234,7 @@ The default bind address is loopback because the alpha has no authentication. Ke
 |----------|---------|---------|
 | `TRACELAKE_ADDR` | `127.0.0.1:8080` | Bind address |
 | `TRACELAKE_API_TOKEN` | unset | Require `Authorization: Bearer <token>` when set |
+| `TRACELAKE_READ_ONLY` | `false` | Open the hot store for reads; writes and compaction return 503 |
 | `TRACELAKE_STORE` | `local` | `local`, `s3`, or `gcs` |
 | `TRACELAKE_DATA_DIR` | `./tracelake-data` | Local store root |
 | `TRACELAKE_BUCKET` | unset | Bucket for S3 or GCS |
@@ -368,7 +369,8 @@ operator scans exact values, record and span aggregation include hot data, the
 server compacts on an interval, manifest publications are generation-fenced on
 stores with conditional PUT, compaction passes are bounded, hot text search
 uses incremental deltas, and declared trace rollups are queryable. A
-path-aware text index and multi-process serving remain. See
+read-only server mode supports additional serving processes; a path-aware text
+index and tiered storage remain. See
 [docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and

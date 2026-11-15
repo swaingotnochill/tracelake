@@ -46,6 +46,9 @@ pub enum CompactError {
     #[error("manifest generation conflict: expected {expected}, found {actual}")]
     ManifestConflict { expected: u64, actual: u64 },
 
+    #[error("hot store is read-only in this process")]
+    ReadOnly,
+
     #[error("text index failed: {0}")]
     Text(#[from] crate::text_indexer::TextIndexError),
 
