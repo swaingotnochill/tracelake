@@ -9,6 +9,7 @@ use tracelake_core::Span;
 use tracelake_ingest::IngestError;
 
 use crate::AppState;
+use crate::query_handler::limit_response;
 
 /// Body of `POST /v1/spans`.
 #[derive(Debug, Deserialize)]
@@ -33,6 +34,17 @@ pub async fn post_spans(
     State(state): State<AppState>,
     Json(body): Json<SpansBody>,
 ) -> Result<(StatusCode, Json<WrittenBody>), (StatusCode, Json<ErrorBody>)> {
+    let mut tenants: Vec<&str> = body
+        .spans
+        .iter()
+        .map(|span| span.tenant_id.as_str())
+        .collect();
+    tenants.sort_unstable();
+    tenants.dedup();
+    for tenant in tenants {
+        state.limits.check_rate(tenant).map_err(limit_response)?;
+    }
+
     state
         .db
         .put_spans(&body.spans)

@@ -74,7 +74,8 @@ is explicitly out of scope.
   (default 0, disabled). The cap and rate are per process and per tenant name.
   A request over the cap or rate gets 429. A request past the timeout gets 504.
   The timeout wraps the database call; the permit is released when the call
-  returns, times out, or is cancelled. Ingest writes are not rate-capped.
+  returns, times out, or is cancelled. Reads and ingest share the same
+  per-tenant rate bucket.
 - S3 requests use path-style addressing when `TRACELAKE_ENDPOINT` is set, which
   is what MinIO, Moto, and similar servers expect.
 - `TRACELAKE_STORE` selects `local` (default), `s3`, or `gcs`.

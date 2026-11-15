@@ -101,8 +101,8 @@ knows that tenant's name, which is the same trust model as the rest of the alpha
 ## Post-alpha work
 
 - Authentication and per-tenant authorization.
-- Ingest rate limits. Read timeouts, a per-tenant concurrency cap, and an
-  optional per-tenant read rate cap exist; ingest writes are not rate-capped.
+- Per-tenant authorization and RBAC. Timeouts, a concurrency cap, and an
+  optional per-tenant rate cap over reads and ingest exist.
 - Delete and retention with tombstones that survive compaction.
 - License checking. The audit job covers advisories, not licenses.
 - Encryption at rest is delegated to the object store, and should be stated in

@@ -98,8 +98,8 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **Path filters fall back for root, all, trace, and negated predicates.** The
   span path index cannot answer a whole-trace condition, so those segments are
   read from the pack and filtered exactly.
-- **Read rate limiting is opt-in.** `TRACELAKE_TENANT_RATE` caps reads per
-  tenant per second; ingest writes are not rate-capped.
+- **Rate limiting is opt-in.** `TRACELAKE_TENANT_RATE` caps reads and ingest
+  per tenant per second.
 
 ## Path filter run (2026-11-15)
 
@@ -112,11 +112,12 @@ ingest: 110 ms (18.1k spans/s)
 compact: 377 ms (5.3k spans/s)
 fetch_hot: 83 us/trace
 fetch_cold_warm: 74 us/trace
-search_cold (status=error): 8.7 ms, 23 traces
-path_search_hot (attributes.user_id=user-1): 9.5 ms, 4 traces
-path_search_cold (attributes.user_id=user-1): 508 us, 4 traces
-text_search_cold ("timeout"): 11.8 ms, 23 traces
-aggregate_spans (group by model, path-filtered): 18.7 ms, 1 group
+search_cold (status=error): 9.8 ms, 23 traces
+search_concurrent (20 iterations, concurrency 4): p50 8.4 ms, p95 10.3 ms, p99 10.4 ms
+path_search_hot (attributes.user_id=user-1): 11.5 ms, 4 traces
+path_search_cold (attributes.user_id=user-1): 484 us, 4 traces
+text_search_cold ("timeout"): 10.9 ms, 23 traces
+aggregate_spans (group by model, path-filtered): 19.2 ms, 1 group
 ```
 
 The cold path search is faster than the structural search because the path

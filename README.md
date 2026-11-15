@@ -243,7 +243,7 @@ The default bind address is loopback because the alpha has no authentication. Ke
 | `TRACELAKE_PREFIX` | `tracelake` | Prefix for remote hot and segment paths |
 | `TRACELAKE_QUERY_TIMEOUT_MS` | `30000` | Read timeout |
 | `TRACELAKE_TENANT_CONCURRENCY` | `16` | Concurrent reads per tenant |
-| `TRACELAKE_TENANT_RATE` | `0` | Read requests per second per tenant; `0` disables |
+| `TRACELAKE_TENANT_RATE` | `0` | Read and ingest requests per second per tenant; `0` disables |
 | `TRACELAKE_COMPACT_INTERVAL_MS` | `30000` | Background compaction interval; `0` disables it |
 | `TRACELAKE_COMPACT_MAX_SPANS` | `100000` | Spans per segment; `0` is unbounded |
 | `TRACELAKE_COMPACT_MAX_SEGMENTS` | `8` | Segments per compaction pass; `0` is unbounded |

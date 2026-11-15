@@ -563,6 +563,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_ingest_rate_cap_rejects_the_next_batch() {
+        let app = build_router(
+            test_state_with_limits(crate::limits::Limits {
+                query_timeout: std::time::Duration::from_secs(5),
+                max_concurrent_per_tenant: 16,
+                max_reads_per_second: 1,
+            })
+            .await,
+        );
+        let span = example_span("trace-1", "span-a", 1);
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [span.clone()] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(app, "POST", "/v1/spans", Some(json!({ "spans": [span] }))).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
     async fn a_read_only_server_serves_reads_and_rejects_writes() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let writer = tracelake_ingest::TraceLakeDb::open(Arc::clone(&store), "hot")

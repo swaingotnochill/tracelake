@@ -12,6 +12,7 @@ use slatedb::object_store::memory::InMemory;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tracelake_compact::Compactor;
 use tracelake_core::{Span, SpanStatus};
 use tracelake_ingest::TraceLakeDb;
@@ -27,7 +28,7 @@ const FETCH_SAMPLE: usize = 100;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let config = parse_args();
+    let (config, options) = parse_args();
     let corpus = data_gen::traces(config);
     let spans: Vec<Span> = corpus.iter().flatten().cloned().collect();
     let input_bytes: usize = spans
@@ -96,6 +97,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let fetch_cold = time_fetch(&cold, config.trace_count, config.spans_per_trace).await?;
     let search_cold = time_search(&cold, &failed, "search_cold").await?;
+    let concurrent = concurrent_search(&cold, &failed, &options).await?;
     let path_cold = time_search(&cold, &path_search, "path_search_cold").await?;
     let text_search = time_search(
         &cold,
@@ -119,6 +121,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "search_cold (status=error): {:?}, {} traces",
         search_cold.0, search_cold.1
+    );
+    println!(
+        "search_concurrent ({} iterations, concurrency {}): p50 {:?}, p95 {:?}, p99 {:?}, max {:?}, {} traces/query",
+        options.iterations,
+        options.concurrency,
+        concurrent.0,
+        concurrent.1,
+        concurrent.2,
+        concurrent.3,
+        concurrent.4
     );
     println!(
         "path_search_hot (attributes.user_id=user-1): {:?}, {} traces",
@@ -210,8 +222,17 @@ fn rate(count: usize, elapsed: Duration) -> f64 {
     count as f64 / elapsed.as_secs_f64()
 }
 
-fn parse_args() -> CorpusConfig {
+struct BenchOptions {
+    iterations: usize,
+    concurrency: usize,
+}
+
+fn parse_args() -> (CorpusConfig, BenchOptions) {
     let mut config = CorpusConfig::default();
+    let mut options = BenchOptions {
+        iterations: 20,
+        concurrency: 4,
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     for pair in args.chunks(2) {
@@ -222,11 +243,60 @@ fn parse_args() -> CorpusConfig {
             "--traces" => config.trace_count = value,
             "--spans" => config.spans_per_trace = value,
             "--payload" => config.payload_bytes = value,
+            "--iterations" => options.iterations = value.max(1),
+            "--concurrency" => options.concurrency = value.max(1),
             _ => {}
         }
     }
 
-    config
+    (config, options)
+}
+
+async fn concurrent_search(
+    reader: &TraceLakeReader,
+    search: &TraceSearch,
+    options: &BenchOptions,
+) -> Result<(Duration, Duration, Duration, Duration, usize), Box<dyn Error>> {
+    let per_worker = options.iterations.div_ceil(options.concurrency);
+    let mut set = JoinSet::new();
+
+    for _ in 0..options.concurrency {
+        let reader = reader.clone();
+        let search = search.clone();
+        set.spawn(async move {
+            let mut durations = Vec::with_capacity(per_worker);
+            let mut traces = 0;
+            for _ in 0..per_worker {
+                let started = Instant::now();
+                traces += reader
+                    .search_traces(TENANT, NAMESPACE, &search)
+                    .await?
+                    .len();
+                durations.push(started.elapsed());
+            }
+            Ok::<_, tracelake_query::QueryError>((durations, traces))
+        });
+    }
+
+    let mut durations = Vec::new();
+    let mut traces = 0;
+    while let Some(result) = set.join_next().await {
+        let (worker_durations, worker_traces) = result??;
+        durations.extend(worker_durations);
+        traces += worker_traces;
+    }
+    durations.sort();
+    let count = durations.len().max(1);
+    let percentile = |percent: f64| durations[((count - 1) as f64 * percent).round() as usize];
+    let max = *durations.last().unwrap_or(&Duration::ZERO);
+
+    Ok((
+        percentile(0.50),
+        percentile(0.95),
+        percentile(0.99),
+        max,
+        traces / count,
+    ))
 }
 
 fn failed_search() -> TraceSearch {

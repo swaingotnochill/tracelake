@@ -65,6 +65,16 @@ impl TenantLimiter {
         self.limits
     }
 
+    /// Consumes one write token for a tenant. Read and write budgets share the
+    /// same per-tenant bucket.
+    pub fn check_rate(&self, tenant: &str) -> Result<(), LimitError> {
+        if self.take_token(tenant) {
+            Ok(())
+        } else {
+            Err(LimitError::RateLimited)
+        }
+    }
+
     /// Runs one read request under the tenant's concurrency cap and the query
     /// timeout. The permit is released when this returns.
     pub async fn run<F: Future>(&self, tenant: &str, future: F) -> Result<F::Output, LimitError> {

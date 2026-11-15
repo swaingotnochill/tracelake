@@ -128,6 +128,10 @@ pub async fn post_records(
     Json(body): Json<RecordsBody>,
 ) -> ApiResult<Value> {
     validate_location(&tenant_id, &namespace, &table)?;
+    state
+        .limits
+        .check_rate(&tenant_id)
+        .map_err(limit_response)?;
     let schema = load_schema(&state, &tenant_id, &namespace, &table).await?;
     let records: Vec<Record> = body
         .records
@@ -253,6 +257,10 @@ pub async fn post_evals(
         &body.namespace,
         tracelake_ingest::EVAL_SAMPLE_TABLE,
     )?;
+    state
+        .limits
+        .check_rate(&body.tenant_id)
+        .map_err(limit_response)?;
     let schema = match read_schema(
         &state.store,
         &state.base_path,
