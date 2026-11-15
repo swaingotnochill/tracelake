@@ -17,6 +17,13 @@ use tracelake_query::TraceLakeReader;
 /// single request must not be able to exhaust memory.
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
 /// Shared server state: the hot store, the segment store, and the reader
 /// that merges them. Cloned per request; every clone shares the same
 /// underlying handles.
@@ -66,6 +73,8 @@ impl AppState {
         let _guard = self.compact_lock.lock().await;
 
         let entries = Compactor::new(Arc::clone(&self.store), self.base_path.clone())
+            .with_max_spans_per_segment(env_usize("TRACELAKE_COMPACT_MAX_SPANS", 100_000))
+            .with_max_segments_per_pass(env_usize("TRACELAKE_COMPACT_MAX_SEGMENTS", 8))
             .compact(&self.db)
             .await?;
         let record_entries = RecordCompactor::new(Arc::clone(&self.store), self.base_path.clone())

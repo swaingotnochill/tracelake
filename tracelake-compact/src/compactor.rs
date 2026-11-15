@@ -2,6 +2,7 @@ use crate::bloom_writer::build_segment_bloom;
 use crate::manifest_writer::{publish_manifest, read_manifest};
 use crate::stats_writer::build_segment_stats;
 use slatedb::object_store::{ObjectStore, path::Path};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
@@ -72,11 +73,54 @@ pub enum CompactError {
 
 /// All traces for one (tenant, namespace) pair; each group becomes one trace
 /// pack.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TraceGroup {
     pub tenant_id: String,
     pub namespace: String,
     pub traces: Vec<Trace>,
+}
+
+/// Splits a group at trace boundaries so one segment does not grow without a
+/// bound. A trace larger than `max_spans` stays intact.
+fn split_group<'a>(group: &'a TraceGroup, max_spans: usize) -> Vec<Cow<'a, TraceGroup>> {
+    if max_spans == usize::MAX {
+        return vec![Cow::Borrowed(group)];
+    }
+
+    let mut chunks = Vec::new();
+    let mut current = TraceGroup {
+        tenant_id: group.tenant_id.clone(),
+        namespace: group.namespace.clone(),
+        traces: Vec::new(),
+    };
+    let mut spans = 0;
+
+    for trace in &group.traces {
+        let trace_spans = trace.spans.len();
+        if spans > 0 && spans + trace_spans > max_spans {
+            chunks.push(Cow::Owned(current));
+            current = TraceGroup {
+                tenant_id: group.tenant_id.clone(),
+                namespace: group.namespace.clone(),
+                traces: Vec::new(),
+            };
+            spans = 0;
+        }
+        current.traces.push(trace.clone());
+        spans += trace_spans;
+    }
+
+    if !current.traces.is_empty() {
+        chunks.push(Cow::Owned(current));
+    }
+    chunks
+}
+
+/// The storage key of the last span in a chunk, used as the next watermark.
+fn chunk_watermark(group: &TraceGroup) -> Option<String> {
+    let span = group.traces.last()?.spans.last()?;
+    let key = encode_span_storage_key(span).ok()?;
+    Some(String::from_utf8_lossy(&key).into_owned())
 }
 
 /// Groups spans, already in storage key order, into one [`TraceGroup`] per
@@ -163,6 +207,8 @@ pub struct Compactor {
     store: Arc<dyn ObjectStore>,
     base_path: String,
     owner: String,
+    max_spans_per_segment: usize,
+    max_segments_per_pass: usize,
 }
 
 impl Compactor {
@@ -173,7 +219,31 @@ impl Compactor {
             store,
             base_path: base_path.into(),
             owner: crate::owner_token(),
+            max_spans_per_segment: usize::MAX,
+            max_segments_per_pass: usize::MAX,
         }
+    }
+
+    /// Bounds one segment by span count, splitting at trace boundaries. A
+    /// single trace larger than the bound stays in one segment.
+    pub fn with_max_spans_per_segment(mut self, max_spans: usize) -> Self {
+        self.max_spans_per_segment = if max_spans == 0 {
+            usize::MAX
+        } else {
+            max_spans
+        };
+        self
+    }
+
+    /// Bounds one compaction pass by published segments. Remaining traces stay
+    /// hot for the next pass.
+    pub fn with_max_segments_per_pass(mut self, max_segments: usize) -> Self {
+        self.max_segments_per_pass = if max_segments == 0 {
+            usize::MAX
+        } else {
+            max_segments
+        };
+        self
     }
 
     /// Compacts every span written since the last compaction, applies
@@ -181,23 +251,34 @@ impl Compactor {
     pub async fn compact(&self, db: &TraceLakeDb) -> Result<Vec<SegmentEntry>, CompactError> {
         let tombstones = self.collect_tombstones(db).await?;
         let deleted = deleted_ids(&tombstones);
-        let (groups, watermarks) = self.collect_pending(db, &deleted).await?;
+        let (groups, _) = self.collect_pending(db, &deleted).await?;
 
-        let mut written = Vec::with_capacity(groups.len());
+        let mut written = Vec::new();
         let mut handled: HashSet<(String, String)> = HashSet::new();
 
-        for group in &groups {
+        'groups: for group in &groups {
             let namespace = (group.tenant_id.clone(), group.namespace.clone());
-            let watermark = watermarks.get(&namespace).map(String::as_str);
             let namespace_tombstones = tombstones
                 .get(&namespace)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            written.push(
-                self.compact_group(db, group, watermark, namespace_tombstones)
+
+            for chunk in split_group(group, self.max_spans_per_segment) {
+                let watermark = chunk_watermark(&chunk);
+                written.push(
+                    self.compact_group(
+                        db,
+                        chunk.as_ref(),
+                        watermark.as_deref(),
+                        namespace_tombstones,
+                    )
                     .await?,
-            );
-            handled.insert(namespace);
+                );
+                handled.insert(namespace.clone());
+                if written.len() >= self.max_segments_per_pass {
+                    break 'groups;
+                }
+            }
         }
 
         for (namespace, namespace_tombstones) in &tombstones {
@@ -776,6 +857,53 @@ mod tests {
             .await
             .expect("file should read")
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn compaction_splits_at_trace_boundaries_and_bounds_one_pass() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let db = TraceLakeDb::open_in_memory("/test-bounded-compaction")
+            .await
+            .expect("db should open");
+
+        let mut spans = Vec::new();
+        for trace in 1..=3 {
+            for span in 1..=2 {
+                spans.push(make_span(
+                    "tenant-1",
+                    "default",
+                    &format!("trace-{trace}"),
+                    &format!("span-{trace}-{span}"),
+                    (trace * 10 + span) as u32,
+                ));
+            }
+        }
+        db.put_spans(&spans).await.expect("spans should write");
+
+        let compactor = Compactor::new(Arc::clone(&store), BASE_PATH)
+            .with_max_spans_per_segment(2)
+            .with_max_segments_per_pass(2);
+
+        let first = compactor.compact(&db).await.expect("first pass");
+        assert_eq!(first.len(), 2);
+        for entry in &first {
+            assert_eq!(entry.span_count, 2);
+            assert_eq!(entry.trace_count, 1);
+        }
+
+        let second = compactor.compact(&db).await.expect("second pass");
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].span_count, 2);
+
+        let third = compactor.compact(&db).await.expect("third pass");
+        assert!(third.is_empty());
+
+        let manifest = read_manifest(&store, BASE_PATH, "tenant-1", "default")
+            .await
+            .expect("manifest should read")
+            .expect("manifest exists");
+        assert_eq!(manifest.segments.len(), 3);
+        assert_eq!(manifest.generation, 3);
     }
 
     #[tokio::test]

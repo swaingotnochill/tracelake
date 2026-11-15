@@ -98,6 +98,10 @@ is explicitly out of scope.
   the in-memory test store); a stale writer is rejected. Local filesystems do not
   implement conditional update, so they fall back to a plain PUT. One writer per
   local directory remains the supported topology.
+- A pass is bounded by `TRACELAKE_COMPACT_MAX_SEGMENTS` (default 8) and each
+  segment by `TRACELAKE_COMPACT_MAX_SPANS` (default 100000). Splits happen at
+  trace boundaries; one oversized trace stays in one segment. `0` disables a
+  bound.
 - A span or record that arrives with a key below the watermark stays in the hot
   store and is served from there. It is not copied into a segment. This keeps
   late data readable while hot data is retained, and is a limitation once hot

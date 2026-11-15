@@ -70,10 +70,13 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **Search reads whole packs.** A structural search decodes every matching
   segment pack, so its cost follows segment size. Pruning by stats and time is
   what keeps it bounded. Column files and per-field indexes would remove this.
-- **Compaction is single-threaded.** The server runs it on an interval and on
-  `POST /v1/compact`, under one process-local gate. It compacts only keys above
-  the namespace watermark and deletes those hot keys, so repeat runs do no work.
-  One run still builds one segment, so segment size follows the hot buffer.
+- **Compaction is single-threaded but bounded.** The server runs it on an
+  interval and on `POST /v1/compact`, under one process-local gate. It compacts
+  only keys above the namespace watermark and deletes those hot keys, so repeat
+  runs do no work. A pass publishes at most `TRACELAKE_COMPACT_MAX_SEGMENTS`
+  segments, and each segment is split at a trace boundary at
+  `TRACELAKE_COMPACT_MAX_SPANS` spans. One oversized trace still becomes one
+  oversized segment.
 - **Text search over hot data caches one index per namespace.** The first search
   after a hot write rebuilds it; repeated searches with no writes reuse it. The
   benchmark's text search runs after compaction, so it measures the segment

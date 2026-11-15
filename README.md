@@ -242,6 +242,8 @@ The default bind address is loopback because the alpha has no authentication. Ke
 | `TRACELAKE_QUERY_TIMEOUT_MS` | `30000` | Read timeout |
 | `TRACELAKE_TENANT_CONCURRENCY` | `16` | Concurrent reads per tenant |
 | `TRACELAKE_COMPACT_INTERVAL_MS` | `30000` | Background compaction interval; `0` disables it |
+| `TRACELAKE_COMPACT_MAX_SPANS` | `100000` | Spans per segment; `0` is unbounded |
+| `TRACELAKE_COMPACT_MAX_SEGMENTS` | `8` | Segments per compaction pass; `0` is unbounded |
 
 S3 and GCS use the provider credential chain (`AWS_*` or `GOOGLE_*`). The server does not read access keys from its own settings. For S3-compatible storage:
 
