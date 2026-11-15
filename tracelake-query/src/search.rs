@@ -11,8 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tracelake_compact::{build_cached_text_index, group_spans, search_index, search_text_index};
 use tracelake_core::{
-    SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus, Trace, decode_trace_pack,
-    namespace_prefix,
+    NamespaceSchema, SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus, Trace,
+    decode_trace_pack, namespace_prefix,
 };
 
 use crate::path_filter::PathFilter;
@@ -122,6 +122,14 @@ impl TraceLakeReader {
         let manifest =
             tracelake_compact::read_manifest(&self.store, &self.base_path, tenant_id, namespace)
                 .await?;
+        let path_schema = tracelake_compact::read_path_schema(
+            &self.store,
+            &self.base_path,
+            tenant_id,
+            namespace,
+            "spans",
+        )
+        .await?;
         let hot_spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
         let deleted = tombstone_ids(
             manifest.as_ref(),
@@ -185,7 +193,9 @@ impl TraceLakeReader {
 
         let mut summaries: Vec<TraceSummary> = by_trace
             .iter()
-            .filter_map(|(trace_id, spans)| summarize_trace(trace_id, spans, search))
+            .filter_map(|(trace_id, spans)| {
+                summarize_trace(trace_id, spans, search, path_schema.as_ref())
+            })
             .collect();
 
         summaries.sort_by(|a, b| {
@@ -479,6 +489,7 @@ fn summarize_trace(
     trace_id: &str,
     spans: &HashMap<String, Span>,
     search: &TraceSearch,
+    schema: Option<&NamespaceSchema>,
 ) -> Option<TraceSummary> {
     let mut all: Vec<&Span> = spans.values().collect();
     all.sort_by(|a, b| {
@@ -488,13 +499,14 @@ fn summarize_trace(
     });
 
     if let Some(filter) = &search.filter
-        && !filter.matches_trace_spans(&all)
+        && !filter.matches_trace_spans_with_schema(&all, schema)
     {
         return None;
     }
 
     let paths =
-        crate::path_filter::project_trace_paths(&all, &search.include_paths).unwrap_or_default();
+        crate::path_filter::project_trace_paths_with_schema(&all, &search.include_paths, schema)
+            .unwrap_or_default();
 
     let mut matched: Vec<&Span> = all
         .into_iter()

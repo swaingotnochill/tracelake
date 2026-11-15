@@ -194,7 +194,17 @@
     }
   }
 }</code></pre>
-<p>A new path requires <code>field_type</code>. Unspecified flags keep their inferred values. Declared paths pin their type; incompatible observed values increment <code>conflicts</code> instead of changing the declared type. Paths must start with <code>attributes</code>, <code>input</code>, or <code>output</code>.</p>
+<p>A new path requires <code>field_type</code>. Unspecified flags keep their inferred values. Declared paths pin their type; incompatible observed values increment <code>conflicts</code> instead of changing the declared type. Span paths must start with <code>attributes</code>, <code>input</code>, or <code>output</code>.</p>
+<p>Declare a trace rollup with a <code>trace.*</code> path and a <code>rollup</code> source:</p>
+<pre><code class="language-json">{
+  "paths": {
+    "trace.max_score": {
+      "field_type": "f64",
+      "rollup": { "max": { "source": "attributes.score" } }
+    }
+  }
+}</code></pre>
+<p><code>rollup</code> supports <code>root</code>, <code>max</code>, <code>min</code>, <code>sum</code>, and <code>count</code> over a span path. The resulting value is available as <code>trace.max_score</code> in filters and <code>include_paths</code>.</p>
 <p>The schema is descriptive and drives search filtering. <code>TraceSearch.filter</code> accepts the predicate tree documented under search, and <code>include_paths</code> returns selected values with each summary.</p>
 <h2 id="tables">Tables</h2>
 <p>A table is a typed schema with a primary key. One schema is registered per tenant, namespace, and table. A compatible change becomes the next version. Field names use letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>, up to 128 bytes.</p>

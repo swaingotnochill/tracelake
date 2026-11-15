@@ -759,6 +759,8 @@ pub struct PathSchema {
     pub observations: u64,
     #[serde(default)]
     pub conflicts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollup: Option<Rollup>,
 }
 
 impl PathSchema {
@@ -779,6 +781,7 @@ impl PathSchema {
             epoch: 1,
             observations: 0,
             conflicts: 0,
+            rollup: None,
         };
         schema.apply_type_defaults();
         schema
@@ -810,6 +813,17 @@ fn default_max_indexed_bytes() -> usize {
     DEFAULT_MAX_INDEXED_VALUE_BYTES
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// A computed trace-level value. `source` is a span path.
+pub enum Rollup {
+    Root { source: String },
+    Max { source: String },
+    Min { source: String },
+    Sum { source: String },
+    Count { source: String },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 /// Optional user declaration for one path. Unspecified flags keep their
 /// inferred values.
@@ -830,6 +844,8 @@ pub struct PathDeclaration {
     pub max_indexed_bytes: Option<usize>,
     #[serde(default)]
     pub strict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollup: Option<Rollup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -937,10 +953,19 @@ impl NamespaceSchema {
                 path: path.to_string(),
             });
         };
-        if !matches!(root.as_str(), "attributes" | "input" | "output") {
+        if root == "trace" {
+            let Some(rollup) = &declaration.rollup else {
+                return Err(PathSchemaError::InvalidRoot {
+                    path: path.to_string(),
+                });
+            };
+            validate_rollup(rollup)?;
+        } else if !matches!(root.as_str(), "attributes" | "input" | "output") {
             return Err(PathSchemaError::InvalidRoot {
                 path: path.to_string(),
             });
+        } else if let Some(rollup) = &declaration.rollup {
+            validate_rollup(rollup)?;
         }
 
         let changed = match self.paths.get_mut(path) {
@@ -967,6 +992,10 @@ impl NamespaceSchema {
                     && existing.max_indexed_bytes != max_indexed_bytes
                 {
                     existing.max_indexed_bytes = max_indexed_bytes;
+                    changed = true;
+                }
+                if existing.rollup != declaration.rollup {
+                    existing.rollup = declaration.rollup.clone();
                     changed = true;
                 }
                 changed
@@ -999,6 +1028,7 @@ impl NamespaceSchema {
                 if let Some(value) = declaration.max_indexed_bytes {
                     schema.max_indexed_bytes = value;
                 }
+                schema.rollup = declaration.rollup.clone();
                 self.paths.insert(path.to_string(), schema);
                 true
             }
@@ -1033,6 +1063,12 @@ impl NamespaceSchema {
             }
             if schema.field_type.depth() > MAX_TYPE_DEPTH {
                 return Err(PathSchemaError::TypeTooDeep { path: key.clone() });
+            }
+            if let Some(rollup) = &schema.rollup {
+                validate_rollup(rollup)?;
+                if !key.starts_with("trace.") {
+                    return Err(PathSchemaError::InvalidRollup { path: key.clone() });
+                }
             }
             if schema.max_indexed_bytes == 0 || schema.max_indexed_bytes > MAX_INDEXED_VALUE_BYTES {
                 return Err(PathSchemaError::InvalidIndexedBytes { path: key.clone() });
@@ -1073,8 +1109,33 @@ pub enum PathSchemaError {
     #[error("new path '{path}' needs a field_type in its declaration")]
     DeclarationNeedsType { path: String },
 
-    #[error("path '{path}' must start with attributes, input, or output")]
+    #[error("path '{path}' must start with attributes, input, or output, or be a trace rollup")]
     InvalidRoot { path: String },
+
+    #[error("path '{path}' has an invalid rollup")]
+    InvalidRollup { path: String },
+}
+
+fn validate_rollup(rollup: &Rollup) -> Result<(), PathSchemaError> {
+    let source = match rollup {
+        Rollup::Root { source }
+        | Rollup::Max { source }
+        | Rollup::Min { source }
+        | Rollup::Sum { source }
+        | Rollup::Count { source } => source,
+    };
+    let parsed = Path::parse(source)?;
+    let Some(PathSegment::Key(root)) = parsed.segments().first() else {
+        return Err(PathSchemaError::InvalidRollup {
+            path: source.clone(),
+        });
+    };
+    if !matches!(root.as_str(), "attributes" | "input" | "output") {
+        return Err(PathSchemaError::InvalidRollup {
+            path: source.clone(),
+        });
+    }
+    Ok(())
 }
 
 fn apply_flag(target: &mut bool, value: Option<bool>) -> bool {
@@ -1392,6 +1453,7 @@ mod tests {
                 epoch: 1,
                 observations: 1,
                 conflicts: 0,
+                rollup: None,
             },
         );
 

@@ -256,8 +256,25 @@ PUT /v1/namespaces/{tenant_id}/{namespace}/schema
 
 A new path requires `field_type`. Unspecified flags keep their inferred values.
 Declared paths pin their type; incompatible observed values increment
-`conflicts` instead of changing the declared type. Paths must start with
+`conflicts` instead of changing the declared type. Span paths must start with
 `attributes`, `input`, or `output`.
+
+Declare a trace rollup with a `trace.*` path and a `rollup` source:
+
+```json
+{
+  "paths": {
+    "trace.max_score": {
+      "field_type": "f64",
+      "rollup": { "max": { "source": "attributes.score" } }
+    }
+  }
+}
+```
+
+`rollup` supports `root`, `max`, `min`, `sum`, and `count` over a span path.
+The resulting value is available as `trace.max_score` in filters and
+`include_paths`.
 
 The schema is descriptive and drives search filtering. `TraceSearch.filter`
 accepts the predicate tree documented under search, and `include_paths`

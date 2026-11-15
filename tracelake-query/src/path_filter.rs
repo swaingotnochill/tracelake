@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use tracelake_core::{
-    Path, PathComparison, PathIndex, PathScalar, PathSegment, SegmentStats, Span, SpanStatus, Trace,
+    NamespaceSchema, Path, PathComparison, PathIndex, PathScalar, PathSegment, Rollup,
+    SegmentStats, Span, SpanStatus, Trace,
 };
 
 use crate::trace_fetch::QueryError;
@@ -86,10 +87,20 @@ impl PathFilter {
 
     /// Whether a trace's spans satisfy the filter.
     pub fn matches_trace_spans(&self, spans: &[&Span]) -> bool {
+        self.matches_trace_spans_with_schema(spans, None)
+    }
+
+    /// Whether a trace's spans satisfy the filter, using declared trace
+    /// rollups from `schema` when present.
+    pub fn matches_trace_spans_with_schema(
+        &self,
+        spans: &[&Span],
+        schema: Option<&NamespaceSchema>,
+    ) -> bool {
         if spans.is_empty() {
             return false;
         }
-        let view = self.uses_trace_scope().then(|| trace_view(spans));
+        let view = self.uses_trace_scope().then(|| trace_view(spans, schema));
         self.matches_with_view(spans, view.as_ref())
     }
 
@@ -562,7 +573,7 @@ fn root_span<'a>(spans: &[&'a Span]) -> Option<&'a Span> {
         .or_else(|| spans.iter().copied().min_by_key(|span| span.start_time))
 }
 
-fn trace_view(spans: &[&Span]) -> Value {
+fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
     let root = root_span(spans);
     let status = spans
         .iter()
@@ -616,7 +627,7 @@ fn trace_view(spans: &[&Span]) -> Value {
         .map(|span| span_type_name(&span.span_type).to_string())
         .collect();
 
-    json!({
+    let mut view = json!({
         "trace_id": spans.first().map(|span| span.trace_id.clone()).unwrap_or_default(),
         "span_count": spans.len(),
         "status": status,
@@ -633,7 +644,74 @@ fn trace_view(spans: &[&Span]) -> Value {
         "max_score": max_score,
         "min_score": min_score,
         "attributes": root.map(|span| span.attributes.clone()).unwrap_or(Value::Null),
-    })
+    });
+
+    if let Some(schema) = schema
+        && let Value::Object(map) = &mut view
+    {
+        for (path, definition) in &schema.paths {
+            let Some(rollup) = &definition.rollup else {
+                continue;
+            };
+            let Some(name) = path.strip_prefix("trace.") else {
+                continue;
+            };
+            map.insert(name.to_string(), compute_rollup(rollup, spans));
+        }
+    }
+
+    view
+}
+
+fn compute_rollup(rollup: &Rollup, spans: &[&Span]) -> Value {
+    let source = match rollup {
+        Rollup::Root { source }
+        | Rollup::Max { source }
+        | Rollup::Min { source }
+        | Rollup::Sum { source }
+        | Rollup::Count { source } => source,
+    };
+    let Ok(path) = Path::parse(source) else {
+        return Value::Null;
+    };
+
+    match rollup {
+        Rollup::Root { .. } => root_span(spans)
+            .and_then(|span| {
+                resolve_span_path(span, &path)
+                    .into_iter()
+                    .find(|value| !value.is_null())
+                    .cloned()
+            })
+            .unwrap_or(Value::Null),
+        Rollup::Max { .. } | Rollup::Min { .. } | Rollup::Sum { .. } => {
+            let values: Vec<f64> = spans
+                .iter()
+                .flat_map(|span| resolve_span_path(span, &path))
+                .filter_map(Value::as_f64)
+                .collect();
+            if values.is_empty() {
+                return Value::Null;
+            }
+            let value = match rollup {
+                Rollup::Max { .. } => values.into_iter().reduce(f64::max),
+                Rollup::Min { .. } => values.into_iter().reduce(f64::min),
+                Rollup::Sum { .. } => Some(values.into_iter().sum()),
+                _ => None,
+            };
+            value.map(Value::from).unwrap_or(Value::Null)
+        }
+        Rollup::Count { .. } => Value::from(
+            spans
+                .iter()
+                .filter(|span| {
+                    resolve_span_path(span, &path)
+                        .into_iter()
+                        .any(|value| !value.is_null())
+                })
+                .count(),
+        ),
+    }
 }
 
 fn span_type_name(span_type: &tracelake_core::SpanType) -> &'static str {
@@ -688,6 +766,15 @@ pub fn project_trace_paths(
     spans: &[&Span],
     paths: &[String],
 ) -> Result<BTreeMap<String, Vec<Value>>, QueryError> {
+    project_trace_paths_with_schema(spans, paths, None)
+}
+
+/// Projects selected paths, including declared trace rollups.
+pub fn project_trace_paths_with_schema(
+    spans: &[&Span],
+    paths: &[String],
+    schema: Option<&NamespaceSchema>,
+) -> Result<BTreeMap<String, Vec<Value>>, QueryError> {
     let mut projected = BTreeMap::new();
     if paths.is_empty() {
         return Ok(projected);
@@ -696,7 +783,7 @@ pub fn project_trace_paths(
     let uses_trace = paths
         .iter()
         .any(|path| path == "trace" || path.starts_with("trace."));
-    let view = uses_trace.then(|| trace_view(spans));
+    let view = uses_trace.then(|| trace_view(spans, schema));
 
     for path_text in paths {
         let path = Path::parse(path_text)
@@ -739,7 +826,9 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use serde_json::json;
-    use tracelake_core::{EvalScore, PathStats, PathType, SegmentStats, SpanStatus, SpanType};
+    use tracelake_core::{
+        EvalScore, PathDeclaration, PathStats, PathType, SegmentStats, SpanStatus, SpanType,
+    };
 
     fn span(
         trace_id: &str,
@@ -791,7 +880,7 @@ mod tests {
             "trace-a",
             "root-a",
             None,
-            json!({ "user_id": "u1", "tags": ["a", "b"] }),
+            json!({ "user_id": "u1", "tags": ["a", "b"], "score": 0.95 }),
             SpanStatus::Error,
         );
         root.scores = vec![EvalScore {
@@ -1061,6 +1150,48 @@ mod tests {
         ] {
             assert!(filter.matching_trace_ids(&index).is_none());
         }
+    }
+
+    #[test]
+    fn declared_rollups_are_evaluated_in_the_trace_view() {
+        let spans = trace_spans();
+        let trace_a: Vec<&Span> = spans
+            .iter()
+            .filter(|span| span.trace_id == "trace-a")
+            .collect();
+        let mut schema = NamespaceSchema::new("tenant-1", "default", "spans");
+        schema
+            .declare(
+                "trace.declared_max",
+                &PathDeclaration {
+                    field_type: Some(PathType::F64),
+                    rollup: Some(Rollup::Max {
+                        source: "attributes.score".to_string(),
+                    }),
+                    ..PathDeclaration::default()
+                },
+            )
+            .expect("rollup declaration should succeed");
+
+        let filter = predicate(
+            FilterScope::Trace,
+            "trace.declared_max",
+            PathOperator::Ge,
+            Some(json!(0.9)),
+        );
+        assert!(filter.matches_trace_spans_with_schema(&trace_a, Some(&schema)));
+        assert!(!filter.matches_trace_spans(&trace_a));
+
+        let projected = project_trace_paths_with_schema(
+            &trace_a,
+            &["trace.declared_max".to_string()],
+            Some(&schema),
+        )
+        .expect("projection should succeed");
+        assert_eq!(
+            projected.get("trace.declared_max"),
+            Some(&vec![json!(0.95)])
+        );
     }
 
     #[test]

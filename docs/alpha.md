@@ -138,7 +138,9 @@ is explicitly out of scope.
   Record aggregation includes hot records and still rejects a path filter. Both
   deduplicate a hot/compacted pair by primary key, with the hot row winning.
   `TraceSearch.include_paths` projects selected span or trace paths into each
-  summary. Declared rollups are not exposed yet.
+  summary. A declared `trace.*` path with a `root`, `max`, `min`, `sum`, or
+  `count` rollup is computed from its span source and is queryable and
+  projectable like a built-in trace field.
 - The server compacts on an interval by default, in addition to
   `POST /v1/compact`. Manifest publication is generation-fenced on stores with
   conditional PUT; local filesystems fall back to an unconditional PUT.

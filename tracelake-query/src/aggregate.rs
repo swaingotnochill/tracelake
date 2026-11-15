@@ -16,7 +16,9 @@ use tempfile::TempDir;
 use tracelake_compact::{
     build_record_batch, build_span_batch, encode_parquet, read_record_manifest,
 };
-use tracelake_core::{FieldType, SegmentEntry, SegmentFileKind, Span, TableSchema};
+use tracelake_core::{
+    FieldType, NamespaceSchema, SegmentEntry, SegmentFileKind, Span, TableSchema,
+};
 
 use crate::path_filter::PathFilter;
 use crate::trace_fetch::{QueryError, TraceLakeReader, tombstone_ids};
@@ -212,8 +214,22 @@ impl TraceLakeReader {
         let hot_spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
 
         if let Some(filter) = &request.filter {
+            let path_schema = tracelake_compact::read_path_schema(
+                &self.store,
+                &self.base_path,
+                tenant_id,
+                namespace,
+                "spans",
+            )
+            .await?;
             let (spans, scanned, pruned) = self
-                .collect_filtered_spans(manifest.as_ref(), &hot_spans, &deleted, filter)
+                .collect_filtered_spans(
+                    manifest.as_ref(),
+                    &hot_spans,
+                    &deleted,
+                    filter,
+                    path_schema.as_ref(),
+                )
                 .await?;
             if spans.is_empty() {
                 return Ok(AggregateResult {
@@ -279,6 +295,7 @@ impl TraceLakeReader {
         hot_spans: &[Span],
         deleted: &HashSet<String>,
         filter: &PathFilter,
+        schema: Option<&NamespaceSchema>,
     ) -> Result<(Vec<Span>, u64, u64), QueryError> {
         use std::collections::HashMap;
 
@@ -343,7 +360,7 @@ impl TraceLakeReader {
                     .cmp(&b.start_time)
                     .then_with(|| a.span_id.cmp(&b.span_id))
             });
-            if filter.matches_trace_spans(&all) {
+            if filter.matches_trace_spans_with_schema(&all, schema) {
                 kept.extend(spans.into_values());
             }
         }

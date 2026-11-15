@@ -29,7 +29,7 @@ pub use path_schema::{
     DEFAULT_MAX_INDEXED_VALUE_BYTES, ExtractLimits, ExtractedPaths, MAX_EXTRACTED_PATHS,
     MAX_EXTRACTION_DEPTH, MAX_INDEXED_VALUE_BYTES, MAX_PATH_BYTES, MAX_PATH_SEGMENTS,
     MAX_SCHEMA_PATHS, MAX_TYPE_DEPTH, NamespaceSchema, Path, PathDeclaration, PathError,
-    PathSchema, PathSchemaError, PathSegment, PathType, PathTypeNameError, VisitedPaths,
+    PathSchema, PathSchemaError, PathSegment, PathType, PathTypeNameError, Rollup, VisitedPaths,
     extract_paths, infer_value_type, merge_types, visit_paths,
 };
 

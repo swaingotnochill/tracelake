@@ -12,7 +12,8 @@ pub mod trace_fetch;
 pub use aggregate::{AggregateMetric, AggregateRequest, AggregateResult, DEFAULT_AGGREGATE_LIMIT};
 pub use merge::merge_spans;
 pub use path_filter::{
-    FilterScope, PathFilter, PathOperator, PathPredicate, project_trace_paths, validate_projection,
+    FilterScope, PathFilter, PathOperator, PathPredicate, project_trace_paths,
+    project_trace_paths_with_schema, validate_projection,
 };
 pub use record_query::{DEFAULT_RECORD_LIMIT, RecordFilter, RecordQuery, RecordQueryResult};
 pub use search::{DEFAULT_SEARCH_LIMIT, TraceSearch, TraceSummary};

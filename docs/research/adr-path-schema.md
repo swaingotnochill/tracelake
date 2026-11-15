@@ -24,7 +24,8 @@ cost totals, duration, latency, score bounds, and error counts.
 Phase 4 foundation is in the same trace view: automatic summary fields replace
 the need for a declaration for common trace-level questions, and
 `TraceSearch.include_paths` projects selected span or trace paths into each
-summary. Declared rollups remain ahead.
+summary. A declared `trace.*` path with a `root`, `max`, `min`, `sum`, or
+`count` rollup is computed from its span source.
 
 Phase 5 foundation is in span aggregation: `AggregateRequest.filter` uses the
 same predicate tree, hot spans are included, and filtered aggregation collects
