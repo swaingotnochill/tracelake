@@ -7,9 +7,9 @@
 
 use crate::KeyError;
 use crate::key::validate_path_segment;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use thiserror::Error;
 
@@ -27,9 +27,10 @@ pub const MAX_SCHEMA_PATHS: usize = 10_000;
 pub const DEFAULT_MAX_INDEXED_VALUE_BYTES: usize = 64 * 1024;
 /// Hard cap for a declared per-path indexed byte budget.
 pub const MAX_INDEXED_VALUE_BYTES: usize = 1024 * 1024;
+/// Deepest array nesting accepted in a stored schema.
+pub const MAX_TYPE_DEPTH: usize = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 /// A type inferred from, or declared for, one path.
 pub enum PathType {
     Bool,
@@ -71,6 +72,75 @@ impl PathType {
             PathType::Array(item) => format!("[]{}", item.name()),
         }
     }
+
+    /// Parses the stable name form used in schema JSON.
+    pub fn parse_name(input: &str) -> Result<Self, PathTypeNameError> {
+        if input.is_empty() {
+            return Err(PathTypeNameError::Empty);
+        }
+
+        let mut rest = input;
+        let mut depth = 0;
+        while let Some(stripped) = rest.strip_prefix("[]") {
+            depth += 1;
+            rest = stripped;
+            if depth > MAX_TYPE_DEPTH {
+                return Err(PathTypeNameError::TooDeep);
+            }
+        }
+
+        let base = match rest {
+            "bool" => PathType::Bool,
+            "i64" => PathType::I64,
+            "f64" => PathType::F64,
+            "timestamp" => PathType::Timestamp,
+            "string" => PathType::String,
+            "json" => PathType::Json,
+            other => return Err(PathTypeNameError::Unknown(other.to_string())),
+        };
+
+        Ok((0..depth).fold(base, |item, _| PathType::Array(Box::new(item))))
+    }
+
+    /// Array nesting depth; scalars are depth zero.
+    pub fn depth(&self) -> usize {
+        match self {
+            PathType::Array(item) => 1 + item.depth(),
+            _ => 0,
+        }
+    }
+}
+
+impl Serialize for PathType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for PathType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let name = String::deserialize(deserializer)?;
+        PathType::parse_name(&name).map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+/// Why a path type name cannot be parsed.
+pub enum PathTypeNameError {
+    #[error("path type cannot be empty")]
+    Empty,
+
+    #[error("unknown path type '{0}'")]
+    Unknown(String),
+
+    #[error("path type is nested deeper than {MAX_TYPE_DEPTH} arrays")]
+    TooDeep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -494,6 +564,12 @@ pub fn merge_types(left: &PathType, right: &PathType) -> PathType {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Whether a traversal hit a depth or path-count bound.
+pub struct VisitedPaths {
+    pub truncated: bool,
+}
+
 /// Extracts typed paths from one JSON value under `root`.
 ///
 /// Objects are traversed by key. A scalar array records `root` as `[]T`. An
@@ -504,124 +580,154 @@ pub fn extract_paths(
     value: &Value,
     limits: &ExtractLimits,
 ) -> Result<ExtractedPaths, PathError> {
-    let root = Path::parse(root)?;
-    let mut extracted = ExtractedPaths::default();
-    if !value.is_null() {
-        walk(&root, value, 0, limits, &mut extracted)?;
-    }
-    Ok(extracted)
+    let mut paths = BTreeMap::new();
+    let visited = visit_paths(root, value, limits, |path, value| {
+        let Some(path_type) = infer_value_type(value) else {
+            return;
+        };
+        let key = path.to_string();
+        match paths.get_mut(&key) {
+            Some(existing) => *existing = merge_types(existing, &path_type),
+            None => {
+                paths.insert(key, path_type);
+            }
+        }
+    })?;
+
+    Ok(ExtractedPaths {
+        paths,
+        truncated: visited.truncated,
+    })
 }
 
-fn walk(
+/// Walks one JSON value and calls `visit` for every typed leaf or scalar array.
+///
+/// The visitor is shared by schema inference and the segment path index so the
+/// two cannot disagree about which paths exist.
+pub fn visit_paths<F>(
+    root: &str,
+    value: &Value,
+    limits: &ExtractLimits,
+    mut visit: F,
+) -> Result<VisitedPaths, PathError>
+where
+    F: FnMut(&Path, &Value),
+{
+    let root = Path::parse(root)?;
+    let mut state = VisitState {
+        limits: *limits,
+        seen: BTreeSet::new(),
+        truncated: false,
+    };
+
+    if !value.is_null() {
+        walk(&root, value, 0, &mut state, &mut visit)?;
+    }
+
+    Ok(VisitedPaths {
+        truncated: state.truncated,
+    })
+}
+
+struct VisitState {
+    limits: ExtractLimits,
+    seen: BTreeSet<String>,
+    truncated: bool,
+}
+
+impl VisitState {
+    fn visit<F>(&mut self, path: &Path, value: &Value, visit: &mut F)
+    where
+        F: FnMut(&Path, &Value),
+    {
+        let key = path.to_string();
+        if !self.seen.contains(&key) {
+            if self.seen.len() >= self.limits.max_paths {
+                self.truncated = true;
+                return;
+            }
+            self.seen.insert(key);
+        }
+        visit(path, value);
+    }
+}
+
+fn walk<F>(
     path: &Path,
     value: &Value,
     depth: usize,
-    limits: &ExtractLimits,
-    extracted: &mut ExtractedPaths,
-) -> Result<(), PathError> {
-    if depth > limits.max_depth {
-        extracted.truncated = true;
+    state: &mut VisitState,
+    visit: &mut F,
+) -> Result<(), PathError>
+where
+    F: FnMut(&Path, &Value),
+{
+    if state.truncated {
+        return Ok(());
+    }
+    if depth > state.limits.max_depth {
+        state.truncated = true;
         return Ok(());
     }
 
     match value {
         Value::Object(map) => {
             for (key, child) in map {
-                if extracted.paths.len() >= limits.max_paths {
-                    extracted.truncated = true;
-                    return Ok(());
-                }
                 if child.is_null() {
                     continue;
                 }
                 let Ok(child_path) = path.with_key(key) else {
-                    extracted.truncated = true;
+                    state.truncated = true;
                     continue;
                 };
-                walk(&child_path, child, depth + 1, limits, extracted)?;
+                walk(&child_path, child, depth + 1, state, visit)?;
             }
         }
-        Value::Array(items) => walk_array(path, items, depth, limits, extracted)?,
-        _ => record(extracted, path, infer_value_type(value), limits),
+        Value::Array(items) => walk_array(path, value, items, depth, state, visit)?,
+        _ => state.visit(path, value, visit),
     }
 
     Ok(())
 }
 
-fn walk_array(
+fn walk_array<F>(
     path: &Path,
+    array: &Value,
     items: &[Value],
     depth: usize,
-    limits: &ExtractLimits,
-    extracted: &mut ExtractedPaths,
-) -> Result<(), PathError> {
+    state: &mut VisitState,
+    visit: &mut F,
+) -> Result<(), PathError>
+where
+    F: FnMut(&Path, &Value),
+{
     let non_null: Vec<&Value> = items.iter().filter(|item| !item.is_null()).collect();
     if non_null.is_empty() {
         return Ok(());
     }
 
     let wildcard = path.with_wildcard()?;
-    let mut scalar_types = Vec::new();
+    let mut scalar_count = 0;
     let mut saw_container = false;
 
     for item in non_null {
-        if extracted.truncated {
+        if state.truncated {
             break;
         }
         match item {
             Value::Object(_) | Value::Array(_) => {
                 saw_container = true;
-                walk(&wildcard, item, depth + 1, limits, extracted)?;
+                walk(&wildcard, item, depth + 1, state, visit)?;
             }
-            _ => scalar_types.push(infer_value_type(item)),
+            _ => scalar_count += 1,
         }
     }
 
-    if !saw_container {
-        let item_type = scalar_types
-            .into_iter()
-            .flatten()
-            .reduce(|left, right| merge_types(&left, &right))
-            .unwrap_or(PathType::Json);
-        record(
-            extracted,
-            path,
-            Some(PathType::Array(Box::new(item_type))),
-            limits,
-        );
-    } else if !scalar_types.is_empty() {
-        record(
-            extracted,
-            path,
-            Some(PathType::Array(Box::new(PathType::Json))),
-            limits,
-        );
+    if !saw_container || scalar_count > 0 {
+        state.visit(path, array, visit);
     }
 
     Ok(())
-}
-
-fn record(
-    extracted: &mut ExtractedPaths,
-    path: &Path,
-    path_type: Option<PathType>,
-    limits: &ExtractLimits,
-) {
-    let Some(path_type) = path_type else {
-        return;
-    };
-    if extracted.paths.len() >= limits.max_paths {
-        extracted.truncated = true;
-        return;
-    }
-
-    let key = path.to_string();
-    match extracted.paths.get_mut(&key) {
-        Some(existing) => *existing = merge_types(existing, &path_type),
-        None => {
-            extracted.paths.insert(key, path_type);
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -810,6 +916,9 @@ impl NamespaceSchema {
             if schema.epoch == 0 {
                 return Err(PathSchemaError::ZeroEpoch { path: key.clone() });
             }
+            if schema.field_type.depth() > MAX_TYPE_DEPTH {
+                return Err(PathSchemaError::TypeTooDeep { path: key.clone() });
+            }
             if schema.max_indexed_bytes == 0 || schema.max_indexed_bytes > MAX_INDEXED_VALUE_BYTES {
                 return Err(PathSchemaError::InvalidIndexedBytes { path: key.clone() });
             }
@@ -842,6 +951,9 @@ pub enum PathSchemaError {
 
     #[error("path '{path}' has an invalid indexed byte limit")]
     InvalidIndexedBytes { path: String },
+
+    #[error("path '{path}' has a type nested deeper than {MAX_TYPE_DEPTH} arrays")]
+    TypeTooDeep { path: String },
 }
 
 #[cfg(test)]
@@ -878,6 +990,53 @@ mod tests {
     fn quoted_keys_round_trip_escapes() {
         let path = Path::parse(r#"attributes["a\"b\\c"]"#).unwrap();
         assert_eq!(path.to_string(), r#"attributes["a\"b\\c"]"#);
+    }
+
+    #[test]
+    fn path_types_use_stable_names_in_json() {
+        let types = [
+            PathType::Bool,
+            PathType::I64,
+            PathType::F64,
+            PathType::Timestamp,
+            PathType::String,
+            PathType::Json,
+            PathType::Array(Box::new(PathType::String)),
+            PathType::Array(Box::new(PathType::Array(Box::new(PathType::I64)))),
+        ];
+
+        for path_type in types {
+            let encoded = serde_json::to_string(&path_type).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", path_type.name()));
+            assert_eq!(
+                serde_json::from_str::<PathType>(&encoded).unwrap(),
+                path_type
+            );
+        }
+    }
+
+    #[test]
+    fn path_type_names_reject_unknown_and_too_deep_forms() {
+        for input in ["", "nope", "[]", "[][][][][]string"] {
+            assert!(PathType::parse_name(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn a_stored_schema_with_too_deep_a_type_is_refused() {
+        let mut schema = NamespaceSchema::new("tenant-1", "default", "spans");
+        let mut path = PathSchema::inferred("attributes.deep", PathType::String);
+        path.field_type = PathType::Array(Box::new(PathType::Array(Box::new(PathType::Array(
+            Box::new(PathType::Array(Box::new(PathType::Array(Box::new(
+                PathType::String,
+            ))))),
+        )))));
+        schema.paths.insert(path.path.clone(), path);
+
+        assert!(matches!(
+            schema.validate_shape(),
+            Err(PathSchemaError::TypeTooDeep { .. })
+        ));
     }
 
     #[test]

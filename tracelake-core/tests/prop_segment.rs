@@ -77,6 +77,9 @@ fn stats() -> impl Strategy<Value = SegmentStats> {
                     cost_usd_max,
                     score_min,
                     score_max,
+                    paths: Default::default(),
+                    paths_indexed: false,
+                    paths_truncated: false,
                 }
             },
         )

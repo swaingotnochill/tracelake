@@ -190,6 +190,9 @@ the namespace has observed at least one path.
 }
 ```
 
+`field_type` is one of `bool`, `i64`, `f64`, `timestamp`, `string`, `json`, or
+an array such as `[]string`.
+
 Path filtering, projection, and declarations are the next phase. Today the
 schema is descriptive: it tells a client which custom fields exist and how they
 were typed, but search still uses the core filters.

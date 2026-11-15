@@ -353,10 +353,11 @@ Tantivy text search, Parquet column files with DataFusion aggregation, the HTTP
 API, custom table schemas with evolution, inspect-ai eval storage, and the
 benchmark suite.
 
-Phase 1 of the custom-trace-field path schema is also in place: ingestion infers
+Phase 1 of the custom-trace-field path schema is in place: ingestion infers
 `Span.attributes` paths and their types into a per-namespace catalog, and
-`GET /v1/namespaces/{tenant}/{namespace}/schema` returns it. The path index,
-path filters, projection, and declared rollups are the next phases; see
+`GET /v1/namespaces/{tenant}/{namespace}/schema` returns it. Phase 2 adds the
+per-segment `.paths` file and per-path manifest bounds; path filters, projection,
+and declared rollups are the next phases. See
 [docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and

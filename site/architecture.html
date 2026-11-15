@@ -110,8 +110,9 @@
         segment-000001.tracepack  # row store: spans grouped by trace_id
         segment-000001.columns    # columnar: Arrow/Parquet for analytics
         segment-000001.text       # Tantivy inverted index
+        segment-000001.paths      # custom-path presence and typed values
         segment-000001.bloom      # bloom: trace_ids, span_ids, tags
-        segment-000001.stats      # min/max: time, latency, cost, score</code></pre>
+        segment-000001.stats      # min/max: time, latency, cost, score, paths</code></pre>
 <h3 id="trace-pack-tracepack-serves-get-trace-search-include-spans">Trace Pack (.tracepack) — Serves: get_trace(), search include_spans</h3>
 <p>Binary file. Spans grouped by trace_id, sorted by start_time within each trace. Trace directory at the front for O(log N) trace lookup by ID.</p>
 <h3 id="columns-columns-serves-aggregate">Columns (.columns) — Serves: aggregate()</h3>

@@ -16,6 +16,7 @@ is explicitly out of scope.
 | Define a table | `PUT /v1/tables/{t}/{ns}/{table}/schema` | schema registry tests |
 | Evolve a table | register a compatible shape | `evolve` property tests, server e2e |
 | Inspect inferred span paths | `GET /v1/namespaces/{t}/{ns}/schema` | `path_schema` property tests, catalog and server tests |
+| Path bounds for pruning | compaction writes `.paths`; `SegmentStats::path_may_match` | `path_index` property tests, compactor test |
 | Write and query records | `POST .../records`, `GET .../records/{id}`, `POST .../query` | `record_query` tests |
 | Aggregate records | `POST .../aggregate` | `aggregate.rs`, server e2e |
 | Ingest inspect-ai evals | `POST /v1/evals` | `inspect_ai.rs`, example log |
@@ -99,7 +100,11 @@ is explicitly out of scope.
   Paths are typed, and a changed type is kept as an epoch; an incompatible change
   becomes `json` and records a conflict. The schema is persisted only when its
   shape changes and is exposed at `GET /v1/namespaces/{tenant}/{namespace}/schema`.
-  Path filters, projection, and declared rollups are not implemented yet.
+- Compaction writes `{segment}.paths` with path presence and typed scalar values.
+  The segment manifest carries per-path min/max bounds and a `paths_indexed` flag.
+  A path predicate can therefore prune a segment before its trace pack is read.
+  Old segments and truncated path indexes fall back to the pack. Path filters,
+  projection, and declared rollups are not exposed through the search API yet.
 - Bind to loopback or a private network. There is no authentication.
 
 ## Out of scope for alpha

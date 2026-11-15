@@ -4,10 +4,16 @@ Date: 2026-11-15.
 
 Status: accepted.
 
-Implementation status: Phase 1 foundation landed. Paths are parsed, inferred
-from `Span.attributes` at ingest, cached and persisted per namespace, and
-exposed at `GET /v1/namespaces/{tenant}/{namespace}/schema`. Segment path
-indexes, path filters, projection, and trace rollups are still ahead.
+Implementation status: Phase 1 landed. Paths are parsed, inferred from
+`Span.attributes` at ingest, cached and persisted per namespace, and exposed at
+`GET /v1/namespaces/{tenant}/{namespace}/schema`.
+
+Phase 2 foundation also landed. Compaction writes a `.paths` file per segment
+with presence and typed scalar values, and the manifest carries per-path min/max
+bounds plus a `paths_indexed` flag. `SegmentStats::path_may_match` can prune a
+segment before reading its pack, and `TraceLakeReader::read_path_index` loads the
+typed column when a segment survives. Path filters, projection, and trace
+rollups are still ahead.
 
 ## Problem
 
@@ -170,31 +176,36 @@ must say which question is being asked.
 
 ## Physical layout
 
-The `.paths` file holds the path index for one segment:
+The Phase 2 `.paths` file holds the path index for one segment:
 
 ```text
-header
-path dictionary        sorted paths, prefix-compressed or FST
-type map               path -> type + epoch
-presence postings      path -> document ids
-value postings
-  numeric              sorted (value, document id) blocks with min/max skip
-  string               value dictionary + postings
-  bool                 two postings
-  array                element postings
-stats                  min/max/null count/distinct count per path
+header             magic, version, truncated flag, document/path counts
+trace dictionary   unique trace ids
+document map       document id -> trace dictionary index
+path entries       path string, type string, one typed column:
+                   presence doc ids, or (document id, scalar) pairs for
+                   bool, i64, f64, timestamp, and string
+crc32
 ```
+
+Per-path bounds live in the segment manifest, not in the file, so the planner can
+prune before reading `.paths`. The manifest also carries `paths_indexed` and
+`paths_truncated`.
 
 Rules:
 
-- Postings use path ids, not path strings.
-- Document ids align with `.columns` and `.tracepack` row order.
-- Row groups are byte-budgeted, so one object-store GET has a bounded worst case.
-- The planner prunes on the dictionary, type map, and stats before fetching
-  postings.
-- Paths above a cardinality or byte budget become stats-only. A query falls back
-  to scanning the pack and reports the bytes it read.
+- Document ids align with the flattened span order of `.columns` and `.tracepack`.
+- A path with `json`, array, or mixed type keeps presence only and never prunes
+  on a typed comparison.
+- `paths_indexed` false means the segment predates the index or is a record
+  segment; a missing path cannot prune it. `paths_truncated` true means the
+  path budget stopped indexing, so a missing path cannot prune it either.
+- At most 512 paths are indexed per segment. A path present in a truncated index
+  still uses its own bounds.
 - A segment without `.paths` is still readable. The format is additive.
+- Phase 2 reads the whole `.paths` object. A later revision can replace the
+  entry list with a byte-budgeted dictionary and range-readable path sections;
+  the manifest contract and query semantics stay the same.
 
 The trace pack keeps full payloads. List queries read `.traces` and `.columns`;
 only a full trace fetch reads `.tracepack`. This is late materialization.
@@ -299,7 +310,7 @@ Costs:
 |-------|-------------|
 | 0 | This ADR and its semantics |
 | 1 | Path grammar, type inference, namespace schema, object-store catalog |
-| 2 | `.paths` segment index, type map, per-path stats, manifest references |
+| 2 | `.paths` presence/value columns, per-path manifest bounds, reader |
 | 3 | Filter tree, scopes, projection, hot-span scan, explain counters |
 | 4 | Derived `.traces` documents and declared rollups |
 | 5 | Materialized paths, aggregation incl. hot rows |

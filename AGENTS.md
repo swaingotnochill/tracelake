@@ -129,6 +129,7 @@ tracelake/
       span.rs                   # Span, Trace, Score, TokenUsage types
       schema.rs                 # user-defined table schemas and records
       path_schema.rs            # path grammar, type inference, namespace path schema
+      path_index.rs             # per-segment path presence/value index and bounds
       key.rs                    # span and record key encoding/decoding for SlateDB
       trace_pack.rs             # trace pack format (write + read)
       record_pack.rs            # typed record pack format (write + read)
@@ -161,6 +162,7 @@ tracelake/
     src/
       planner.rs                # query planner (routes to correct engine)
       trace_fetch.rs            # get_trace() implementation
+      path_index.rs             # reads a segment's path index for path filters
       search.rs                 # search_traces() implementation
       aggregate.rs              # aggregate() implementation (DataFusion)
       record_query.rs           # typed record filters, projection, segment pruning

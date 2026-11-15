@@ -39,6 +39,9 @@ pub enum QueryError {
     #[error("bloom filter decode failed: {0}")]
     Bloom(#[from] tracelake_core::BloomError),
 
+    #[error("path index decode failed: {0}")]
+    PathIndex(#[from] tracelake_core::PathIndexError),
+
     #[error("object store io failed: {0}")]
     ObjectStore(#[from] slatedb::object_store::Error),
 

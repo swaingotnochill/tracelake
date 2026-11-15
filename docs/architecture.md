@@ -192,8 +192,9 @@ s3://bucket/
         segment-000001.tracepack  # row store: spans grouped by trace_id
         segment-000001.columns    # columnar: Arrow/Parquet for analytics
         segment-000001.text       # Tantivy inverted index
+        segment-000001.paths      # custom-path presence and typed values
         segment-000001.bloom      # bloom: trace_ids, span_ids, tags
-        segment-000001.stats      # min/max: time, latency, cost, score
+        segment-000001.stats      # min/max: time, latency, cost, score, paths
 ```
 
 ### Trace Pack (.tracepack) — Serves: get_trace(), search include_spans

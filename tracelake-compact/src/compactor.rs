@@ -39,6 +39,9 @@ pub enum CompactError {
     #[error("path schema is invalid: {0}")]
     PathSchema(#[from] tracelake_core::PathSchemaError),
 
+    #[error("path index failed: {0}")]
+    PathIndex(#[from] tracelake_core::PathIndexError),
+
     #[error("text index failed: {0}")]
     Text(#[from] crate::text_indexer::TextIndexError),
 
@@ -385,7 +388,20 @@ impl Compactor {
             )
             .await?;
 
-        let stats = build_segment_stats(group);
+        let path_index = tracelake_core::PathIndex::from_spans(&spans)?;
+        let paths_file = self
+            .put_file(
+                group,
+                segment_id,
+                SegmentFileKind::Paths,
+                path_index.encode()?,
+            )
+            .await?;
+
+        let mut stats = build_segment_stats(group);
+        stats.paths = path_index.stats();
+        stats.paths_indexed = true;
+        stats.paths_truncated = path_index.truncated;
         let stats_file = self
             .put_file(
                 group,
@@ -399,7 +415,14 @@ impl Compactor {
             segment_id: segment_id.to_string(),
             trace_count: stats.trace_count,
             span_count: stats.span_count,
-            files: vec![pack_file, bloom_file, stats_file, text_file, columns_file],
+            files: vec![
+                pack_file,
+                bloom_file,
+                stats_file,
+                text_file,
+                columns_file,
+                paths_file,
+            ],
             stats,
             record_stats: None,
         })
@@ -580,7 +603,7 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use serde_json::json;
-    use tracelake_core::{Span, SpanStatus, SpanType};
+    use tracelake_core::{PathComparison, PathIndex, PathScalar, Span, SpanStatus, SpanType};
     use tracelake_ingest::TraceLakeDb;
 
     fn make_span(
@@ -713,7 +736,11 @@ mod tests {
                 + chrono::Duration::nanoseconds((trace_num * 1_000 + span_num) as i64),
             end_time: None,
             status: SpanStatus::Ok,
-            attributes: serde_json::Value::Null,
+            attributes: json!({
+                "user_id": format!("user-{}", span_num % 10),
+                "score": (span_num % 7) as i64,
+                "tags": ["e2e", "support"]
+            }),
             input: Some(json!({
                 "prompt": "The user asks the support agent to explain the refund policy "
                     .repeat(6)
@@ -774,7 +801,7 @@ mod tests {
         assert_eq!(entry.segment_id, "segment-000001");
         assert_eq!(entry.trace_count, TRACE_COUNT as u64);
         assert_eq!(entry.span_count, SPAN_COUNT as u64);
-        assert_eq!(entry.files.len(), 5);
+        assert_eq!(entry.files.len(), 6);
 
         let kinds: Vec<_> = entry
             .files
@@ -840,6 +867,33 @@ mod tests {
         );
         assert_eq!(entry.stats.cost_usd_min, Some(0.001));
         assert_eq!(entry.stats.cost_usd_max, Some(0.001));
+
+        // Path index and manifest bounds: a value outside the segment range is
+        // rejected without reading the pack.
+        let paths_file = entry
+            .files
+            .iter()
+            .find(|file| file.kind == SegmentFileKind::Paths)
+            .expect("paths file should exist");
+        let path_index = PathIndex::decode(&store_get(&store, &paths_file.path).await)
+            .expect("path index should decode");
+        assert_eq!(path_index.doc_count(), SPAN_COUNT);
+        assert_eq!(
+            path_index
+                .entry("attributes.user_id")
+                .expect("user_id path should exist")
+                .stats()
+                .present,
+            SPAN_COUNT as u64
+        );
+        let score_stats = entry
+            .stats
+            .paths
+            .get("attributes.score")
+            .expect("score bounds should be in the manifest");
+        assert!(score_stats.may_match(PathComparison::Eq, &PathScalar::I64(3)));
+        assert!(!score_stats.may_match(PathComparison::Eq, &PathScalar::I64(99)));
+        assert!(entry.stats.paths.contains_key("attributes.tags"));
 
         // Traces read back exactly from the published pack.
         let reader = crate::TracePackWriter::new(Arc::clone(&store));

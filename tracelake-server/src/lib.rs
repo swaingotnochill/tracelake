@@ -360,10 +360,7 @@ mod tests {
             "i64"
         );
         assert_eq!(body["paths"]["attributes.score"]["field_type"], "f64");
-        assert_eq!(
-            body["paths"]["attributes.tags"]["field_type"],
-            json!({ "array": "string" })
-        );
+        assert_eq!(body["paths"]["attributes.tags"]["field_type"], "[]string");
 
         let (status, _) = call(app, "GET", "/v1/namespaces/tenantid-1/absent/schema", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);

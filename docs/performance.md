@@ -80,8 +80,13 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
   index, not the hot cache.
 - **Aggregation has no filter pushdown.** A filtered aggregate reads every
   column file for the table.
-- **No query timeout or concurrency cap.** A broad query can occupy a core for
-  seconds.
+- **Custom path filters are not wired into search.** Compaction writes `.paths`
+  and per-path manifest bounds, and the reader can load the index, but
+  `TraceSearch` has no path predicate yet.
+- **The path index is read whole.** Phase 2 decodes the entire `.paths` object;
+  a byte-budgeted, range-readable layout is a later optimization.
+- **No per-second request-rate limit.** A 30 s query timeout and a per-tenant
+  concurrency cap exist; a token bucket does not.
 
 ## Reproduce
 

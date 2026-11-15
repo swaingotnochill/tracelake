@@ -155,6 +155,7 @@
   },
   "truncated": false
 }</code></pre>
+<p><code>field_type</code> is one of <code>bool</code>, <code>i64</code>, <code>f64</code>, <code>timestamp</code>, <code>string</code>, <code>json</code>, or an array such as <code>[]string</code>.</p>
 <p>Path filtering, projection, and declarations are the next phase. Today the schema is descriptive: it tells a client which custom fields exist and how they were typed, but search still uses the core filters.</p>
 <h2 id="tables">Tables</h2>
 <p>A table is a typed schema with a primary key. One schema is registered per tenant, namespace, and table. A compatible change becomes the next version. Field names use letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>, up to 128 bytes.</p>

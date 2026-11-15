@@ -1,6 +1,7 @@
 pub mod bloom;
 mod crc;
 pub mod key;
+pub mod path_index;
 pub mod path_schema;
 pub mod record_pack;
 pub mod schema;
@@ -18,11 +19,18 @@ pub use key::{
     validate_path_segment,
 };
 
+pub use path_index::{
+    MAX_DECODED_PATHS, MAX_INDEXED_PATHS_PER_SEGMENT, PATH_INDEX_MAGIC, PATH_INDEX_VERSION,
+    PathColumn, PathComparison, PathEntry, PathIndex, PathIndexBuilder, PathIndexError, PathScalar,
+    PathStats,
+};
+
 pub use path_schema::{
     DEFAULT_MAX_INDEXED_VALUE_BYTES, ExtractLimits, ExtractedPaths, MAX_EXTRACTED_PATHS,
     MAX_EXTRACTION_DEPTH, MAX_INDEXED_VALUE_BYTES, MAX_PATH_BYTES, MAX_PATH_SEGMENTS,
-    MAX_SCHEMA_PATHS, NamespaceSchema, Path, PathError, PathSchema, PathSchemaError, PathSegment,
-    PathType, extract_paths, infer_value_type, merge_types,
+    MAX_SCHEMA_PATHS, MAX_TYPE_DEPTH, NamespaceSchema, Path, PathError, PathSchema,
+    PathSchemaError, PathSegment, PathType, PathTypeNameError, VisitedPaths, extract_paths,
+    infer_value_type, merge_types, visit_paths,
 };
 
 pub use schema::{

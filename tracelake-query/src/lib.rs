@@ -3,6 +3,7 @@
 
 pub mod aggregate;
 pub mod merge;
+pub mod path_index;
 pub mod record_query;
 pub mod search;
 pub mod trace_fetch;

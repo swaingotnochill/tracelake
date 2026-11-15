@@ -1,3 +1,4 @@
+use crate::path_index::{PathComparison, PathScalar, PathStats};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -61,6 +62,7 @@ pub enum SegmentFileKind {
     Stats,
     Text,
     Columns,
+    Paths,
 }
 
 impl SegmentFileKind {
@@ -73,13 +75,14 @@ impl SegmentFileKind {
             SegmentFileKind::Stats => "stats",
             SegmentFileKind::Text => "text",
             SegmentFileKind::Columns => "columns",
+            SegmentFileKind::Paths => "paths",
         }
     }
 }
 
 /// Min/max ranges over a segment's spans, used to skip whole segments when a
 /// query's filters cannot overlap.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SegmentStats {
     pub trace_count: u64,
     pub span_count: u64,
@@ -103,6 +106,39 @@ pub struct SegmentStats {
     pub score_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_max: Option<f64>,
+    /// Bounds for custom paths, keyed by canonical path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paths: BTreeMap<String, PathStats>,
+    /// Whether this segment carries a complete path index. Older segments and
+    /// record segments have none, so a missing path cannot prune them.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paths_indexed: bool,
+    /// Whether the path-count budget stopped indexing this segment.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paths_truncated: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl SegmentStats {
+    /// Whether a segment can contain a document matching one path predicate.
+    ///
+    /// A segment without a complete path index never prunes. A path absent from
+    /// a complete index cannot match. A path present in a truncated index still
+    /// uses its own bounds.
+    pub fn path_may_match(
+        &self,
+        path: &str,
+        comparison: PathComparison,
+        value: &PathScalar,
+    ) -> bool {
+        if let Some(stats) = self.paths.get(path) {
+            return stats.may_match(comparison, value);
+        }
+        !self.paths_indexed || self.paths_truncated
+    }
 }
 
 /// Per-field bounds over one record segment, plus the schema shape the segment
@@ -229,6 +265,8 @@ pub fn segment_id(number: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_index::{PathComparison, PathScalar, PathStats};
+    use crate::path_schema::PathType;
     use chrono::Utc;
 
     fn example_entry(segment_id: &str) -> SegmentEntry {
@@ -263,6 +301,9 @@ mod tests {
                 cost_usd_max: Some(0.5),
                 score_min: None,
                 score_max: None,
+                paths: BTreeMap::new(),
+                paths_indexed: false,
+                paths_truncated: false,
             },
             record_stats: None,
         }
@@ -324,6 +365,40 @@ mod tests {
     }
 
     #[test]
+    fn path_stats_prune_only_when_the_index_is_complete() {
+        let mut stats = SegmentStats {
+            span_count: 10,
+            paths_indexed: true,
+            ..SegmentStats::default()
+        };
+        stats.paths.insert(
+            "attributes.score".to_string(),
+            PathStats {
+                field_type: PathType::I64,
+                present: 10,
+                min: Some(PathScalar::I64(1)),
+                max: Some(PathScalar::I64(5)),
+            },
+        );
+
+        assert!(stats.path_may_match("attributes.score", PathComparison::Eq, &PathScalar::I64(3)));
+        assert!(!stats.path_may_match("attributes.score", PathComparison::Eq, &PathScalar::I64(9)));
+        assert!(!stats.path_may_match(
+            "attributes.absent",
+            PathComparison::Eq,
+            &PathScalar::I64(3)
+        ));
+
+        stats.paths_indexed = false;
+        assert!(stats.path_may_match("attributes.absent", PathComparison::Eq, &PathScalar::I64(3)));
+
+        stats.paths_indexed = true;
+        stats.paths_truncated = true;
+        assert!(stats.path_may_match("attributes.absent", PathComparison::Eq, &PathScalar::I64(3)));
+        assert!(!stats.path_may_match("attributes.score", PathComparison::Eq, &PathScalar::I64(9)));
+    }
+
+    #[test]
     fn empty_stats_fields_are_omitted_and_default_back() {
         let stats = SegmentStats {
             trace_count: 1,
@@ -338,9 +413,12 @@ mod tests {
             cost_usd_max: None,
             score_min: None,
             score_max: None,
+            paths: BTreeMap::new(),
+            paths_indexed: false,
+            paths_truncated: false,
         };
 
-        let value = serde_json::to_value(stats).expect("stats should encode");
+        let value = serde_json::to_value(&stats).expect("stats should encode");
         assert!(value.get("latency_ms_min").is_none());
 
         let decoded: SegmentStats = serde_json::from_value(value).expect("stats should decode");
