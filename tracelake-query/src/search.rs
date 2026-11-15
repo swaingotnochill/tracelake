@@ -5,7 +5,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slatedb::object_store::path::Path;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tracelake_compact::{build_cached_text_index, group_spans, search_index, search_text_index};
 use tracelake_core::{
@@ -14,7 +16,12 @@ use tracelake_core::{
 };
 
 use crate::path_filter::PathFilter;
-use crate::trace_fetch::{QueryError, TraceLakeReader, tombstone_ids};
+use crate::trace_fetch::{HotTextState, QueryError, TraceLakeReader, tombstone_ids};
+
+/// How many delta indexes may accumulate before a full hot rebuild.
+const MAX_HOT_DELTAS: usize = 8;
+/// How many spans the deltas may hold before a full hot rebuild.
+const MAX_DELTA_SPANS: usize = 10_000;
 
 /// Default result cap when the caller does not set one.
 pub const DEFAULT_SEARCH_LIMIT: usize = 100;
@@ -302,24 +309,113 @@ impl TraceLakeReader {
 
         let key = (tenant_id.to_string(), namespace.to_string());
         let version = self.db.write_version();
-        let index = match self.hot_text.cached(&key, version) {
-            Some(index) => index,
+        let state = match self.hot_text.state(&key) {
+            Some(state) => state,
             None => {
-                let traces: Vec<Trace> = group_spans(hot_spans.to_vec())
-                    .into_iter()
-                    .flat_map(|group| group.traces)
-                    .collect();
-                let built = Arc::new(build_cached_text_index(&traces)?);
+                let built = Arc::new(std::sync::Mutex::new(full_hot_state(hot_spans, version)?));
                 self.hot_text.record_build();
-                self.hot_text.store(key, version, Arc::clone(&built));
+                self.hot_text.store_state(key.clone(), Arc::clone(&built));
                 built
             }
         };
 
-        Ok(search_index(index.index(), text_query, limit)?
-            .into_iter()
-            .collect())
+        let mut state = match state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+
+        if state.version != version {
+            let mut seen = HashSet::new();
+            let mut new_spans = Vec::new();
+            let mut needs_rebuild = false;
+
+            for span in hot_spans {
+                seen.insert(span.span_id.clone());
+                let fingerprint = text_fingerprint(span);
+                match state.fingerprints.get(&span.span_id) {
+                    Some(existing) if *existing == fingerprint => {}
+                    Some(_) => {
+                        needs_rebuild = true;
+                        break;
+                    }
+                    None => new_spans.push((span.clone(), fingerprint)),
+                }
+            }
+            if !needs_rebuild && state.fingerprints.keys().any(|id| !seen.contains(id)) {
+                needs_rebuild = true;
+            }
+
+            if needs_rebuild {
+                *state = full_hot_state(hot_spans, version)?;
+                self.hot_text.record_build();
+            } else if !new_spans.is_empty() {
+                if state.deltas.len() >= MAX_HOT_DELTAS
+                    || state.delta_spans + new_spans.len() > MAX_DELTA_SPANS
+                {
+                    *state = full_hot_state(hot_spans, version)?;
+                    self.hot_text.record_build();
+                } else {
+                    let spans: Vec<Span> = new_spans.iter().map(|(span, _)| span.clone()).collect();
+                    let traces = traces_of(&spans);
+                    let delta = Arc::new(build_cached_text_index(&traces)?);
+                    state.deltas.push(delta);
+                    state.delta_spans += spans.len();
+                    for (span, fingerprint) in new_spans {
+                        state.fingerprints.insert(span.span_id, fingerprint);
+                    }
+                    state.version = version;
+                    self.hot_text.record_build();
+                }
+            } else {
+                // A write touched fields the text index does not cover.
+                state.version = version;
+            }
+        }
+
+        let mut hits = HashSet::new();
+        for index in std::iter::once(&state.base).chain(state.deltas.iter()) {
+            hits.extend(search_index(index.index(), text_query, limit)?);
+        }
+        Ok(hits)
     }
+}
+
+fn full_hot_state(hot_spans: &[Span], version: u64) -> Result<HotTextState, QueryError> {
+    let traces = traces_of(hot_spans);
+    let base = Arc::new(build_cached_text_index(&traces)?);
+    let fingerprints = hot_spans
+        .iter()
+        .map(|span| (span.span_id.clone(), text_fingerprint(span)))
+        .collect();
+
+    Ok(HotTextState {
+        version,
+        base,
+        fingerprints,
+        deltas: Vec::new(),
+        delta_spans: 0,
+    })
+}
+
+fn traces_of(spans: &[Span]) -> Vec<Trace> {
+    group_spans(spans.to_vec())
+        .into_iter()
+        .flat_map(|group| group.traces)
+        .collect()
+}
+
+fn text_fingerprint(span: &Span) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    span.span_id.hash(&mut hasher);
+    span.name.hash(&mut hasher);
+    span.error.hash(&mut hasher);
+    serde_json::to_string(&span.input)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    serde_json::to_string(&span.output)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Whether a segment's stats and path bounds leave any possibility of a

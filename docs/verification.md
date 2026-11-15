@@ -75,6 +75,7 @@ catches that. That is the boundary, stated plainly.
 | background compaction | INTEGRATION | manual and background compaction share one process-local gate | `AppState::compact_once`, server compaction tests |
 | manifest fencing | INTEGRATION | the first publish sets generation 1 and records the owner; a stale generation is rejected and the newer watermark remains | `manifest_writer.rs` tests |
 | bounded compaction | INTEGRATION | segments split at trace boundaries, one pass publishes at most the configured segment count, and later passes continue from the per-chunk watermark | `compactor.rs` bounded test |
+| tombstone lifecycle | INTEGRATION | after the deleted segment is rewritten and no hot copy remains, the manifest tombstone is removed and the segment is dropped | `compactor.rs` tombstone test |
 | `record_pack::encode/decode_record_pack` | PROVEN (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
 | `query::record_matches` | PROPERTY | `and` and `or` follow their laws; `ge` equals `eq` or `gt`; `le` equals `eq` or `lt`; absent and null fields never match a comparison | `src/record_query/verification.rs` |
 | `query::record_stats_may_match` | PROPERTY | prune soundness: if a segment is pruned, no record it held satisfies the filter | same |
@@ -83,7 +84,7 @@ catches that. That is the boundary, stated plainly.
 | `compact::build_record_stats` | INTEGRATION | exact i64, f64, and string bounds, distinct tracking with its cap, null and absent values leave a field unbounded | `record_stats_writer.rs` tests |
 | `compact::schema_store` | INTEGRATION | identical re-registration is a no-op, a compatible shape becomes the next version, a type change is accepted and migrated, a bare required field is refused, a stored shape is re-validated on load, isolation by tenant, namespace, and table | `schema_store.rs` tests |
 | type-change migration | INTEGRATION | a table written with text scores migrates to `f64`; the segment is rewritten, old rows read as numbers, a filter and average over the migrated column are correct, text search on spans still works, and an unconvertible value returns 400 without changing the schema or data | server `a_type_change_migrates_existing_rows`, `a_type_change_that_cannot_convert_leaves_the_schema_unchanged` |
-| `compact::text_indexer` + `query::search_traces(text_query)` | INTEGRATION | prompts, outputs, nested JSON, and errors are searchable after compaction; hot spans are searchable before it; text combines with structural filters; corrupted containers are rejected; oversized fields clip; repeated hot searches reuse one index and a hot write invalidates it | `text_indexer.rs`, `search.rs` tests (`repeated_text_searches_reuse_the_hot_index`), server e2e |
+| `compact::text_indexer` + `query::search_traces(text_query)` | INTEGRATION | prompts, outputs, nested JSON, and errors are searchable after compaction; hot spans are searchable before it; text combines with structural filters; corrupted containers are rejected; oversized fields clip; a repeated hot search reuses the base index and a new span builds a delta | `text_indexer.rs`, `search.rs` tests (`repeated_text_searches_reuse_the_hot_index`), server e2e |
 | `schema::FieldType::tag` / `from_tag` | PROVEN | every tag the pack writes maps back to its type; every other byte is rejected | `schema.rs::verify` (Kani) |
 | `query::allows` (prune bounds) | PROVEN + PROPERTY | a pruned `ge`, `le`, or `eq` bound proves no value in the segment can satisfy it; a value inside the range is never pruned | `record_query.rs::verify` (Kani), `record_query/verification.rs` |
 | `compact::column_writer` | INTEGRATION | record and span columns round-trip through Parquet; missing values become nulls; JSON fields stay out of columns | `column_writer.rs` tests |
@@ -154,12 +155,13 @@ non-blocking) on `tracelake-core`.
   `String`, `serde_json::Value`, or the byte-slice reader; `merge_types` is finite
   but recursive and can gain a harness later.
 - Path text is a substring scan and does not use the Tantivy index. Record
-  aggregation includes hot records and rejects path filters; a crash between
-  segment publish and hot-key deletion can duplicate a record until the next
-  compaction. Manifest publication is generation-fenced on stores with
-  conditional PUT; local filesystems fall back to an unconditional PUT, so one
-  writer per local directory remains the supported topology. Declared rollups
-  are not wired to an endpoint.
+  aggregation includes hot records and rejects path filters; hot and compacted
+  duplicates are deduplicated by primary key with the hot row winning. Manifest
+  publication is generation-fenced on stores with conditional PUT; local
+  filesystems fall back to an unconditional PUT, so one writer per local
+  directory remains the supported topology. Tombstone collection assumes a
+  deleted trace or record id is not reused. Declared rollups are not wired to an
+  endpoint.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column

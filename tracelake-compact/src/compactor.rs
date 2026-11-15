@@ -383,7 +383,7 @@ impl Compactor {
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
 
         db.delete_keys(&tombstone_keys(tombstones)).await?;
-        self.rewrite_segments(tenant_id, namespace_name).await?;
+        self.rewrite_segments(db, tenant_id, namespace_name).await?;
         Ok(())
     }
 
@@ -421,7 +421,7 @@ impl Compactor {
         db.delete_keys(&keys).await?;
         db.delete_keys(&tombstone_keys(tombstones)).await?;
 
-        self.rewrite_segments(&group.tenant_id, &group.namespace)
+        self.rewrite_segments(db, &group.tenant_id, &group.namespace)
             .await?;
 
         Ok(entry)
@@ -518,7 +518,12 @@ impl Compactor {
 
     /// Rewrites segments that still hold tombstoned traces, then deletes the
     /// old files. A segment that becomes empty is removed from the manifest.
-    async fn rewrite_segments(&self, tenant_id: &str, namespace: &str) -> Result<(), CompactError> {
+    async fn rewrite_segments(
+        &self,
+        db: &TraceLakeDb,
+        tenant_id: &str,
+        namespace: &str,
+    ) -> Result<(), CompactError> {
         let Some(mut manifest) =
             read_manifest(&self.store, &self.base_path, tenant_id, namespace).await?
         else {
@@ -566,6 +571,25 @@ impl Compactor {
             let replacement = self.write_segment_files(&group, &segment_id).await?;
             removed_files.extend(entry.files.iter().map(|file| file.path.clone()));
             segments.push(replacement);
+            changed = true;
+        }
+
+        // A tombstone is needed only while a hot copy can still reappear in a
+        // read. Rewritten and retained segments can no longer hold the id:
+        // a segment whose bloom named it was rewritten, and a bloom negative
+        // means it cannot contain the id. Keep tombstones that still mask a
+        // hot copy; drop the rest.
+        let hot_traces: HashSet<String> = db
+            .get_namespace_spans(tenant_id, namespace)
+            .await?
+            .into_iter()
+            .map(|span| span.trace_id)
+            .collect();
+        let before = manifest.deleted.len();
+        manifest
+            .deleted
+            .retain(|tombstone| hot_traces.contains(&tombstone.id));
+        if manifest.deleted.len() != before {
             changed = true;
         }
 
@@ -857,6 +881,34 @@ mod tests {
             .await
             .expect("file should read")
             .to_vec()
+    }
+
+    #[tokio::test]
+    async fn tombstones_are_collected_after_segments_are_rewritten() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let db = TraceLakeDb::open_in_memory("/test-tombstone-lifecycle")
+            .await
+            .expect("db should open");
+
+        let spans = vec![
+            make_span("tenant-1", "default", "trace-1", "span-a", 1),
+            make_span("tenant-1", "default", "trace-1", "span-b", 2),
+        ];
+        db.put_spans(&spans).await.expect("spans should write");
+        let compactor = Compactor::new(Arc::clone(&store), BASE_PATH);
+        compactor.compact(&db).await.expect("first compact");
+
+        db.delete_trace("tenant-1", "default", "trace-1")
+            .await
+            .expect("delete should succeed");
+
+        compactor.compact(&db).await.expect("second compact");
+        let after = read_manifest(&store, BASE_PATH, "tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after.deleted.is_empty());
+        assert!(after.segments.is_empty());
     }
 
     #[tokio::test]

@@ -71,10 +71,19 @@ pub enum QueryError {
 /// cleared, which bounds memory when a process serves many namespaces.
 const MAX_CACHED_HOT_INDEXES: usize = 32;
 
-type HotTextEntries = HashMap<(String, String), (u64, Arc<CachedTextIndex>)>;
+pub(crate) struct HotTextState {
+    pub version: u64,
+    pub base: Arc<CachedTextIndex>,
+    pub fingerprints: HashMap<String, u64>,
+    pub deltas: Vec<Arc<CachedTextIndex>>,
+    pub delta_spans: usize,
+}
 
-/// Hot text indexes keyed by tenant and namespace, invalidated by the hot
-/// store's write version.
+type HotTextEntries = HashMap<(String, String), Arc<Mutex<HotTextState>>>;
+
+/// Hot text indexes keyed by tenant and namespace. A base index is reused
+/// across writes; new spans form small delta indexes, and an update or delete
+/// forces a full rebuild.
 #[derive(Default)]
 pub(crate) struct HotTextCache {
     builds: AtomicU64,
@@ -82,22 +91,16 @@ pub(crate) struct HotTextCache {
 }
 
 impl HotTextCache {
-    pub(crate) fn cached(
-        &self,
-        key: &(String, String),
-        version: u64,
-    ) -> Option<Arc<CachedTextIndex>> {
+    pub(crate) fn state(&self, key: &(String, String)) -> Option<Arc<Mutex<HotTextState>>> {
         let entries = match self.entries.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        entries.get(key).and_then(|(cached_version, index)| {
-            (*cached_version == version).then(|| Arc::clone(index))
-        })
+        entries.get(key).map(Arc::clone)
     }
 
-    pub(crate) fn store(&self, key: (String, String), version: u64, index: Arc<CachedTextIndex>) {
+    pub(crate) fn store_state(&self, key: (String, String), state: Arc<Mutex<HotTextState>>) {
         let mut entries = match self.entries.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -106,7 +109,7 @@ impl HotTextCache {
         if entries.len() >= MAX_CACHED_HOT_INDEXES {
             entries.clear();
         }
-        entries.insert(key, (version, index));
+        entries.insert(key, state);
     }
 
     pub(crate) fn record_build(&self) {

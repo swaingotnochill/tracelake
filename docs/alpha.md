@@ -106,14 +106,18 @@ is explicitly out of scope.
   store and is served from there. It is not copied into a segment. This keeps
   late data readable while hot data is retained, and is a limitation once hot
   retention exists.
-- Text search over the hot store keeps one index per tenant and namespace in
-  memory. Any hot write invalidates it, and the next search rebuilds it once.
-  The cache holds at most 32 namespaces; past that it is cleared.
+- Text search over the hot store keeps a base index and small delta indexes per
+  tenant and namespace. New spans build a delta; an updated or removed span
+  rebuilds the base. At most 8 deltas or 10,000 delta spans are kept before the
+  next write forces a full rebuild. The cache holds at most 32 namespaces; past
+  that it is cleared.
 - Deletes write a tombstone under `v1/d/`, remove the hot copy, and mask
   compacted copies. Compaction folds tombstones into the manifest, rewrites any
   segment whose bloom names a tombstoned id, drops the deleted rows, removes a
-  segment that becomes empty, and deletes the old files. Retention deletes
-  traces whose latest span starts before the cutoff.
+  segment that becomes empty, and deletes the old files. Once no retained
+  segment and no hot copy can hold the id, the tombstone is collected from the
+  manifest. Deleted trace or record ids must not be reused after that point.
+  Retention deletes traces whose latest span starts before the cutoff.
 - Ingest observes `Span.attributes` and infers a per-namespace path schema.
   Paths are typed, and a changed type is kept as an epoch; an incompatible change
   becomes `json` and records a conflict. The schema is persisted only when its
@@ -131,7 +135,8 @@ is explicitly out of scope.
   exact span set, not through the Tantivy index, so a text predicate does not
   prune segments; the existing `text_query` remains the indexed path.
 - Span aggregation accepts the same predicate tree and includes hot spans.
-  Record aggregation includes hot records and still rejects a path filter.
+  Record aggregation includes hot records and still rejects a path filter. Both
+  deduplicate a hot/compacted pair by primary key, with the hot row winning.
   `TraceSearch.include_paths` projects selected span or trace paths into each
   summary. Declared rollups are not exposed yet.
 - The server compacts on an interval by default, in addition to

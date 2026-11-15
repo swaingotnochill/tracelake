@@ -77,16 +77,16 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
   segments, and each segment is split at a trace boundary at
   `TRACELAKE_COMPACT_MAX_SPANS` spans. One oversized trace still becomes one
   oversized segment.
-- **Text search over hot data caches one index per namespace.** The first search
-  after a hot write rebuilds it; repeated searches with no writes reuse it. The
-  benchmark's text search runs after compaction, so it measures the segment
-  index, not the hot cache.
+- **Text search over hot data uses a base index plus deltas.** New spans build a
+  small delta; an updated or removed span rebuilds the base. Deltas are capped
+  at 8 indexes or 10,000 spans. The benchmark's text search runs after
+  compaction, so it measures the segment index, not the hot cache.
 - **Filtered span aggregation reads packs.** With a path filter, aggregation
   collects matching traces through the path index and builds a temporary
   Parquet batch, so it does not use the segment column files. Unfiltered
-  aggregation still reads the columns. Record aggregation includes hot records;
-  a crash between segment publish and hot-key deletion can duplicate a record
-  until the next compaction.
+  aggregation still reads the columns. Record and span aggregation include hot
+  rows and deduplicate a hot/compacted pair by primary key, with the hot row
+  winning.
 - **Path filters read the index whole.** A path predicate prunes segments from
   manifest bounds, then decodes the surviving segment's `.paths` object to get
   candidate trace ids. A byte-budgeted, range-readable layout is a later

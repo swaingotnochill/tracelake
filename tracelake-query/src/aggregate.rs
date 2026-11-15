@@ -132,6 +132,8 @@ struct AggregateInput {
     hot_parquet: Vec<Vec<u8>>,
     scanned_segments: u64,
     pruned_segments: u64,
+    /// Identity columns used to prefer a hot row over a compacted duplicate.
+    dedupe_key: Option<Vec<String>>,
 }
 
 impl TraceLakeReader {
@@ -179,6 +181,7 @@ impl TraceLakeReader {
                 hot_parquet,
                 scanned_segments: 0,
                 pruned_segments: 0,
+                dedupe_key: Some(vec![schema.primary_key.clone()]),
             },
             request,
             &columns,
@@ -227,6 +230,7 @@ impl TraceLakeReader {
                         hot_parquet: vec![parquet],
                         scanned_segments: scanned,
                         pruned_segments: pruned,
+                        dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                     },
                     request,
                     &columns,
@@ -258,6 +262,7 @@ impl TraceLakeReader {
                     .map(|manifest| manifest.segments.len() as u64)
                     .unwrap_or(0),
                 pruned_segments: 0,
+                dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
             },
             request,
             &columns,
@@ -358,6 +363,7 @@ impl TraceLakeReader {
             hot_parquet,
             scanned_segments,
             pruned_segments,
+            dedupe_key,
         } = input;
         let mut needed = needed_columns(request, columns)?;
         if let Some((column, ids)) = &deleted
@@ -401,7 +407,10 @@ impl TraceLakeReader {
                 .await
                 .map_err(aggregate_error)?;
 
-            unions.push(select_list(&needed, &available, &table));
+            unions.push(match dedupe_key.as_deref() {
+                Some(keys) => select_list_with(&needed, &available, &table, Some(keys), 0),
+                None => select_list(&needed, &available, &table),
+            });
         }
 
         for (index, bytes) in hot_parquet.into_iter().enumerate() {
@@ -417,10 +426,16 @@ impl TraceLakeReader {
                 )
                 .await
                 .map_err(aggregate_error)?;
-            unions.push(select_list(&needed, &available, &table));
+            unions.push(match dedupe_key.as_deref() {
+                Some(keys) => select_list_with(&needed, &available, &table, Some(keys), 1),
+                None => select_list(&needed, &available, &table),
+            });
         }
 
-        let sql = build_sql(request, &unions, exclude.as_deref());
+        let sql = match dedupe_key.as_deref() {
+            Some(_) => build_deduped_sql(request, &unions, exclude.as_deref()),
+            None => build_sql(request, &unions, exclude.as_deref()),
+        };
         let batches = context
             .sql(&sql)
             .await
@@ -549,7 +564,17 @@ fn needed_columns(
 }
 
 fn select_list(needed: &[(String, FieldType)], available: &HashSet<String>, table: &str) -> String {
-    let columns: Vec<String> = needed
+    select_list_with(needed, available, table, None, 0)
+}
+
+fn select_list_with(
+    needed: &[(String, FieldType)],
+    available: &HashSet<String>,
+    table: &str,
+    dedupe_keys: Option<&[String]>,
+    hot: u8,
+) -> String {
+    let mut columns: Vec<String> = needed
         .iter()
         .map(|(field, field_type)| {
             if available.contains(field) {
@@ -563,6 +588,16 @@ fn select_list(needed: &[(String, FieldType)], available: &HashSet<String>, tabl
             }
         })
         .collect();
+
+    if let Some(keys) = dedupe_keys {
+        let expression = keys
+            .iter()
+            .map(|key| quote(key))
+            .collect::<Vec<_>>()
+            .join(" || '\u{1f}' || ");
+        columns.push(format!("{expression} AS \"__dedupe\""));
+        columns.push(format!("{hot} AS \"__hot\""));
+    }
 
     format!("SELECT {} FROM {table}", columns.join(", "))
 }
@@ -594,6 +629,43 @@ fn build_sql(request: &AggregateRequest, unions: &[String], exclude: Option<&str
     }
     sql.push_str(&format!(" LIMIT {}", request.limit.max(1)));
 
+    sql
+}
+
+fn build_deduped_sql(
+    request: &AggregateRequest,
+    unions: &[String],
+    exclude: Option<&str>,
+) -> String {
+    let group: Vec<String> = request.group_by.iter().map(|field| quote(field)).collect();
+    let metrics: Vec<String> = request
+        .metrics
+        .iter()
+        .map(AggregateMetric::expression)
+        .collect();
+    let mut select = group.clone();
+    select.extend(metrics);
+
+    let inner = format!(
+        "SELECT *, ROW_NUMBER() OVER (PARTITION BY \"__dedupe\" ORDER BY \"__hot\" DESC) AS \"__rn\" FROM ({})",
+        unions.join(" UNION ALL ")
+    );
+    let mut sql = format!(
+        "SELECT {} FROM ({inner}) WHERE \"__rn\" = 1",
+        select.join(", ")
+    );
+
+    if let Some(column) = exclude {
+        sql.push_str(&format!(
+            " AND {} NOT IN (SELECT \"id\" FROM tombstones)",
+            quote(column)
+        ));
+    }
+    if !group.is_empty() {
+        sql.push_str(&format!(" GROUP BY {}", group.join(", ")));
+        sql.push_str(&format!(" ORDER BY {}", group.join(", ")));
+    }
+    sql.push_str(&format!(" LIMIT {}", request.limit.max(1)));
     sql
 }
 
@@ -957,6 +1029,111 @@ mod tests {
         assert_eq!(result.rows.len(), 1);
         assert_eq!(result.rows[0].get("count"), Some(&json!(2)));
         assert_eq!(result.rows[0].get("sum_score"), Some(&json!(3.0)));
+    }
+
+    #[tokio::test]
+    async fn record_aggregation_prefers_a_hot_duplicate_over_the_compacted_copy() {
+        let schema = TableSchema::builder("scores")
+            .field("id", FieldType::String)
+            .field("score", FieldType::F64)
+            .primary_key("id")
+            .build()
+            .expect("schema builds");
+        let original = vec![
+            tracelake_core::Record::new()
+                .set("id", json!("a"))
+                .set("score", json!(1.0)),
+        ];
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        tracelake_compact::put_schema(&store, BASE_PATH, "tenantid-1", "default", &schema)
+            .await
+            .expect("schema should register");
+        let db = TraceLakeDb::open_in_memory("/aggregate-record-dedup")
+            .await
+            .expect("db should open");
+        db.put_records("tenantid-1", "default", &schema, &original)
+            .await
+            .expect("records should write");
+        tracelake_compact::RecordCompactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&db)
+            .await
+            .expect("records should compact");
+
+        let updated = vec![
+            tracelake_core::Record::new()
+                .set("id", json!("a"))
+                .set("score", json!(5.0)),
+        ];
+        db.put_records("tenantid-1", "default", &schema, &updated)
+            .await
+            .expect("hot duplicate should write");
+
+        let reader = TraceLakeReader::new(db, store, BASE_PATH);
+        let request = AggregateRequest {
+            group_by: Vec::new(),
+            metrics: vec![
+                AggregateMetric::Count,
+                AggregateMetric::Sum {
+                    field: "score".to_string(),
+                },
+            ],
+            filter: None,
+            limit: 10,
+        };
+        let result = reader
+            .aggregate_records("tenantid-1", "default", "scores", &request)
+            .await
+            .expect("deduped aggregate should succeed");
+
+        assert_eq!(result.rows[0].get("count"), Some(&json!(1)));
+        assert_eq!(result.rows[0].get("sum_score"), Some(&json!(5.0)));
+    }
+
+    #[tokio::test]
+    async fn span_aggregation_dedupes_a_hot_span_over_the_compacted_copy() {
+        let spans = [
+            span("trace-one", "one-a", json!({}), "gpt-4o", 0.1, 1),
+            span("trace-one", "one-b", json!({}), "gpt-4o", 0.2, 2),
+        ];
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let source = TraceLakeDb::open_in_memory("/aggregate-span-dedup-source")
+            .await
+            .expect("source should open");
+        source.put_spans(&spans).await.expect("spans should write");
+        Compactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&source)
+            .await
+            .expect("compaction should succeed");
+
+        let cold_db = TraceLakeDb::open_in_memory("/aggregate-span-dedup-hot")
+            .await
+            .expect("cold db should open");
+        let mut updated = spans[0].clone();
+        updated.cost_usd = Some(0.5);
+        cold_db
+            .put_spans(&[updated])
+            .await
+            .expect("hot duplicate should write");
+
+        let reader = TraceLakeReader::new(cold_db, store, BASE_PATH);
+        let request = AggregateRequest {
+            group_by: Vec::new(),
+            metrics: vec![
+                AggregateMetric::Count,
+                AggregateMetric::Sum {
+                    field: "cost_usd".to_string(),
+                },
+            ],
+            filter: None,
+            limit: 10,
+        };
+        let result = reader
+            .aggregate_spans("tenantid-1", "default", &request)
+            .await
+            .expect("deduped span aggregate should succeed");
+
+        assert_eq!(result.rows[0].get("count"), Some(&json!(2)));
+        assert_eq!(result.rows[0].get("sum_cost_usd"), Some(&json!(0.7)));
     }
 
     #[tokio::test]

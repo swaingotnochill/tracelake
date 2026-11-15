@@ -201,7 +201,8 @@ impl RecordCompactor {
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
 
         db.delete_keys(&tombstone_keys(tombstones)).await?;
-        self.rewrite_segments(tenant_id, namespace, table).await?;
+        self.rewrite_segments(db, tenant_id, namespace, table)
+            .await?;
         Ok(())
     }
 
@@ -265,7 +266,7 @@ impl RecordCompactor {
         db.delete_keys(&keys).await?;
         db.delete_keys(&tombstone_keys(tombstones)).await?;
 
-        self.rewrite_segments(&group.tenant_id, &group.namespace, &group.table)
+        self.rewrite_segments(db, &group.tenant_id, &group.namespace, &group.table)
             .await?;
 
         Ok(entry)
@@ -391,6 +392,7 @@ impl RecordCompactor {
     /// old files. An empty replacement removes the segment.
     async fn rewrite_segments(
         &self,
+        db: &TraceLakeDb,
         tenant_id: &str,
         namespace: &str,
         table: &str,
@@ -455,6 +457,20 @@ impl RecordCompactor {
                 .await?;
             removed_files.extend(entry.files.iter().map(|file| file.path.clone()));
             segments.push(replacement);
+            changed = true;
+        }
+
+        let hot_records: HashSet<String> = db
+            .get_table_records(tenant_id, namespace, table)
+            .await?
+            .iter()
+            .filter_map(|record| schema.record_id(record).ok())
+            .collect();
+        let before = manifest.deleted.len();
+        manifest
+            .deleted
+            .retain(|tombstone| hot_records.contains(&tombstone.id));
+        if manifest.deleted.len() != before {
             changed = true;
         }
 
