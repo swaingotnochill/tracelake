@@ -5,8 +5,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
-use tracelake_compact::{Compactor, RecordCompactor};
 use tracelake_core::Span;
 use tracelake_ingest::IngestError;
 
@@ -103,25 +101,10 @@ pub async fn post_retention(
 pub async fn post_compact(
     State(state): State<AppState>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
-    let compactor = Compactor::new(Arc::clone(&state.store), state.base_path.clone());
-    let entries = compactor
-        .compact(&state.db)
+    let (segments, record_segments) = state
+        .compact_once()
         .await
         .map_err(|error| error_response(&error))?;
-
-    let record_entries = RecordCompactor::new(Arc::clone(&state.store), state.base_path.clone())
-        .compact(&state.db)
-        .await
-        .map_err(|error| error_response(&error))?;
-
-    let segments: Vec<&str> = entries
-        .iter()
-        .map(|entry| entry.segment_id.as_str())
-        .collect();
-    let record_segments: Vec<&str> = record_entries
-        .iter()
-        .map(|entry| entry.segment_id.as_str())
-        .collect();
 
     Ok((
         StatusCode::OK,

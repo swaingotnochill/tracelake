@@ -6,6 +6,7 @@
 mod data_gen;
 
 use data_gen::CorpusConfig;
+use serde_json::json;
 use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 use std::error::Error;
@@ -14,7 +15,10 @@ use std::time::{Duration, Instant};
 use tracelake_compact::Compactor;
 use tracelake_core::{Span, SpanStatus};
 use tracelake_ingest::TraceLakeDb;
-use tracelake_query::{AggregateMetric, AggregateRequest, TraceLakeReader, TraceSearch};
+use tracelake_query::{
+    AggregateMetric, AggregateRequest, FilterScope, PathFilter, PathOperator, PathPredicate,
+    TraceLakeReader, TraceSearch,
+};
 
 const BASE_PATH: &str = "tracelake/segments";
 const TENANT: &str = "tenant-bench";
@@ -61,6 +65,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let fetch_hot = time_fetch(&hot, config.trace_count, config.spans_per_trace).await?;
     let failed = failed_search();
     let search_hot = time_search(&hot, &failed, "search_hot").await?;
+    let path_search = path_search();
+    let path_hot = time_search(&hot, &path_search, "path_search_hot").await?;
 
     let started = Instant::now();
     let compacted = Compactor::new(Arc::clone(&store), BASE_PATH)
@@ -90,6 +96,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let fetch_cold = time_fetch(&cold, config.trace_count, config.spans_per_trace).await?;
     let search_cold = time_search(&cold, &failed, "search_cold").await?;
+    let path_cold = time_search(&cold, &path_search, "path_search_cold").await?;
     let text_search = time_search(
         &cold,
         &TraceSearch {
@@ -114,6 +121,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         search_cold.0, search_cold.1
     );
     println!(
+        "path_search_hot (attributes.user_id=user-1): {:?}, {} traces",
+        path_hot.0, path_hot.1
+    );
+    println!(
+        "path_search_cold (attributes.user_id=user-1): {:?}, {} traces",
+        path_cold.0, path_cold.1
+    );
+    println!(
         "text_search_cold (\"timeout\"): {:?}, {} traces",
         text_search.0, text_search.1
     );
@@ -134,6 +149,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         field: "cost_usd".to_string(),
                     },
                 ],
+                filter: Some(path_search_filter()),
                 limit: 10,
             },
         )
@@ -141,7 +157,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let aggregate_elapsed = started.elapsed();
     assert_eq!(aggregate.rows.len(), 2, "one row per model");
     println!(
-        "aggregate_spans (group by model, count/p95/sum): {:?}, {} groups",
+        "aggregate_spans (group by model, path-filtered, count/p95/sum): {:?}, {} groups",
         aggregate_elapsed,
         aggregate.rows.len()
     );
@@ -213,6 +229,22 @@ fn parse_args() -> CorpusConfig {
 fn failed_search() -> TraceSearch {
     TraceSearch {
         status: Some(SpanStatus::Error),
+        ..TraceSearch::default()
+    }
+}
+
+fn path_search_filter() -> PathFilter {
+    PathFilter::Predicate(PathPredicate {
+        scope: FilterScope::Any,
+        path: "attributes.user_id".to_string(),
+        op: PathOperator::Eq,
+        value: Some(json!("user-1")),
+    })
+}
+
+fn path_search() -> TraceSearch {
+    TraceSearch {
+        filter: Some(path_search_filter()),
         ..TraceSearch::default()
     }
 }

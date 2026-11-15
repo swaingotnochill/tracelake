@@ -70,21 +70,26 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **Search reads whole packs.** A structural search decodes every matching
   segment pack, so its cost follows segment size. Pruning by stats and time is
   what keeps it bounded. Column files and per-field indexes would remove this.
-- **Compaction is single-threaded and has no scheduler.** It compacts only keys
-  above the namespace watermark and deletes those hot keys, so repeat runs do no
-  work. One run still builds one segment, so segment size follows the hot
-  buffer.
+- **Compaction is single-threaded.** The server runs it on an interval and on
+  `POST /v1/compact`, under one process-local gate. It compacts only keys above
+  the namespace watermark and deletes those hot keys, so repeat runs do no work.
+  One run still builds one segment, so segment size follows the hot buffer.
 - **Text search over hot data caches one index per namespace.** The first search
   after a hot write rebuilds it; repeated searches with no writes reuse it. The
   benchmark's text search runs after compaction, so it measures the segment
   index, not the hot cache.
-- **Aggregation has no filter pushdown.** A filtered aggregate reads every
-  column file for the table.
-- **Custom path filters are not wired into search.** Compaction writes `.paths`
-  and per-path manifest bounds, and the reader can load the index, but
-  `TraceSearch` has no path predicate yet.
-- **The path index is read whole.** Phase 2 decodes the entire `.paths` object;
-  a byte-budgeted, range-readable layout is a later optimization.
+- **Filtered span aggregation reads packs.** With a path filter, aggregation
+  collects matching traces through the path index and builds a temporary
+  Parquet batch, so it does not use the segment column files. Unfiltered
+  aggregation still reads the columns. Record aggregation still ignores hot
+  records.
+- **Path filters read the index whole.** A path predicate prunes segments from
+  manifest bounds, then decodes the surviving segment's `.paths` object to get
+  candidate trace ids. A byte-budgeted, range-readable layout is a later
+  optimization.
+- **Path filters fall back for root, all, trace, and negated predicates.** The
+  span path index cannot answer a whole-trace condition, so those segments are
+  read from the pack and filtered exactly.
 - **No per-second request-rate limit.** A 30 s query timeout and a per-tenant
   concurrency cap exist; a token bucket does not.
 

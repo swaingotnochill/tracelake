@@ -30,6 +30,18 @@ async fn main() {
         max_concurrent_per_tenant: env_u64("TRACELAKE_TENANT_CONCURRENCY", 16) as usize,
     };
     let state = AppState::with_limits(db, store, &settings.segment_path(), limits);
+    let compact_interval_ms = env_u64("TRACELAKE_COMPACT_INTERVAL_MS", 30_000);
+    if compact_interval_ms > 0 {
+        let background = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(compact_interval_ms)).await;
+                if let Err(error) = background.compact_once().await {
+                    eprintln!("background compaction failed: {error}");
+                }
+            }
+        });
+    }
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -43,6 +55,7 @@ async fn main() {
         limits.query_timeout.as_millis(),
         limits.max_concurrent_per_tenant
     );
+    println!("background compaction interval: {compact_interval_ms} ms (0 disables)");
     println!("endpoints:");
     println!("  POST /v1/spans                                  ingest a batch of spans");
     println!("  POST /v1/compact                                compact the hot store");

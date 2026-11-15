@@ -12,8 +12,31 @@ Phase 2 foundation also landed. Compaction writes a `.paths` file per segment
 with presence and typed scalar values, and the manifest carries per-path min/max
 bounds plus a `paths_indexed` flag. `SegmentStats::path_may_match` can prune a
 segment before reading its pack, and `TraceLakeReader::read_path_index` loads the
-typed column when a segment survives. Path filters, projection, and trace
-rollups are still ahead.
+typed column when a segment survives.
+
+Phase 3 is in place. `TraceSearch.filter` accepts a predicate tree with
+`span`, `root`, `any`, `all`, and `trace` scopes; compaction bounds prune
+segments, the path index supplies candidate trace ids, and hot and compacted
+results are merged before the exact span-level check. `trace` scope reads a
+derived view containing root attributes, status, span count, models, token and
+cost totals, duration, latency, score bounds, and error counts.
+
+Phase 4 foundation is in the same trace view: automatic summary fields replace
+the need for a declaration for common trace-level questions, and
+`TraceSearch.include_paths` projects selected span or trace paths into each
+summary. Declared rollups remain ahead.
+
+Phase 5 foundation is in span aggregation: `AggregateRequest.filter` uses the
+same predicate tree, hot spans are included, and filtered aggregation collects
+matching traces from the path index. Record aggregation still reads compacted
+columns and rejects path filters.
+
+Phase 6 foundation is a `text` path operator. It is an exact substring scan, not
+a path-aware Tantivy index; the existing `text_query` remains the indexed path.
+
+Phase 7 foundation is a background compaction interval in the server, sharing
+one process-local gate with `POST /v1/compact`. Manifest fencing, bounded
+passes, incremental hot text indexing, and multi-process serving remain ahead.
 
 ## Problem
 

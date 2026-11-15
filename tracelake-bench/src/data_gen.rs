@@ -68,7 +68,13 @@ pub fn trace_spans(config: CorpusConfig, trace: usize) -> Vec<Span> {
                 } else {
                     SpanStatus::Ok
                 },
-                attributes: json!({ "tenant": "bench", "topic": "support" }),
+                attributes: json!({
+                    "tenant": "bench",
+                    "topic": "support",
+                    "user_id": format!("user-{}", trace % 50),
+                    "experiment": { "variant": trace % 4 },
+                    "score": 0.5 + (trace % 10) as f64 / 20.0
+                }),
                 input: Some(json!({ "prompt": payload("user asks about refund policy", config.payload_bytes) })),
                 output: Some(json!({ "text": payload("refunds post in five days", config.payload_bytes) })),
                 tokens: Some(TokenUsage {

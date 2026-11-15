@@ -202,7 +202,7 @@ impl TraceLakeReader {
     /// first and the pack is only read on a possible hit. Segments without a
     /// bloom file skip straight to the pack read. Returns `None` when the
     /// segment cannot hold the trace.
-    async fn read_segment_trace(
+    pub(crate) async fn read_segment_trace(
         &self,
         entry: &SegmentEntry,
         trace_id: &str,

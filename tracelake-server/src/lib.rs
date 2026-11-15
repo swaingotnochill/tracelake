@@ -9,7 +9,7 @@ pub mod table_handler;
 use limits::{Limits, TenantLimiter};
 use slatedb::object_store::ObjectStore;
 use std::sync::Arc;
-use tracelake_compact::PathSchemaCatalog;
+use tracelake_compact::{Compactor, PathSchemaCatalog, RecordCompactor};
 use tracelake_ingest::TraceLakeDb;
 use tracelake_query::TraceLakeReader;
 
@@ -28,6 +28,7 @@ pub struct AppState {
     pub schemas: Arc<PathSchemaCatalog>,
     pub base_path: String,
     pub limits: Arc<TenantLimiter>,
+    pub compact_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -53,7 +54,31 @@ impl AppState {
             schemas,
             base_path: base_path.to_string(),
             limits: Arc::new(TenantLimiter::new(limits)),
+            compact_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Runs one compaction pass under the shared gate. Manual and background
+    /// callers cannot compact the same hot store at the same time.
+    pub async fn compact_once(
+        &self,
+    ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
+        let _guard = self.compact_lock.lock().await;
+
+        let entries = Compactor::new(Arc::clone(&self.store), self.base_path.clone())
+            .compact(&self.db)
+            .await?;
+        let record_entries = RecordCompactor::new(Arc::clone(&self.store), self.base_path.clone())
+            .compact(&self.db)
+            .await?;
+
+        Ok((
+            entries.into_iter().map(|entry| entry.segment_id).collect(),
+            record_entries
+                .into_iter()
+                .map(|entry| entry.segment_id)
+                .collect(),
+        ))
     }
 }
 
@@ -364,6 +389,71 @@ mod tests {
 
         let (status, _) = call(app, "GET", "/v1/namespaces/tenantid-1/absent/schema", None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn path_filters_and_projection_work_over_http() {
+        let app = build_router(test_state().await);
+
+        let mut root = example_span("trace-1", "span-a", 1);
+        root.attributes = json!({ "user_id": "u1" });
+        let mut child = example_span("trace-1", "span-b", 2);
+        child.attributes = json!({ "tool": "search" });
+        let mut other = example_span("trace-2", "span-a", 3);
+        other.attributes = json!({ "user_id": "u2" });
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [root, child, other] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(app.clone(), "POST", "/v1/compact", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let filter = json!({
+            "predicate": {
+                "scope": "any",
+                "path": "attributes.user_id",
+                "op": "eq",
+                "value": "u1"
+            }
+        });
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            "/v1/traces/search",
+            Some(json!({
+                "tenant_id": "tenantid-1",
+                "namespace": "default",
+                "filter": filter,
+                "include_paths": ["attributes.user_id"]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.as_array().map(Vec::len), Some(1));
+        assert_eq!(body[0]["trace_id"], "trace-1");
+        assert_eq!(body[0]["paths"]["attributes.user_id"], json!(["u1"]));
+
+        let (status, body) = call(
+            app,
+            "POST",
+            "/v1/spans/aggregate",
+            Some(json!({
+                "tenant_id": "tenantid-1",
+                "namespace": "default",
+                "group_by": ["model"],
+                "metrics": ["count"],
+                "filter": filter
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["rows"][0]["count"], 2);
     }
 
     #[tokio::test]

@@ -3,8 +3,9 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use slatedb::object_store::path::Path;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tracelake_compact::{build_cached_text_index, group_spans, search_index, search_text_index};
 use tracelake_core::{
@@ -12,6 +13,7 @@ use tracelake_core::{
     namespace_prefix,
 };
 
+use crate::path_filter::PathFilter;
 use crate::trace_fetch::{QueryError, TraceLakeReader, tombstone_ids};
 
 /// Default result cap when the caller does not set one.
@@ -37,6 +39,13 @@ pub struct TraceSearch {
     /// matches when any of its spans matches the query.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_query: Option<String>,
+    /// Custom-path filter over span attributes, input, output, or the derived
+    /// trace view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<PathFilter>,
+    /// Paths to return with each summary, e.g. `attributes.user_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_paths: Vec<String>,
     /// Maximum number of traces to return, most recent match first.
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -54,6 +63,8 @@ impl Default for TraceSearch {
             status: None,
             model: None,
             text_query: None,
+            filter: None,
+            include_paths: Vec::new(),
             limit: DEFAULT_SEARCH_LIMIT,
         }
     }
@@ -75,6 +86,9 @@ pub struct TraceSummary {
     pub models: Vec<String>,
     /// First error message among matching spans, in span order.
     pub error: Option<String>,
+    /// Requested path projection, deduplicated across the trace's spans.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub paths: BTreeMap<String, Vec<Value>>,
 }
 
 impl TraceLakeReader {
@@ -93,6 +107,10 @@ impl TraceLakeReader {
         search: &TraceSearch,
     ) -> Result<Vec<TraceSummary>, QueryError> {
         namespace_prefix(tenant_id, namespace)?;
+        if let Some(filter) = &search.filter {
+            filter.validate()?;
+        }
+        crate::path_filter::validate_projection(&search.include_paths)?;
 
         let manifest =
             tracelake_compact::read_manifest(&self.store, &self.base_path, tenant_id, namespace)
@@ -124,7 +142,24 @@ impl TraceLakeReader {
 
         if let Some(manifest) = manifest {
             for entry in &manifest.segments {
-                if !stats_may_overlap(&entry.stats, search) {
+                if !segment_may_match(entry, search) {
+                    continue;
+                }
+
+                if let Some(filter) = &search.filter
+                    && let Some(index) = self.read_path_index(entry).await?
+                    && let Some(trace_ids) = filter.matching_trace_ids(&index)
+                {
+                    if trace_ids.is_empty() {
+                        continue;
+                    }
+                    for trace_id in trace_ids {
+                        if let Some(spans) = self.read_segment_trace(entry, &trace_id).await? {
+                            for span in spans {
+                                keep(span);
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -173,7 +208,7 @@ impl TraceLakeReader {
         let mut hits = HashSet::new();
         if let Some(manifest) = manifest {
             for entry in &manifest.segments {
-                if !stats_may_overlap(&entry.stats, search) {
+                if !segment_may_match(entry, search) {
                     continue;
                 }
                 hits.extend(
@@ -220,7 +255,7 @@ impl TraceLakeReader {
 
     /// Reads every trace of one segment pack. The pack is fetched and
     /// validated once, then each directory entry is decoded.
-    async fn read_segment_traces(
+    pub(crate) async fn read_segment_traces(
         &self,
         entry: &SegmentEntry,
     ) -> Result<Vec<Vec<Span>>, QueryError> {
@@ -287,6 +322,16 @@ impl TraceLakeReader {
     }
 }
 
+/// Whether a segment's stats and path bounds leave any possibility of a
+/// matching span for this search. Missing stats never prune.
+fn segment_may_match(entry: &SegmentEntry, search: &TraceSearch) -> bool {
+    stats_may_overlap(&entry.stats, search)
+        && search
+            .filter
+            .as_ref()
+            .is_none_or(|filter| filter.may_match_segment(&entry.stats))
+}
+
 /// Whether a segment's stats leave any possibility of a matching span for
 /// this search. Missing stats never prune.
 fn stats_may_overlap(stats: &SegmentStats, search: &TraceSearch) -> bool {
@@ -339,8 +384,24 @@ fn summarize_trace(
     spans: &HashMap<String, Span>,
     search: &TraceSearch,
 ) -> Option<TraceSummary> {
-    let mut matched: Vec<&Span> = spans
-        .values()
+    let mut all: Vec<&Span> = spans.values().collect();
+    all.sort_by(|a, b| {
+        a.start_time
+            .cmp(&b.start_time)
+            .then_with(|| a.span_id.cmp(&b.span_id))
+    });
+
+    if let Some(filter) = &search.filter
+        && !filter.matches_trace_spans(&all)
+    {
+        return None;
+    }
+
+    let paths =
+        crate::path_filter::project_trace_paths(&all, &search.include_paths).unwrap_or_default();
+
+    let mut matched: Vec<&Span> = all
+        .into_iter()
         .filter(|span| span_matches(span, search))
         .collect();
     if matched.is_empty() {
@@ -370,6 +431,7 @@ fn summarize_trace(
         last_match_time: matched[matched.len() - 1].start_time,
         models,
         error: matched.iter().find_map(|span| span.error.clone()),
+        paths,
     })
 }
 
@@ -379,13 +441,14 @@ mod verification;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_filter::{FilterScope, PathOperator, PathPredicate};
     use chrono::TimeZone;
     use serde_json::json;
     use slatedb::object_store::ObjectStore;
     use slatedb::object_store::memory::InMemory;
     use std::sync::Arc;
     use tracelake_compact::Compactor;
-    use tracelake_core::SpanType;
+    use tracelake_core::{EvalScore, SpanType};
     use tracelake_ingest::TraceLakeDb;
 
     const BASE_PATH: &str = "tracelake/segments";
@@ -446,6 +509,162 @@ mod tests {
             status: Some(SpanStatus::Error),
             ..TraceSearch::default()
         }
+    }
+
+    fn path_filter(
+        scope: FilterScope,
+        path: &str,
+        op: PathOperator,
+        value: serde_json::Value,
+    ) -> TraceSearch {
+        TraceSearch {
+            filter: Some(PathFilter::Predicate(PathPredicate {
+                scope,
+                path: path.to_string(),
+                op,
+                value: Some(value),
+            })),
+            ..TraceSearch::default()
+        }
+    }
+
+    fn path_trace_spans() -> Vec<Span> {
+        let mut root_one = make_span("trace-one", "root-one", 1_000_000_000);
+        root_one.attributes = json!({ "user_id": "u1", "tags": ["a", "b"] });
+        root_one.status = SpanStatus::Error;
+
+        root_one.scores = vec![EvalScore {
+            name: "quality".to_string(),
+            value: 0.95,
+        }];
+
+        let mut child_one = make_span("trace-one", "child-one", 2_000_000_000);
+        child_one.parent_span_id = Some("root-one".to_string());
+        child_one.attributes = json!({ "tool": "search" });
+        child_one.scores = vec![EvalScore {
+            name: "quality".to_string(),
+            value: 0.4,
+        }];
+
+        let mut root_two = make_span("trace-two", "root-two", 3_000_000_000);
+        root_two.attributes = json!({ "user_id": "u2", "tags": ["b"] });
+
+        vec![root_one, child_one, root_two]
+    }
+
+    #[tokio::test]
+    async fn path_filters_match_hot_and_compacted_traces() {
+        let spans = path_trace_spans();
+        let hot = reader_with_hot(&spans).await;
+        let any = path_filter(
+            FilterScope::Any,
+            "attributes.user_id",
+            PathOperator::Eq,
+            json!("u1"),
+        );
+        let root = path_filter(
+            FilterScope::Root,
+            "attributes.user_id",
+            PathOperator::Eq,
+            json!("u1"),
+        );
+        let trace = path_filter(
+            FilterScope::Trace,
+            "trace.status",
+            PathOperator::Eq,
+            json!("error"),
+        );
+        let all = path_filter(
+            FilterScope::All,
+            "attributes.user_id",
+            PathOperator::Eq,
+            json!("u1"),
+        );
+
+        for search in [&any, &root, &trace] {
+            let summaries = hot
+                .search_traces("tenantid-1", "default", search)
+                .await
+                .expect("hot path search should succeed");
+            assert_eq!(summaries.len(), 1, "{search:?}");
+            assert_eq!(summaries[0].trace_id, "trace-one");
+        }
+
+        let summaries = hot
+            .search_traces("tenantid-1", "default", &all)
+            .await
+            .expect("all-scope search should succeed");
+        assert!(summaries.is_empty());
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        compact_spans(&store, &spans).await;
+        let cold_db = TraceLakeDb::open_in_memory("/search-path-cold")
+            .await
+            .expect("cold db should open");
+        let cold = TraceLakeReader::new(cold_db, store, BASE_PATH);
+
+        for search in [&any, &root, &trace] {
+            let summaries = cold
+                .search_traces("tenantid-1", "default", search)
+                .await
+                .expect("cold path search should succeed");
+            assert_eq!(summaries.len(), 1, "{search:?}");
+            assert_eq!(summaries[0].trace_id, "trace-one");
+        }
+    }
+
+    #[tokio::test]
+    async fn projection_returns_selected_span_and_trace_paths() {
+        let spans = path_trace_spans();
+        let hot = reader_with_hot(&spans).await;
+        let search = TraceSearch {
+            filter: Some(PathFilter::Predicate(PathPredicate {
+                scope: FilterScope::Any,
+                path: "attributes.user_id".to_string(),
+                op: PathOperator::Eq,
+                value: Some(json!("u1")),
+            })),
+            include_paths: vec![
+                "attributes.user_id".to_string(),
+                "trace.status".to_string(),
+                "trace.max_score".to_string(),
+            ],
+            ..TraceSearch::default()
+        };
+
+        let summaries = hot
+            .search_traces("tenantid-1", "default", &search)
+            .await
+            .expect("projected search should succeed");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(
+            summaries[0].paths.get("attributes.user_id"),
+            Some(&vec![json!("u1")])
+        );
+        assert_eq!(
+            summaries[0].paths.get("trace.status"),
+            Some(&vec![json!("error")])
+        );
+        assert_eq!(
+            summaries[0].paths.get("trace.max_score"),
+            Some(&vec![json!(0.95)])
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_path_filters_are_rejected_before_reading() {
+        let reader = reader_with_hot(&[]).await;
+        let search = path_filter(
+            FilterScope::Any,
+            "not-a-root.user_id",
+            PathOperator::Eq,
+            json!("u1"),
+        );
+
+        assert!(matches!(
+            reader.search_traces("tenantid-1", "default", &search).await,
+            Err(QueryError::InvalidQuery { .. })
+        ));
     }
 
     #[tokio::test]

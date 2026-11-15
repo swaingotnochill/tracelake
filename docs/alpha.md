@@ -17,8 +17,14 @@ is explicitly out of scope.
 | Evolve a table | register a compatible shape | `evolve` property tests, server e2e |
 | Inspect inferred span paths | `GET /v1/namespaces/{t}/{ns}/schema` | `path_schema` property tests, catalog and server tests |
 | Path bounds for pruning | compaction writes `.paths`; `SegmentStats::path_may_match` | `path_index` property tests, compactor test |
+| Filter by custom path | `TraceSearch.filter` | `path_filter` tests, hot/cold search test |
+| Filter span aggregation | `AggregateRequest.filter` | aggregate hot/cold test |
+| Path text predicate | `PathOperator::Text` | `path_filter` text test |
+| Background compaction | `TRACELAKE_COMPACT_INTERVAL_MS` | server background task, shared gate |
 | Write and query records | `POST .../records`, `GET .../records/{id}`, `POST .../query` | `record_query` tests |
 | Aggregate records | `POST .../aggregate` | `aggregate.rs`, server e2e |
+| Filter span aggregation | `AggregateRequest.filter` | aggregate hot/cold test |
+| Project custom paths | `TraceSearch.include_paths` | search projection test |
 | Ingest inspect-ai evals | `POST /v1/evals` | `inspect_ai.rs`, example log |
 | Delete a trace or record | `DELETE /v1/traces/...`, `DELETE .../records/{id}` | delete e2e test |
 | Retention | `POST /v1/retention` with a cutoff | retention test |
@@ -80,10 +86,13 @@ is explicitly out of scope.
   storage.
 - One server process owns a data directory. Two processes against one directory
   are untested.
-- Compaction is triggered by `POST /v1/compact`; there is no background scheduler
-  yet. It compacts keys above each namespace watermark, publishes the segment,
-  then deletes those hot keys. A crash between publish and delete leaves
-  duplicates that the watermark skips on the next run.
+- Compaction runs on a background interval (`TRACELAKE_COMPACT_INTERVAL_MS`,
+  default 30000; `0` disables it) and on `POST /v1/compact`. Both paths share a
+  process-local gate, so they cannot compact the same hot store concurrently.
+  It compacts keys above each namespace watermark, publishes the segment, then
+  deletes those hot keys. A crash between publish and delete leaves duplicates
+  that the watermark skips on the next run. Manifest publication is still
+  last-writer-wins, so one process owns a dataset.
 - A span or record that arrives with a key below the watermark stays in the hot
   store and is served from there. It is not copied into a segment. This keeps
   late data readable while hot data is retained, and is a limitation once hot
@@ -103,8 +112,21 @@ is explicitly out of scope.
 - Compaction writes `{segment}.paths` with path presence and typed scalar values.
   The segment manifest carries per-path min/max bounds and a `paths_indexed` flag.
   A path predicate can therefore prune a segment before its trace pack is read.
-  Old segments and truncated path indexes fall back to the pack. Path filters,
-  projection, and declared rollups are not exposed through the search API yet.
+  Old segments and truncated path indexes fall back to the pack.
+- `TraceSearch.filter` evaluates a predicate tree with `span`, `root`, `any`,
+  `all`, and `trace` scopes. The path index supplies candidate trace ids; only
+  those traces are read from the pack, and hot spans are merged before the exact
+  check. `trace` scope exposes root attributes plus status, span count, models,
+  token and cost totals, duration, score bounds, and error counts.
+- `PathOperator::Text` is a case-insensitive substring test. It runs on the
+  exact span set, not through the Tantivy index, so a text predicate does not
+  prune segments; the existing `text_query` remains the indexed path.
+- Span aggregation accepts the same predicate tree and includes hot spans.
+  Record aggregation still reads only compacted Parquet columns and rejects a
+  path filter. `TraceSearch.include_paths` projects selected span or trace paths
+  into each summary. Declared rollups are not exposed yet.
+- The server compacts on an interval by default, in addition to
+  `POST /v1/compact`. Manifest publication is still last-writer-wins.
 - Bind to loopback or a private network. There is no authentication.
 
 ## Out of scope for alpha

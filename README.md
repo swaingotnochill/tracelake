@@ -241,6 +241,7 @@ The default bind address is loopback because the alpha has no authentication. Ke
 | `TRACELAKE_PREFIX` | `tracelake` | Prefix for remote hot and segment paths |
 | `TRACELAKE_QUERY_TIMEOUT_MS` | `30000` | Read timeout |
 | `TRACELAKE_TENANT_CONCURRENCY` | `16` | Concurrent reads per tenant |
+| `TRACELAKE_COMPACT_INTERVAL_MS` | `30000` | Background compaction interval; `0` disables it |
 
 S3 and GCS use the provider credential chain (`AWS_*` or `GOOGLE_*`). The server does not read access keys from its own settings. For S3-compatible storage:
 
@@ -353,11 +354,15 @@ Tantivy text search, Parquet column files with DataFusion aggregation, the HTTP
 API, custom table schemas with evolution, inspect-ai eval storage, and the
 benchmark suite.
 
-Phase 1 of the custom-trace-field path schema is in place: ingestion infers
-`Span.attributes` paths and their types into a per-namespace catalog, and
-`GET /v1/namespaces/{tenant}/{namespace}/schema` returns it. Phase 2 adds the
-per-segment `.paths` file and per-path manifest bounds; path filters, projection,
-and declared rollups are the next phases. See
+The custom-trace-field path schema is in place through the Phase 7 foundations:
+ingestion infers `Span.attributes` paths and types,
+`GET /v1/namespaces/{tenant}/{namespace}/schema` returns the catalog, compaction
+writes per-segment `.paths` files and per-path bounds, and `TraceSearch.filter`
+queries span, root, any-span, all-span, and derived trace fields with path
+projection. Span aggregation includes hot spans and path filters, a `text` path
+operator scans exact values, and the server compacts on an interval. Declared
+rollups, a path-aware text index, fenced manifests, multi-process serving, and
+hot-record aggregation remain. See
 [docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and

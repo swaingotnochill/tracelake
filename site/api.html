@@ -89,9 +89,23 @@
   "status": "error",
   "model": "gpt-4o",
   "text_query": "hallucination",
+  "include_paths": ["attributes.user_id", "trace.max_score"],
   "limit": 100
 }</code></pre>
 <p>Every filter is optional. <code>time_start</code> and <code>time_end</code> bound span start time. A trace matches when at least one span satisfies every filter. <code>text_query</code> searches span name, input, output, and error through the Tantivy index, and is combined with the structural filters.</p>
+<p><code>filter</code> is a predicate tree over custom paths:</p>
+<pre><code class="language-json">{
+  "filter": {
+    "predicate": {
+      "scope": "any",
+      "path": "attributes.user_id",
+      "op": "eq",
+      "value": "u1"
+    }
+  }
+}</code></pre>
+<p>Scopes are <code>span</code>, <code>root</code>, <code>any</code>, <code>all</code>, and <code>trace</code>. Operators are <code>eq</code>, <code>ne</code>, <code>gt</code>, <code>ge</code>, <code>lt</code>, <code>le</code>, <code>in</code>, <code>exists</code>, <code>contains_any</code>, and <code>contains_all</code>. Compose predicates with <code>{"and": [...]}</code>, <code>{"or": [...]}</code>, and <code>{"not": {...}}</code>.</p>
+<p>Span-scoped paths start with <code>attributes</code>, <code>input</code>, or <code>output</code>. Trace-scoped paths start with <code>trace</code> and expose <code>trace.attributes.*</code> from the root span plus <code>trace.trace_id</code>, <code>trace.span_count</code>, <code>trace.status</code>, <code>trace.error</code>, <code>trace.error_count</code>, <code>trace.has_error</code>, <code>trace.models</code>, <code>trace.span_types</code>, <code>trace.tool_calls</code>, <code>trace.total_cost</code>, <code>trace.total_tokens</code>, <code>trace.duration_ms</code>, <code>trace.max_latency_ms</code>, <code>trace.max_score</code>, and <code>trace.min_score</code>.</p>
 <p>Response: an array of summaries.</p>
 <pre><code class="language-json">[
   {
@@ -101,7 +115,11 @@
     "first_match_time": "2026-10-01T12:00:00Z",
     "last_match_time": "2026-10-01T12:00:00Z",
     "models": ["gpt-4o"],
-    "error": "model timeout"
+    "error": "model timeout",
+    "paths": {
+      "attributes.user_id": ["u1"],
+      "trace.max_score": [0.95]
+    }
   }
 ]</code></pre>
 <p>Results are ordered by latest matching span, newest first, and capped at <code>limit</code>.</p>
@@ -116,9 +134,17 @@
     {"p95": {"field": "latency_ms"}},
     {"sum": {"field": "cost_usd"}}
   ],
+  "filter": {
+    "predicate": {
+      "scope": "any",
+      "path": "attributes.user_id",
+      "op": "eq",
+      "value": "u1"
+    }
+  },
   "limit": 100
 }</code></pre>
-<p>Available metrics are <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>p50</code>, <code>p95</code>, and <code>p99</code>. Numeric metrics need a numeric field. Aggregation reads the Parquet column files written by compaction; it does not decode span payloads.</p>
+<p>Available metrics are <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>p50</code>, <code>p95</code>, and <code>p99</code>. Numeric metrics need a numeric field. Span aggregation includes hot spans and applies the same path filter tree as search; a path filter selects whole traces, then all spans of those traces are aggregated. Record aggregation reads the Parquet column files and does not accept a path filter.</p>
 <p>Response:</p>
 <pre><code class="language-json">{
   "rows": [
@@ -156,7 +182,7 @@
   "truncated": false
 }</code></pre>
 <p><code>field_type</code> is one of <code>bool</code>, <code>i64</code>, <code>f64</code>, <code>timestamp</code>, <code>string</code>, <code>json</code>, or an array such as <code>[]string</code>.</p>
-<p>Path filtering, projection, and declarations are the next phase. Today the schema is descriptive: it tells a client which custom fields exist and how they were typed, but search still uses the core filters.</p>
+<p>The schema is descriptive and drives search filtering. <code>TraceSearch.filter</code> accepts the predicate tree documented under search, and <code>include_paths</code> returns selected values with each summary. Declared strict types and materialization flags are not exposed through an endpoint yet.</p>
 <h2 id="tables">Tables</h2>
 <p>A table is a typed schema with a primary key. One schema is registered per tenant, namespace, and table. A compatible change becomes the next version. Field names use letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>, up to 128 bytes.</p>
 <h3 id="register-a-schema">Register a schema</h3>

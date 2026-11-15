@@ -362,6 +362,16 @@ impl PathIndex {
             .collect()
     }
 
+    /// Documents where the path is present, or `None` when a truncated index
+    /// cannot prove absence.
+    pub fn present_docs(&self, path: &str) -> Option<Vec<u32>> {
+        match self.entry(path) {
+            Some(entry) => Some(entry.column.distinct_docs().into_iter().collect()),
+            None if self.truncated => None,
+            None => Some(Vec::new()),
+        }
+    }
+
     /// Documents matching one path predicate, or `None` when this segment
     /// cannot answer and the caller must scan its pack.
     pub fn matching_docs(

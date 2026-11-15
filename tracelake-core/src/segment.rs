@@ -139,6 +139,14 @@ impl SegmentStats {
         }
         !self.paths_indexed || self.paths_truncated
     }
+
+    /// Whether a segment can contain the path at all.
+    pub fn path_may_exist(&self, path: &str) -> bool {
+        if let Some(stats) = self.paths.get(path) {
+            return stats.present > 0;
+        }
+        !self.paths_indexed || self.paths_truncated
+    }
 }
 
 /// Per-field bounds over one record segment, plus the schema shape the segment

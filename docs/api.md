@@ -86,6 +86,7 @@ POST /v1/traces/search
   "status": "error",
   "model": "gpt-4o",
   "text_query": "hallucination",
+  "include_paths": ["attributes.user_id", "trace.max_score"],
   "limit": 100
 }
 ```
@@ -94,6 +95,33 @@ Every filter is optional. `time_start` and `time_end` bound span start time. A
 trace matches when at least one span satisfies every filter. `text_query`
 searches span name, input, output, and error through the Tantivy index, and is
 combined with the structural filters.
+
+`filter` is a predicate tree over custom paths:
+
+```json
+{
+  "filter": {
+    "predicate": {
+      "scope": "any",
+      "path": "attributes.user_id",
+      "op": "eq",
+      "value": "u1"
+    }
+  }
+}
+```
+
+Scopes are `span`, `root`, `any`, `all`, and `trace`. Operators are `eq`, `ne`,
+`gt`, `ge`, `lt`, `le`, `in`, `exists`, `contains_any`, and `contains_all`.
+Compose predicates with `{"and": [...]}`, `{"or": [...]}`, and
+`{"not": {...}}`.
+
+Span-scoped paths start with `attributes`, `input`, or `output`. Trace-scoped
+paths start with `trace` and expose `trace.attributes.*` from the root span plus
+`trace.trace_id`, `trace.span_count`, `trace.status`, `trace.error`,
+`trace.error_count`, `trace.has_error`, `trace.models`, `trace.span_types`,
+`trace.tool_calls`, `trace.total_cost`, `trace.total_tokens`, `trace.duration_ms`,
+`trace.max_latency_ms`, `trace.max_score`, and `trace.min_score`.
 
 Response: an array of summaries.
 
@@ -106,7 +134,11 @@ Response: an array of summaries.
     "first_match_time": "2026-10-01T12:00:00Z",
     "last_match_time": "2026-10-01T12:00:00Z",
     "models": ["gpt-4o"],
-    "error": "model timeout"
+    "error": "model timeout",
+    "paths": {
+      "attributes.user_id": ["u1"],
+      "trace.max_score": [0.95]
+    }
   }
 ]
 ```
@@ -130,13 +162,23 @@ POST /v1/spans/aggregate
     {"p95": {"field": "latency_ms"}},
     {"sum": {"field": "cost_usd"}}
   ],
+  "filter": {
+    "predicate": {
+      "scope": "any",
+      "path": "attributes.user_id",
+      "op": "eq",
+      "value": "u1"
+    }
+  },
   "limit": 100
 }
 ```
 
 Available metrics are `count`, `sum`, `avg`, `min`, `max`, `p50`, `p95`, and
-`p99`. Numeric metrics need a numeric field. Aggregation reads the Parquet
-column files written by compaction; it does not decode span payloads.
+`p99`. Numeric metrics need a numeric field. Span aggregation includes hot spans
+and applies the same path filter tree as search; a path filter selects whole
+traces, then all spans of those traces are aggregated. Record aggregation reads
+the Parquet column files and does not accept a path filter.
 
 Response:
 
@@ -193,9 +235,10 @@ the namespace has observed at least one path.
 `field_type` is one of `bool`, `i64`, `f64`, `timestamp`, `string`, `json`, or
 an array such as `[]string`.
 
-Path filtering, projection, and declarations are the next phase. Today the
-schema is descriptive: it tells a client which custom fields exist and how they
-were typed, but search still uses the core filters.
+The schema is descriptive and drives search filtering. `TraceSearch.filter`
+accepts the predicate tree documented under search, and `include_paths`
+returns selected values with each summary. Declared strict types and
+materialization flags are not exposed through an endpoint yet.
 
 ## Tables
 

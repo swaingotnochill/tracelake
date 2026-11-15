@@ -66,6 +66,12 @@ catches that. That is the boundary, stated plainly.
 | `path_index::PathStats::may_match` / `SegmentStats::path_may_match` | PROPERTY + INTEGRATION | interval pruning is sound: a pruned value has no matching document; a missing path prunes only a complete index; truncation and old segments fall back to the pack | `tests/prop_path_index.rs`, `segment.rs` tests |
 | compactor path index | INTEGRATION | compaction writes `.paths`, manifest bounds, and matching documents; the file decodes back to the same index | `compactor.rs` `ten_k_span_segment...` |
 | query path-index read | INTEGRATION | a published segment's path index reads and maps a matching document to its trace | `query::path_index` tests |
+| `query::PathFilter` validation and scopes | PROPERTY + INTEGRATION | span/root/any/all/trace semantics, in and contains operators, invalid paths and values, segment-bound pruning, index candidates, and fallback for root/all/trace/negation | `path_filter.rs` tests |
+| path-filtered search | INTEGRATION | the same filter returns the same trace from hot and compacted sources; invalid filters fail before reading | `search.rs` tests |
+| path-filtered span aggregation | INTEGRATION | hot spans are included without a filter; a path filter returns only spans of matching traces from hot and compacted sources | `aggregate.rs` tests |
+| path text predicate | INTEGRATION | a case-insensitive substring across a path matches the expected trace and falls back to the exact span set | `path_filter.rs` test |
+| path projection | INTEGRATION | `include_paths` returns deduplicated span values and derived trace values on the summary | `search.rs` projection test |
+| background compaction | INTEGRATION | manual and background compaction share one process-local gate | `AppState::compact_once`, server compaction tests |
 | `record_pack::encode/decode_record_pack` | PROVEN (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
 | `query::record_matches` | PROPERTY | `and` and `or` follow their laws; `ge` equals `eq` or `gt`; `le` equals `eq` or `lt`; absent and null fields never match a comparison | `src/record_query/verification.rs` |
 | `query::record_stats_may_match` | PROPERTY | prune soundness: if a segment is pruned, no record it held satisfies the filter | same |
@@ -144,6 +150,10 @@ non-blocking) on `tracelake-core`.
   decoder are PROPERTY and INTEGRATION tier. Kani is not wired for symbolic
   `String`, `serde_json::Value`, or the byte-slice reader; `merge_types` is finite
   but recursive and can gain a harness later.
+- Path text is a substring scan and does not use the Tantivy index. Record
+  aggregation still excludes hot records and rejects path filters. Manifest
+  publication is not fenced, so one process still owns a dataset. Declared
+  strict types and rollups are not wired to an endpoint.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column
