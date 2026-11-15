@@ -206,7 +206,7 @@
 }</code></pre>
 <p><code>rollup</code> supports <code>root</code>, <code>max</code>, <code>min</code>, <code>sum</code>, and <code>count</code> over a span path. The resulting value is available as <code>trace.max_score</code> in filters and <code>include_paths</code>.</p>
 <p>Set <code>"materialize": true</code> on an <code>attributes.*</code> path to write it as a Parquet column during compaction. A materialized path can be used in span aggregation <code>group_by</code> and metrics.</p>
-<p><code>full_text_search: true</code> is stored as a declaration flag; the path text operator currently scans exact span values and does not build a per-path Tantivy field yet.</p>
+<p>Path text matching is case-insensitive token matching. A single-token <code>attributes.*</code> text predicate uses the segment's JSON text index; multi-token predicates and other roots scan exact span values. <code>full_text_search: true</code> is stored as a declaration flag; attribute paths are indexed by default.</p>
 <p>The schema is descriptive and drives search filtering. <code>TraceSearch.filter</code> accepts the predicate tree documented under search, and <code>include_paths</code> returns selected values with each summary.</p>
 <h2 id="tables">Tables</h2>
 <p>A table is a typed schema with a primary key. One schema is registered per tenant, namespace, and table. A compatible change becomes the next version. Field names use letters, digits, <code>_</code>, <code>.</code>, or <code>-</code>, up to 128 bytes.</p>

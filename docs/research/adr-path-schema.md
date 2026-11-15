@@ -34,8 +34,10 @@ matching traces from the path index. A declared `attributes.*` path with
 aggregated. Record aggregation includes hot records and still rejects path
 filters.
 
-Phase 6 foundation is a `text` path operator. It is an exact substring scan, not
-a path-aware Tantivy index; the existing `text_query` remains the indexed path.
+Phase 6 foundation is a `text` path operator. Attribute JSON is indexed in the
+segment text index, so a single-token `attributes.*` predicate can use it to
+select candidate traces; multi-token predicates and other roots scan exact
+values. `text_query` remains the fixed-field indexed path.
 
 Phase 7 foundation is a background compaction interval in the server, sharing
 one process-local gate with `POST /v1/compact`. Manifests carry a generation and

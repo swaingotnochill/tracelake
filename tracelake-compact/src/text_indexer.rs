@@ -1,12 +1,12 @@
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path as FsPath;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
-use tantivy::schema::{STORED, STRING, Schema, TEXT, Value as TantivyValue};
-use tantivy::{Index, IndexWriter, TantivyDocument, doc};
+use tantivy::schema::{OwnedValue, STORED, STRING, Schema, TEXT, Value as TantivyValue};
+use tantivy::{Index, IndexWriter, TantivyDocument};
 use tempfile::TempDir;
 use thiserror::Error;
 use tracelake_core::Trace;
@@ -47,6 +47,7 @@ struct TextSchema {
     input: tantivy::schema::Field,
     output: tantivy::schema::Field,
     error: tantivy::schema::Field,
+    attributes: tantivy::schema::Field,
     schema: Schema,
 }
 
@@ -58,6 +59,7 @@ fn text_schema() -> TextSchema {
     let input = builder.add_text_field("input", TEXT);
     let output = builder.add_text_field("output", TEXT);
     let error = builder.add_text_field("error", TEXT);
+    let attributes = builder.add_json_field("attributes", TEXT);
 
     TextSchema {
         trace_id,
@@ -66,6 +68,7 @@ fn text_schema() -> TextSchema {
         input,
         output,
         error,
+        attributes,
         schema: builder.build(),
     }
 }
@@ -95,14 +98,33 @@ pub fn build_cached_text_index(traces: &[Trace]) -> Result<CachedTextIndex, Text
 
     for trace in traces {
         for span in &trace.spans {
-            writer.add_document(doc!(
-                fields.trace_id => trace.trace_id.clone(),
-                fields.span_id => span.span_id.clone(),
-                fields.name => clip(&span.name),
-                fields.input => span.input.as_ref().map(json_text).unwrap_or_default(),
-                fields.output => span.output.as_ref().map(json_text).unwrap_or_default(),
-                fields.error => span.error.clone().map(|error| clip(&error)).unwrap_or_default(),
-            ))?;
+            let mut document = TantivyDocument::default();
+            document.add_text(fields.trace_id, trace.trace_id.clone());
+            document.add_text(fields.span_id, span.span_id.clone());
+            document.add_text(fields.name, clip(&span.name));
+            document.add_text(
+                fields.input,
+                span.input.as_ref().map(json_text).unwrap_or_default(),
+            );
+            document.add_text(
+                fields.output,
+                span.output.as_ref().map(json_text).unwrap_or_default(),
+            );
+            document.add_text(
+                fields.error,
+                span.error
+                    .clone()
+                    .map(|error| clip(&error))
+                    .unwrap_or_default(),
+            );
+            if let Value::Object(map) = &span.attributes {
+                let object: BTreeMap<String, OwnedValue> = map
+                    .iter()
+                    .map(|(key, value)| (key.clone(), OwnedValue::from(value.clone())))
+                    .collect();
+                document.add_object(fields.attributes, object);
+            }
+            writer.add_document(document)?;
         }
     }
 
@@ -166,6 +188,51 @@ pub fn search_text_index(
 
     let index = Index::open_in_dir(dir.path())?;
     search_index(&index, text_query, limit)
+}
+
+/// Searches one JSON path inside an open index. `path` is a full path such as
+/// `attributes.tool_output`; the JSON field stores the attribute object.
+pub fn search_path_index(
+    index: &Index,
+    path: &str,
+    text_query: &str,
+    limit: usize,
+) -> Result<Vec<String>, TextIndexError> {
+    let fields = text_schema();
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    let parser = QueryParser::for_index(index, vec![fields.attributes]);
+    let query = parser.parse_query(&format!("{path}:{text_query}"))?;
+    let top = searcher.search(&query, &TopDocs::with_limit(limit.max(1)))?;
+
+    let mut seen = HashSet::new();
+    let mut trace_ids = Vec::new();
+    for (_score, address) in top {
+        let document: TantivyDocument = searcher.doc(address)?;
+        let Some(value) = document.get_first(fields.trace_id) else {
+            continue;
+        };
+        let Some(trace_id) = value.as_str() else {
+            continue;
+        };
+        if seen.insert(trace_id.to_string()) {
+            trace_ids.push(trace_id.to_string());
+        }
+    }
+    Ok(trace_ids)
+}
+
+/// Searches one path in a serialized segment text index.
+pub fn search_path_text_index(
+    bytes: &[u8],
+    path: &str,
+    text_query: &str,
+    limit: usize,
+) -> Result<Vec<String>, TextIndexError> {
+    let dir = TempDir::new()?;
+    unpack_container(bytes, dir.path())?;
+    let index = Index::open_in_dir(dir.path())?;
+    search_path_index(&index, path, text_query, limit)
 }
 
 fn clip(text: &str) -> String {
@@ -381,6 +448,28 @@ mod tests {
             trace_id: trace_id.to_string(),
             spans,
         }
+    }
+
+    #[test]
+    fn a_json_attribute_path_is_searchable() {
+        let mut attributed = span("trace-attr", "s1", "", "", None);
+        attributed.attributes = json!({
+            "tool_output": "Tool timeout after 30s",
+            "nested": { "user": { "id": "u1" } }
+        });
+        let traces = vec![trace("trace-attr", vec![attributed])];
+        let bytes = build_text_index(&traces).expect("index builds");
+
+        assert_eq!(
+            search_path_text_index(&bytes, "attributes.tool_output", "timeout", 10)
+                .expect("path search"),
+            vec!["trace-attr".to_string()]
+        );
+        assert_eq!(
+            search_path_text_index(&bytes, "attributes.nested.user.id", "u1", 10)
+                .expect("nested path search"),
+            vec!["trace-attr".to_string()]
+        );
     }
 
     #[test]

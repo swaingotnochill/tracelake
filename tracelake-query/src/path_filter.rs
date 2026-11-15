@@ -394,12 +394,15 @@ impl PathPredicate {
                 let Some(query) = self.value.as_ref().and_then(Value::as_str) else {
                     return false;
                 };
-                let query = query.to_lowercase();
+                let tokens = text_tokens(query);
+                if tokens.is_empty() {
+                    return false;
+                }
                 values.iter().any(|value| match value {
-                    Value::String(text) => text.to_lowercase().contains(&query),
+                    Value::String(text) => text_has_tokens(text, &tokens),
                     Value::Array(items) => items.iter().any(|item| {
                         item.as_str()
-                            .is_some_and(|text| text.to_lowercase().contains(&query))
+                            .is_some_and(|text| text_has_tokens(text, &tokens))
                     }),
                     _ => false,
                 })
@@ -813,6 +816,42 @@ pub fn project_trace_paths_with_schema(
     }
 
     Ok(projected)
+}
+
+fn text_tokens(text: &str) -> Vec<String> {
+    text.split(|character: char| !character.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn text_has_tokens(text: &str, tokens: &[String]) -> bool {
+    let present: BTreeSet<String> = text_tokens(text).into_iter().collect();
+    tokens.iter().all(|token| present.contains(token))
+}
+
+/// A single-token, `attributes.*` text predicate that the segment JSON index
+/// can prefilter. Anything else falls back to the exact span scan.
+pub(crate) fn indexed_text_filter(filter: &PathFilter) -> Option<(&str, &str)> {
+    let PathFilter::Predicate(predicate) = filter else {
+        return None;
+    };
+    if predicate.op != PathOperator::Text
+        || !matches!(predicate.scope, FilterScope::Span | FilterScope::Any)
+        || !predicate.path.starts_with("attributes.")
+        || predicate.path.contains(['[', ']', '"', ':'])
+    {
+        return None;
+    }
+    let text = predicate.value.as_ref()?.as_str()?;
+    if text.is_empty()
+        || !text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return None;
+    }
+    Some((&predicate.path, text))
 }
 
 fn invalid(reason: impl Into<String>) -> QueryError {

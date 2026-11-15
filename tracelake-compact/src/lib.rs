@@ -28,7 +28,7 @@ pub use schema_store::{put_schema, read_schema};
 pub use stats_writer::build_segment_stats;
 pub use text_indexer::{
     CachedTextIndex, MAX_INDEXED_TEXT_BYTES, TextIndexError, build_cached_text_index,
-    build_text_index, search_index, search_text_index,
+    build_text_index, search_index, search_path_index, search_path_text_index, search_text_index,
 };
 pub use trace_pack_writer::TracePackWriter;
 

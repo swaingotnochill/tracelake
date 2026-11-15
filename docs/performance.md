@@ -81,6 +81,10 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
   small delta; an updated or removed span rebuilds the base. Deltas are capped
   at 8 indexes or 10,000 spans. The benchmark's text search runs after
   compaction, so it measures the segment index, not the hot cache.
+- **Attribute text is indexed as JSON.** A single-token `attributes.*` path
+  predicate can use the segment JSON index; multi-token and non-attribute paths
+  scan exact spans. `text_query` still searches the fixed name/input/output/error
+  fields.
 - **Filtered span aggregation reads packs.** With a path filter, aggregation
   collects matching traces through the path index and builds a temporary
   Parquet batch, so it does not use the segment column files. Unfiltered

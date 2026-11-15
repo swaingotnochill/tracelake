@@ -370,8 +370,8 @@ server compacts on an interval, manifest publications are generation-fenced on
 stores with conditional PUT, compaction passes are bounded, hot text search
 uses incremental deltas, declared trace rollups are queryable, and declared
 paths can be materialized into aggregation columns. A read-only server mode
-supports additional serving processes; a path-aware text index and range reads
-for `.paths` remain. See
+supports additional serving processes; attribute text is path-indexed for
+single-token predicates, while range reads for `.paths` remain. See
 [docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and

@@ -132,11 +132,11 @@ is explicitly out of scope.
   those traces are read from the pack, and hot spans are merged before the exact
   check. `trace` scope exposes root attributes plus status, span count, models,
   token and cost totals, duration, score bounds, and error counts.
-- `PathOperator::Text` is a case-insensitive substring test. It runs on the
-  exact span set, not through the Tantivy index, so a text predicate does not
-  prune segments; the existing `text_query` remains the indexed path. The
-  `full_text_search` declaration flag is stored but not yet used to build a
-  per-path text field.
+- `PathOperator::Text` matches query tokens case-insensitively. A single-token
+  predicate on an `attributes.*` path uses the segment JSON text index when the
+  path exists, so only candidate traces are read. Multi-token predicates and
+  other roots scan the exact span set. The `full_text_search` declaration flag
+  is still metadata; attribute paths are indexed by default.
 - Span aggregation accepts the same predicate tree and includes hot spans.
   Record aggregation includes hot records and still rejects a path filter. Both
   deduplicate a hot/compacted pair by primary key, with the hot row winning.

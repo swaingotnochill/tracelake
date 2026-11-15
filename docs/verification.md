@@ -69,7 +69,7 @@ catches that. That is the boundary, stated plainly.
 | `query::PathFilter` validation and scopes | PROPERTY + INTEGRATION | span/root/any/all/trace semantics, in and contains operators, invalid paths and values, segment-bound pruning, index candidates, and fallback for root/all/trace/negation | `path_filter.rs` tests |
 | path-filtered search | INTEGRATION | the same filter returns the same trace from hot and compacted sources; invalid filters fail before reading | `search.rs` tests |
 | path-filtered span aggregation | INTEGRATION | hot spans are included without a filter; a path filter returns only spans of matching traces from hot and compacted sources | `aggregate.rs` tests |
-| path text predicate | INTEGRATION | a case-insensitive substring across a path matches the expected trace and falls back to the exact span set | `path_filter.rs` test |
+| path text predicate | INTEGRATION | token matching across a path matches the expected trace; a single-token attributes predicate uses the segment JSON index and other shapes fall back to the exact span set | `path_filter.rs` test, `text_indexer.rs` JSON path test, `search.rs` path-text test |
 | path projection | INTEGRATION | `include_paths` returns deduplicated span values and derived trace values on the summary | `search.rs` projection test |
 | path declaration | INTEGRATION | `PUT .../schema` stores a declaration, a declared type survives observation as a conflict, and an invalid root is rejected | `path_schema_catalog.rs` tests, server e2e |
 | declared trace rollups | INTEGRATION | a `trace.*` rollup over a span source is computed in the trace view, filters by its value, and projects through `include_paths` | `path_filter.rs` rollup test |
@@ -158,15 +158,15 @@ non-blocking) on `tracelake-core`.
   decoder are PROPERTY and INTEGRATION tier. Kani is not wired for symbolic
   `String`, `serde_json::Value`, or the byte-slice reader; `merge_types` is finite
   but recursive and can gain a harness later.
-- Path text is a substring scan and does not use the Tantivy index. The
-  `full_text_search` declaration flag is stored but compaction still uses the
-  fixed name/input/output/error text fields. Record aggregation includes hot
-  records and rejects path filters; hot and compacted duplicates are
-  deduplicated by primary key with the hot row winning. Manifest publication is
-  generation-fenced on stores with conditional PUT; local filesystems fall back
-  to an unconditional PUT, so one writer per local directory remains the
-  supported topology. Tombstone collection assumes a deleted trace or record id
-  is not reused.
+- Path text is indexed only for single-token `attributes.*` predicates; other
+  shapes scan. The `full_text_search` declaration flag is stored but attribute
+  paths are indexed by default rather than per declaration. Record aggregation
+  includes hot records and rejects path filters; hot and compacted duplicates
+  are deduplicated by primary key with the hot row winning. Manifest
+  publication is generation-fenced on stores with conditional PUT; local
+  filesystems fall back to an unconditional PUT, so one writer per local
+  directory remains the supported topology. Tombstone collection assumes a
+  deleted trace or record id is not reused.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column

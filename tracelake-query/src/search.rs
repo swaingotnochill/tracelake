@@ -9,7 +9,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use tracelake_compact::{build_cached_text_index, group_spans, search_index, search_text_index};
+use tracelake_compact::{
+    TextIndexError, build_cached_text_index, group_spans, search_index, search_path_text_index,
+    search_text_index,
+};
 use tracelake_core::{
     NamespaceSchema, SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus, Trace,
     decode_trace_pack, namespace_prefix,
@@ -131,6 +134,10 @@ impl TraceLakeReader {
         )
         .await?;
         let hot_spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
+        let path_text = search
+            .filter
+            .as_ref()
+            .and_then(crate::path_filter::indexed_text_filter);
         let deleted = tombstone_ids(
             manifest.as_ref(),
             self.db.scan_trace_tombstones(tenant_id, namespace).await?,
@@ -158,6 +165,24 @@ impl TraceLakeReader {
         if let Some(manifest) = manifest {
             for entry in &manifest.segments {
                 if !segment_may_match(entry, search) {
+                    continue;
+                }
+
+                if let Some((path, text_query)) = path_text
+                    && let Some(trace_ids) = self
+                        .search_segment_path_text(entry, path, text_query, search.limit)
+                        .await?
+                {
+                    if trace_ids.is_empty() {
+                        continue;
+                    }
+                    for trace_id in trace_ids {
+                        if let Some(spans) = self.read_segment_trace(entry, &trace_id).await? {
+                            for span in spans {
+                                keep(span);
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -241,6 +266,37 @@ impl TraceLakeReader {
         );
 
         Ok(Some(hits))
+    }
+
+    async fn search_segment_path_text(
+        &self,
+        entry: &SegmentEntry,
+        path: &str,
+        text_query: &str,
+        limit: usize,
+    ) -> Result<Option<HashSet<String>>, QueryError> {
+        let Some(text_file) = entry
+            .files
+            .iter()
+            .find(|file| file.kind == SegmentFileKind::Text)
+        else {
+            return Ok(None);
+        };
+
+        let bytes = self
+            .store
+            .get(&Path::from(text_file.path.as_str()))
+            .await?
+            .bytes()
+            .await?;
+
+        match search_path_text_index(&bytes, path, text_query, limit) {
+            Ok(trace_ids) => Ok(Some(trace_ids.into_iter().collect())),
+            // An older segment index has no JSON attribute field; the exact
+            // span scan is still correct.
+            Err(TextIndexError::Query(_)) | Err(TextIndexError::Tantivy(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     async fn search_segment_text(
@@ -659,7 +715,10 @@ mod tests {
 
         let mut child_one = make_span("trace-one", "child-one", 2_000_000_000);
         child_one.parent_span_id = Some("root-one".to_string());
-        child_one.attributes = json!({ "tool": "search" });
+        child_one.attributes = json!({
+            "tool": "search",
+            "tool_output": "Tool timeout after 30s"
+        });
         child_one.scores = vec![EvalScore {
             name: "quality".to_string(),
             value: 0.4,
@@ -730,6 +789,41 @@ mod tests {
             assert_eq!(summaries.len(), 1, "{search:?}");
             assert_eq!(summaries[0].trace_id, "trace-one");
         }
+    }
+
+    #[tokio::test]
+    async fn path_text_filters_match_hot_and_compacted_traces() {
+        let spans = path_trace_spans();
+        let search = TraceSearch {
+            filter: Some(PathFilter::Predicate(PathPredicate {
+                scope: FilterScope::Any,
+                path: "attributes.tool_output".to_string(),
+                op: PathOperator::Text,
+                value: Some(json!("TIMEOUT")),
+            })),
+            ..TraceSearch::default()
+        };
+
+        let hot = reader_with_hot(&spans).await;
+        let summaries = hot
+            .search_traces("tenantid-1", "default", &search)
+            .await
+            .expect("hot path text search should succeed");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].trace_id, "trace-one");
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        compact_spans(&store, &spans).await;
+        let cold_db = TraceLakeDb::open_in_memory("/search-path-text-cold")
+            .await
+            .expect("cold db should open");
+        let cold = TraceLakeReader::new(cold_db, store, BASE_PATH);
+        let summaries = cold
+            .search_traces("tenantid-1", "default", &search)
+            .await
+            .expect("cold path text search should succeed");
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].trace_id, "trace-one");
     }
 
     #[tokio::test]
