@@ -57,6 +57,19 @@
 <p>That is about 60 times faster at 46 MB, and the cost now follows the trace.</p>
 <h2 id="remaining-limits">Remaining limits</h2>
 <ul><li><strong>Search reads whole packs.</strong> A structural search decodes every matching segment pack, so its cost follows segment size. Pruning by stats and time is what keeps it bounded. Column files and per-field indexes would remove this.</li><li><strong>Compaction is single-threaded.</strong> The server runs it on an interval and on <code>POST /v1/compact</code>, under one process-local gate. It compacts only keys above the namespace watermark and deletes those hot keys, so repeat runs do no work. One run still builds one segment, so segment size follows the hot buffer.</li><li><strong>Text search over hot data caches one index per namespace.</strong> The first search after a hot write rebuilds it; repeated searches with no writes reuse it. The benchmark's text search runs after compaction, so it measures the segment index, not the hot cache.</li><li><strong>Filtered span aggregation reads packs.</strong> With a path filter, aggregation collects matching traces through the path index and builds a temporary Parquet batch, so it does not use the segment column files. Unfiltered aggregation still reads the columns. Record aggregation still ignores hot records.</li><li><strong>Path filters read the index whole.</strong> A path predicate prunes segments from manifest bounds, then decodes the surviving segment's <code>.paths</code> object to get candidate trace ids. A byte-budgeted, range-readable layout is a later optimization.</li><li><strong>Path filters fall back for root, all, trace, and negated predicates.</strong> The span path index cannot answer a whole-trace condition, so those segments are read from the pack and filtered exactly.</li><li><strong>No per-second request-rate limit.</strong> A 30 s query timeout and a per-tenant concurrency cap exist; a token bucket does not.</li></ul>
+<h2 id="path-filter-run-2026-11-15">Path filter run (2026-11-15)</h2>
+<p>Small smoke run of the custom-path features, same machine and in-memory store, release build:</p>
+<pre><code class="language-text">dataset: 200 traces x 10 spans = 2,000 spans, 1 KiB per payload field, ~5 MB
+ingest: 110 ms (18.1k spans/s)
+compact: 377 ms (5.3k spans/s)
+fetch_hot: 83 us/trace
+fetch_cold_warm: 74 us/trace
+search_cold (status=error): 8.7 ms, 23 traces
+path_search_hot (attributes.user_id=user-1): 9.5 ms, 4 traces
+path_search_cold (attributes.user_id=user-1): 508 us, 4 traces
+text_search_cold ("timeout"): 11.8 ms, 23 traces
+aggregate_spans (group by model, path-filtered): 18.7 ms, 1 group</code></pre>
+<p>The cold path search is faster than the structural search because the path index returns four candidate trace ids and only those traces are range-read from the pack. This is a smoke run: 2,000 spans, one segment, no concurrency, and no cold object-store latency. It is not a production benchmark.</p>
 <h2 id="reproduce">Reproduce</h2>
 <pre><code class="language-bash">cargo run --release -p tracelake-bench
 cargo run --release -p tracelake-bench -- --traces 100 --spans 10 --payload 2048</code></pre>

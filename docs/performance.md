@@ -93,6 +93,29 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **No per-second request-rate limit.** A 30 s query timeout and a per-tenant
   concurrency cap exist; a token bucket does not.
 
+## Path filter run (2026-11-15)
+
+Small smoke run of the custom-path features, same machine and in-memory store,
+release build:
+
+```text
+dataset: 200 traces x 10 spans = 2,000 spans, 1 KiB per payload field, ~5 MB
+ingest: 110 ms (18.1k spans/s)
+compact: 377 ms (5.3k spans/s)
+fetch_hot: 83 us/trace
+fetch_cold_warm: 74 us/trace
+search_cold (status=error): 8.7 ms, 23 traces
+path_search_hot (attributes.user_id=user-1): 9.5 ms, 4 traces
+path_search_cold (attributes.user_id=user-1): 508 us, 4 traces
+text_search_cold ("timeout"): 11.8 ms, 23 traces
+aggregate_spans (group by model, path-filtered): 18.7 ms, 1 group
+```
+
+The cold path search is faster than the structural search because the path
+index returns four candidate trace ids and only those traces are range-read from
+the pack. This is a smoke run: 2,000 spans, one segment, no concurrency, and no
+cold object-store latency. It is not a production benchmark.
+
 ## Reproduce
 
 ```bash

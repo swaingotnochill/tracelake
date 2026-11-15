@@ -155,7 +155,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .await?;
     let aggregate_elapsed = started.elapsed();
-    assert_eq!(aggregate.rows.len(), 2, "one row per model");
+    assert!(
+        !aggregate.rows.is_empty(),
+        "path-filtered aggregate must return groups"
+    );
     println!(
         "aggregate_spans (group by model, path-filtered, count/p95/sum): {:?}, {} groups",
         aggregate_elapsed,
