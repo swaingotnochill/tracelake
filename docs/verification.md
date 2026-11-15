@@ -79,6 +79,7 @@ catches that. That is the boundary, stated plainly.
 | background compaction | INTEGRATION | manual and background compaction share one process-local gate | `AppState::compact_once`, server compaction tests |
 | manifest fencing | INTEGRATION | the first publish sets generation 1 and records the owner; a stale generation is rejected and the newer watermark remains | `manifest_writer.rs` tests |
 | bearer authentication | INTEGRATION | with `TRACELAKE_API_TOKEN` set, a request without the bearer token gets 401 and the matching token reaches the handler | server `bearer_token_is_required_when_configured` |
+| tenant authorization | INTEGRATION | tenant tokens reach only their own path and body tenant; read tokens cannot write; tenant tokens cannot compact across tenants; admin tokens reach every tenant | server `tenant_tokens_are_scoped_to_their_tenant_and_role`, `tenant_tokens_cannot_write_another_tenants_body`, `an_admin_token_reaches_every_tenant` |
 | read-only hot handle | INTEGRATION | a reader opens the hot store, reads flushed spans, and rejects a write with `ReadOnly` | `db.rs` read-only test |
 | bounded compaction | INTEGRATION | segments split at trace boundaries, one pass publishes at most the configured segment count, and later passes continue from the per-chunk watermark | `compactor.rs` bounded test |
 | tombstone lifecycle | INTEGRATION | after the deleted segment is rewritten and no hot copy remains, the manifest tombstone is removed and the segment is dropped | `compactor.rs` tombstone test |

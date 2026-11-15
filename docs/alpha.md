@@ -58,7 +58,7 @@ is explicitly out of scope.
 | Compaction does not duplicate records | Yes | Watermark plus hot-key deletion; repeat-compaction test |
 | Deletes and retention exist | Yes | Tombstones mask compacted copies; delete and retention tests |
 | Deleted bytes are reclaimed | Yes | Compaction rewrites affected segments, drops deleted rows, removes empty segments, and deletes old files; the test asserts smaller files and an absent trace in the new pack |
-| Authentication exists | Optional bearer token | `TRACELAKE_API_TOKEN`, auth test; no RBAC |
+| Authentication exists | Optional admin token plus tenant-scoped read/write tokens | `TRACELAKE_API_TOKEN`, `TRACELAKE_TENANT_TOKENS`, auth tests |
 | Request-rate limiting exists | Read cap per tenant | `TRACELAKE_TENANT_RATE`, limiter test; ingest is not rate-capped |
 
 ## Required before the alpha tag
@@ -165,13 +165,16 @@ is explicitly out of scope.
   delete, and compaction with 503. It sees data flushed by the writer and
   published segments; its hot text index is rebuilt per query. One writer still
   owns the hot store.
-- Authentication is optional. Set `TRACELAKE_API_TOKEN` to require
-  `Authorization: Bearer <token>` on every route. Without it, bind to loopback
-  or a private network. There is still no per-tenant authorization.
+- Authentication is optional. `TRACELAKE_API_TOKEN` is a global admin bearer
+  token. `TRACELAKE_TENANT_TOKENS` adds `tenant:token[:read]` grants: the
+  middleware requires the token's tenant to match the tenant in the path or
+  JSON body, refuses `read` tokens on write routes, and reserves cross-tenant
+  operations such as compaction for the admin token. Without either variable,
+  bind to loopback or a private network.
 
 ## Out of scope for alpha
 
 - Vector search and embedding indexes.
 - Multi-region replication.
 - A SQL surface. Queries are typed structs and JSON.
-- Authentication, RBAC, and audit logs.
+- User accounts, attribute-based RBAC, and audit logs.

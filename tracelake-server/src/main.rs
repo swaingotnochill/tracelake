@@ -37,8 +37,11 @@ async fn main() {
         max_concurrent_per_tenant: env_u64("TRACELAKE_TENANT_CONCURRENCY", 16) as usize,
         max_reads_per_second: env_u64("TRACELAKE_TENANT_RATE", 0) as u32,
     };
-    let state = AppState::with_limits(db, store, &settings.segment_path(), limits)
+    let mut state = AppState::with_limits(db, store, &settings.segment_path(), limits)
         .with_api_token(std::env::var("TRACELAKE_API_TOKEN").ok());
+    if let Ok(spec) = std::env::var("TRACELAKE_TENANT_TOKENS") {
+        state = state.with_tenant_tokens(&spec);
+    }
     let compact_interval_ms = env_u64("TRACELAKE_COMPACT_INTERVAL_MS", 30_000);
     if !read_only && compact_interval_ms > 0 {
         let background = state.clone();

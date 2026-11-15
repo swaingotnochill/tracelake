@@ -14,7 +14,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 # (found by the pack round-trip property; see trace_pack.rs tests).
 serde_json = { version = "1.0.150", features = ["float_roundtrip"] }
 thiserror = "2.0.18"
-zstd = "0.13"
+zstd = "0.14"
 
 [dev-dependencies]
 proptest = "1.11"

@@ -233,7 +233,8 @@ The default bind address is loopback because the alpha has no authentication. Ke
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `TRACELAKE_ADDR` | `127.0.0.1:8080` | Bind address |
-| `TRACELAKE_API_TOKEN` | unset | Require `Authorization: Bearer <token>` when set |
+| `TRACELAKE_API_TOKEN` | unset | Global admin bearer token; required on every route when set |
+| `TRACELAKE_TENANT_TOKENS` | unset | `tenant:token[:read],...`; scopes a token to one tenant and read or write access |
 | `TRACELAKE_READ_ONLY` | `false` | Open the hot store for reads; writes and compaction return 503 |
 | `TRACELAKE_STORE` | `local` | `local`, `s3`, or `gcs` |
 | `TRACELAKE_DATA_DIR` | `./tracelake-data` | Local store root |

@@ -6,12 +6,14 @@ pub mod query_handler;
 pub mod store;
 pub mod table_handler;
 
+use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use limits::{Limits, TenantLimiter};
 use slatedb::object_store::ObjectStore;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracelake_compact::{Compactor, PathSchemaCatalog, RecordCompactor};
 use tracelake_core::SegmentTier;
@@ -41,7 +43,48 @@ pub struct AppState {
     pub base_path: String,
     pub limits: Arc<TenantLimiter>,
     pub compact_lock: Arc<tokio::sync::Mutex<()>>,
-    api_token: Option<Arc<String>>,
+    auth: Option<Arc<AuthConfig>>,
+}
+
+/// What a bearer token may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Read,
+    Write,
+}
+
+/// Token configuration. A global admin token is optional; tenant tokens are
+/// authorized against the tenant named by the request path or body.
+#[derive(Default, Clone)]
+struct AuthConfig {
+    admin: Option<String>,
+    by_token: HashMap<String, (String, Role)>,
+}
+
+impl AuthConfig {
+    fn insert_tenant(&mut self, tenant: String, token: String, role: Role) {
+        self.by_token.insert(token, (tenant, role));
+    }
+}
+
+/// Parses `tenant:token` or `tenant:token:read` entries separated by commas.
+fn parse_tenant_tokens(spec: &str) -> AuthConfig {
+    let mut config = AuthConfig::default();
+    for entry in spec.split(',') {
+        let mut parts = entry.trim().splitn(3, ':');
+        let (Some(tenant), Some(token)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if tenant.is_empty() || token.is_empty() {
+            continue;
+        }
+        let role = match parts.next() {
+            Some("read") => Role::Read,
+            _ => Role::Write,
+        };
+        config.insert_tenant(tenant.to_string(), token.to_string(), role);
+    }
+    config
 }
 
 impl AppState {
@@ -73,13 +116,42 @@ impl AppState {
             base_path: base_path.to_string(),
             limits: Arc::new(TenantLimiter::new(limits)),
             compact_lock: Arc::new(tokio::sync::Mutex::new(())),
-            api_token: None,
+            auth: None,
         }
     }
 
-    /// Requires a bearer token on every route when configured.
+    /// Requires a bearer token on every route when configured. The token is an
+    /// admin credential: it may read and write every tenant.
     pub fn with_api_token(mut self, token: Option<String>) -> Self {
-        self.api_token = token.filter(|token| !token.is_empty()).map(Arc::new);
+        let Some(token) = token.filter(|token| !token.is_empty()) else {
+            return self;
+        };
+        let mut config = self
+            .auth
+            .take()
+            .map(|auth| (*auth).clone())
+            .unwrap_or_default();
+        config.admin = Some(token);
+        self.auth = Some(Arc::new(config));
+        self
+    }
+
+    /// Adds tenant-scoped tokens from a `tenant:token[:read]` comma-separated
+    /// spec. A token without a role may read and write its tenant; `read` is
+    /// limited to query routes.
+    pub fn with_tenant_tokens(mut self, spec: &str) -> Self {
+        let mut config = self
+            .auth
+            .take()
+            .map(|auth| (*auth).clone())
+            .unwrap_or_default();
+        let parsed = parse_tenant_tokens(spec);
+        for (token, (tenant, role)) in parsed.by_token {
+            config.insert_tenant(tenant, token, role);
+        }
+        if !config.by_token.is_empty() || config.admin.is_some() {
+            self.auth = Some(Arc::new(config));
+        }
         self
     }
 
@@ -122,26 +194,152 @@ impl AppState {
     }
 }
 
+/// Where a request names the tenant it touches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TenantSource {
+    /// The tenant is in the request path.
+    Path,
+    /// The tenant is in the JSON body.
+    Body,
+    /// The operation spans tenants, so only an admin token may run it.
+    Global,
+    /// No tenant restriction.
+    None,
+}
+
+/// Tenant-scoped routes that carry `tenant_id` in the body instead of the path.
+const BODY_TENANT_ROUTES: &[&str] = &[
+    "/v1/spans",
+    "/v1/traces/search",
+    "/v1/spans/aggregate",
+    "/v1/retention",
+    "/v1/evals",
+];
+
+/// Read-shaped POST routes. Every other non-GET request needs a write grant.
+fn is_write(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::GET | Method::HEAD | Method::OPTIONS => false,
+        Method::POST => {
+            !matches!(path, "/v1/traces/search")
+                && !path.ends_with("/aggregate")
+                && !path.ends_with("/query")
+        }
+        _ => true,
+    }
+}
+
+fn tenant_source(path: &str) -> TenantSource {
+    if BODY_TENANT_ROUTES.contains(&path) {
+        TenantSource::Body
+    } else if path == "/v1/compact" {
+        TenantSource::Global
+    } else if path_tenant(path).is_some() {
+        TenantSource::Path
+    } else {
+        TenantSource::None
+    }
+}
+
+fn path_tenant(path: &str) -> Option<&str> {
+    for prefix in ["/v1/traces/", "/v1/namespaces/", "/v1/tables/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            return rest.split('/').next().filter(|tenant| !tenant.is_empty());
+        }
+    }
+    None
+}
+
+/// Tenant named by an ingest, search, aggregate, retention, or eval body.
+fn body_tenant(path: &str, bytes: &[u8]) -> Result<Option<String>, StatusCode> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
+
+    if path == "/v1/spans" {
+        let spans = value
+            .get("spans")
+            .and_then(|value| value.as_array())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+        let mut tenant: Option<String> = None;
+        for span in spans {
+            let current = span
+                .get("tenant_id")
+                .and_then(|value| value.as_str())
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            match &tenant {
+                Some(existing) if existing != current => return Err(StatusCode::FORBIDDEN),
+                Some(_) => {}
+                None => tenant = Some(current.to_string()),
+            }
+        }
+        return Ok(tenant);
+    }
+
+    Ok(value
+        .get("tenant_id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string))
+}
+
 async fn require_token(
     State(state): State<AppState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    let Some(expected) = &state.api_token else {
+    let Some(auth) = &state.auth else {
         return Ok(next.run(request).await);
     };
-    let provided = request
+
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let Some(provided) = request
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "));
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::to_string)
+    else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
 
-    match provided {
-        Some(token) if tokens_equal(token.as_bytes(), expected.as_bytes()) => {
-            Ok(next.run(request).await)
-        }
-        _ => Err(StatusCode::UNAUTHORIZED),
+    let is_admin = auth
+        .admin
+        .as_deref()
+        .is_some_and(|admin| tokens_equal(provided.as_bytes(), admin.as_bytes()));
+    if is_admin {
+        return Ok(next.run(request).await);
     }
+
+    let Some((tenant, role)) = auth.by_token.get(&provided) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if is_write(&method, &path) && *role == Role::Read {
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    match tenant_source(&path) {
+        TenantSource::None => {}
+        TenantSource::Global => return Err(StatusCode::FORBIDDEN),
+        TenantSource::Path => {
+            let actual = path_tenant(&path).ok_or(StatusCode::FORBIDDEN)?;
+            if actual != tenant {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        TenantSource::Body => {
+            let (parts, body) = request.into_parts();
+            let bytes = axum::body::to_bytes(body, MAX_REQUEST_BYTES)
+                .await
+                .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+            let actual = body_tenant(&path, &bytes)?;
+            if actual.as_deref().is_some_and(|actual| actual != tenant) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            request = Request::from_parts(parts, Body::from(bytes));
+        }
+    }
+
+    Ok(next.run(request).await)
 }
 
 fn tokens_equal(left: &[u8], right: &[u8]) -> bool {
@@ -279,6 +477,40 @@ mod tests {
             .method(method)
             .uri(uri)
             .header("content-type", "application/json")
+            .body(Body::from(
+                body.map(|value| value.to_string()).unwrap_or_default(),
+            ))
+            .expect("request should build");
+
+        let response = app.oneshot(request).await.expect("request should complete");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body should read")
+            .to_bytes();
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("body should be json")
+        };
+
+        (status, value)
+    }
+
+    async fn call_auth(
+        app: axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+        token: &str,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
             .body(Body::from(
                 body.map(|value| value.to_string()).unwrap_or_default(),
             ))
@@ -2092,5 +2324,132 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["records"].as_array().map(Vec::len), Some(2));
+    }
+
+    #[tokio::test]
+    async fn tenant_tokens_are_scoped_to_their_tenant_and_role() {
+        let state = test_state()
+            .await
+            .with_tenant_tokens("tenantid-1:write-1,tenantid-2:read-2:read");
+        let app = build_router(state);
+
+        let span = example_span("trace-1", "span-a", 1);
+        let (status, _) = call_auth(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [span] })),
+            "write-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call_auth(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-1/default/trace-1",
+            None,
+            "write-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // A tenant token cannot read another tenant's path.
+        let (status, _) = call_auth(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-2/default/trace-1",
+            None,
+            "write-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A read token may query its own tenant, but not write it.
+        let (status, _) = call_auth(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-2/default/missing",
+            None,
+            "read-2",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call_auth(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [example_span("trace-2", "span-b", 2)] })),
+            "read-2",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A tenant token cannot compact across tenants.
+        let (status, _) = call_auth(app.clone(), "POST", "/v1/compact", None, "write-1").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Unknown tokens are unauthenticated.
+        let (status, _) = call_auth(
+            app,
+            "GET",
+            "/v1/traces/tenantid-1/default/trace-1",
+            None,
+            "unknown",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn tenant_tokens_cannot_write_another_tenants_body() {
+        let state = test_state().await.with_tenant_tokens("tenantid-1:write-1");
+        let app = build_router(state);
+
+        let mut foreign = example_span("trace-9", "span-z", 1);
+        foreign.tenant_id = "tenantid-2".to_string();
+        let (status, _) = call_auth(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [foreign] })),
+            "write-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // A body search for another tenant is refused before the query runs.
+        let (status, _) = call_auth(
+            app,
+            "POST",
+            "/v1/traces/search",
+            Some(json!({ "tenant_id": "tenantid-2", "namespace": "default" })),
+            "write-1",
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_admin_token_reaches_every_tenant() {
+        let state = test_state()
+            .await
+            .with_api_token(Some("admin".to_string()))
+            .with_tenant_tokens("tenantid-1:write-1");
+        let app = build_router(state);
+
+        let (status, _) = call_auth(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-2/default/missing",
+            None,
+            "admin",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call_auth(app, "POST", "/v1/compact", None, "admin").await;
+        assert_eq!(status, StatusCode::OK);
     }
 }
