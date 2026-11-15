@@ -32,6 +32,15 @@ pub use text_indexer::{
 };
 pub use trace_pack_writer::TracePackWriter;
 
+/// Identity of one compactor process for manifest fencing.
+pub(crate) fn owner_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos}", std::process::id())
+}
+
 pub(crate) fn validate_location(
     tenant_id: &str,
     namespace: &str,

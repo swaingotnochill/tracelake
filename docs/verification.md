@@ -73,6 +73,7 @@ catches that. That is the boundary, stated plainly.
 | path projection | INTEGRATION | `include_paths` returns deduplicated span values and derived trace values on the summary | `search.rs` projection test |
 | path declaration | INTEGRATION | `PUT .../schema` stores a declaration, a declared type survives observation as a conflict, and an invalid root is rejected | `path_schema_catalog.rs` tests, server e2e |
 | background compaction | INTEGRATION | manual and background compaction share one process-local gate | `AppState::compact_once`, server compaction tests |
+| manifest fencing | INTEGRATION | the first publish sets generation 1 and records the owner; a stale generation is rejected and the newer watermark remains | `manifest_writer.rs` tests |
 | `record_pack::encode/decode_record_pack` | PROVEN (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
 | `query::record_matches` | PROPERTY | `and` and `or` follow their laws; `ge` equals `eq` or `gt`; `le` equals `eq` or `lt`; absent and null fields never match a comparison | `src/record_query/verification.rs` |
 | `query::record_stats_may_match` | PROPERTY | prune soundness: if a segment is pruned, no record it held satisfies the filter | same |
@@ -154,8 +155,10 @@ non-blocking) on `tracelake-core`.
 - Path text is a substring scan and does not use the Tantivy index. Record
   aggregation includes hot records and rejects path filters; a crash between
   segment publish and hot-key deletion can duplicate a record until the next
-  compaction. Manifest publication is not fenced, so one process still owns a
-  dataset. Declared rollups are not wired to an endpoint.
+  compaction. Manifest publication is generation-fenced on stores with
+  conditional PUT; local filesystems fall back to an unconditional PUT, so one
+  writer per local directory remains the supported topology. Declared rollups
+  are not wired to an endpoint.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column

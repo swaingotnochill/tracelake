@@ -115,6 +115,7 @@ pub async fn collect_record_groups(
 pub struct RecordCompactor {
     store: Arc<dyn ObjectStore>,
     base_path: String,
+    owner: String,
 }
 
 impl RecordCompactor {
@@ -122,6 +123,7 @@ impl RecordCompactor {
         Self {
             store,
             base_path: base_path.into(),
+            owner: crate::owner_token(),
         }
     }
 
@@ -195,6 +197,7 @@ impl RecordCompactor {
                 .unwrap_or_else(|| SegmentManifest::new_table(tenant_id, namespace, table));
 
         manifest.apply_tombstones(&tombstone_values(tombstones));
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
 
         db.delete_keys(&tombstone_keys(tombstones)).await?;
@@ -238,6 +241,7 @@ impl RecordCompactor {
         manifest.segments.push(entry.clone());
         manifest.watermark = Some(watermark.to_string());
         manifest.apply_tombstones(&tombstone_values(tombstones));
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
 
         let keys = group
@@ -320,6 +324,7 @@ impl RecordCompactor {
         }
 
         manifest.segments = segments;
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
         self.delete_files(&removed_files).await?;
 
@@ -458,6 +463,7 @@ impl RecordCompactor {
         }
 
         manifest.segments = segments;
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
         self.delete_files(&removed_files).await?;
 

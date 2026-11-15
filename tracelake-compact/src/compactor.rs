@@ -42,6 +42,9 @@ pub enum CompactError {
     #[error("path index failed: {0}")]
     PathIndex(#[from] tracelake_core::PathIndexError),
 
+    #[error("manifest generation conflict: expected {expected}, found {actual}")]
+    ManifestConflict { expected: u64, actual: u64 },
+
     #[error("text index failed: {0}")]
     Text(#[from] crate::text_indexer::TextIndexError),
 
@@ -159,6 +162,7 @@ fn deleted_ids(tombstones: &NamespaceTombstones) -> HashMap<(String, String), Ha
 pub struct Compactor {
     store: Arc<dyn ObjectStore>,
     base_path: String,
+    owner: String,
 }
 
 impl Compactor {
@@ -168,6 +172,7 @@ impl Compactor {
         Self {
             store,
             base_path: base_path.into(),
+            owner: crate::owner_token(),
         }
     }
 
@@ -293,6 +298,7 @@ impl Compactor {
             .unwrap_or_else(|| SegmentManifest::new(tenant_id, namespace_name));
 
         manifest.apply_tombstones(&tombstone_values(tombstones));
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
 
         db.delete_keys(&tombstone_keys(tombstones)).await?;
@@ -322,6 +328,7 @@ impl Compactor {
         manifest.segments.push(entry.clone());
         manifest.watermark = watermark.map(str::to_string);
         manifest.apply_tombstones(&tombstone_values(tombstones));
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
 
         let keys = group
@@ -486,6 +493,7 @@ impl Compactor {
         }
 
         manifest.segments = segments;
+        manifest.owner = self.owner.clone();
         publish_manifest(&self.store, &self.base_path, &manifest).await?;
         self.delete_files(&removed_files).await?;
 

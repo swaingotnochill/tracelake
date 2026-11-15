@@ -360,9 +360,10 @@ ingestion infers `Span.attributes` paths and types,
 writes per-segment `.paths` files and per-path bounds, and `TraceSearch.filter`
 queries span, root, any-span, all-span, and derived trace fields with path
 projection. Span aggregation includes hot spans and path filters, a `text` path
-operator scans exact values, record and span aggregation include hot data, and
-the server compacts on an interval. Declared rollups, a path-aware text index,
-fenced manifests, and multi-process serving remain. See
+operator scans exact values, record and span aggregation include hot data, the
+server compacts on an interval, and manifest publications are generation-fenced
+on stores with conditional PUT. Declared rollups, a path-aware text index,
+bounded compaction passes, and multi-process serving remain. See
 [docs/research/adr-path-schema.md](docs/research/adr-path-schema.md). Alpha readiness, security posture, and gaps against SmithDB and
 Brainstore are recorded in [docs/alpha.md](docs/alpha.md),
 [docs/security.md](docs/security.md), and

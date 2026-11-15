@@ -92,8 +92,12 @@ is explicitly out of scope.
   process-local gate, so they cannot compact the same hot store concurrently.
   It compacts keys above each namespace watermark, publishes the segment, then
   deletes those hot keys. A crash between publish and delete leaves duplicates
-  that the watermark skips on the next run. Manifest publication is still
-  last-writer-wins, so one process owns a dataset.
+  that the watermark skips on the next run.
+- A manifest carries a generation and owner. Publication checks the generation
+  the caller read and uses a conditional PUT on stores that support it (S3 and
+  the in-memory test store); a stale writer is rejected. Local filesystems do not
+  implement conditional update, so they fall back to a plain PUT. One writer per
+  local directory remains the supported topology.
 - A span or record that arrives with a key below the watermark stays in the hot
   store and is served from there. It is not copied into a segment. This keeps
   late data readable while hot data is retained, and is a limitation once hot
@@ -127,7 +131,8 @@ is explicitly out of scope.
   `TraceSearch.include_paths` projects selected span or trace paths into each
   summary. Declared rollups are not exposed yet.
 - The server compacts on an interval by default, in addition to
-  `POST /v1/compact`. Manifest publication is still last-writer-wins.
+  `POST /v1/compact`. Manifest publication is generation-fenced on stores with
+  conditional PUT; local filesystems fall back to an unconditional PUT.
 - Bind to loopback or a private network. There is no authentication.
 
 ## Out of scope for alpha

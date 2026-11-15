@@ -1,5 +1,7 @@
 use crate::compactor::CompactError;
-use slatedb::object_store::{ObjectStore, path::Path};
+use slatedb::object_store::{
+    Error as ObjectStoreError, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path,
+};
 use std::sync::Arc;
 use tracelake_core::SegmentManifest;
 
@@ -39,18 +41,35 @@ async fn read_manifest_at(
     store: &Arc<dyn ObjectStore>,
     path: &str,
 ) -> Result<Option<SegmentManifest>, CompactError> {
+    Ok(read_manifest_state_at(store, path)
+        .await?
+        .map(|(manifest, _)| manifest))
+}
+
+async fn read_manifest_state_at(
+    store: &Arc<dyn ObjectStore>,
+    path: &str,
+) -> Result<Option<(SegmentManifest, UpdateVersion)>, CompactError> {
     match store.get(&Path::from(path)).await {
         Ok(result) => {
+            let e_tag = result.meta.e_tag.clone();
+            let version = result.meta.version.clone();
             let bytes = result.bytes().await?;
-            Ok(Some(serde_json::from_slice(&bytes)?))
+            let manifest: SegmentManifest = serde_json::from_slice(&bytes)?;
+            Ok(Some((manifest, UpdateVersion { e_tag, version })))
         }
         Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
-/// Publishes a manifest with a single PUT; this is the atomic point where
-/// compacted segments become visible to readers.
+/// Publishes a manifest with a generation check and a conditional PUT.
+///
+/// The caller must publish the generation it read; a publish whose base
+/// generation is stale is rejected. Stores that implement conditional updates
+/// (S3, in-memory) reject a concurrent writer atomically. Local filesystems do
+/// not implement `PutMode::Update`, so the function falls back to a plain PUT
+/// there and concurrent local writers remain unsupported.
 pub async fn publish_manifest(
     store: &Arc<dyn ObjectStore>,
     base_path: &str,
@@ -61,17 +80,64 @@ pub async fn publish_manifest(
         &manifest.namespace,
         manifest.table.as_deref(),
     )?;
-    let bytes = serde_json::to_vec(manifest)?;
     let path = manifest_path(
         base_path,
         &manifest.tenant_id,
         &manifest.namespace,
         manifest.table.as_deref(),
     );
+    let current = read_manifest_state_at(store, &path).await?;
 
-    store.put(&Path::from(path.as_str()), bytes.into()).await?;
+    let (next, mode) = match current {
+        Some((current, version)) => {
+            if manifest.generation != current.generation {
+                return Err(CompactError::ManifestConflict {
+                    expected: manifest.generation,
+                    actual: current.generation,
+                });
+            }
+            let mut next = manifest.clone();
+            next.generation = current.generation.saturating_add(1);
+            (next, PutMode::Update(version))
+        }
+        None => {
+            if manifest.generation != 0 {
+                return Err(CompactError::ManifestConflict {
+                    expected: 0,
+                    actual: manifest.generation,
+                });
+            }
+            let mut next = manifest.clone();
+            next.generation = 1;
+            (next, PutMode::Create)
+        }
+    };
 
-    Ok(())
+    let bytes = serde_json::to_vec(&next)?;
+    let fallback = bytes.clone();
+    let options = PutOptions {
+        mode,
+        ..PutOptions::default()
+    };
+    match store
+        .put_opts(&Path::from(path.as_str()), bytes.into(), options)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(ObjectStoreError::Precondition { .. } | ObjectStoreError::AlreadyExists { .. }) => {
+            Err(CompactError::ManifestConflict {
+                expected: manifest.generation,
+                actual: next.generation,
+            })
+        }
+        Err(ObjectStoreError::NotImplemented) => {
+            store
+                .put(&Path::from(path.as_str()), fallback.into())
+                .await?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn manifest_path(base_path: &str, tenant_id: &str, namespace: &str, table: Option<&str>) -> String {
@@ -80,5 +146,74 @@ fn manifest_path(base_path: &str, tenant_id: &str, namespace: &str, table: Optio
             format!("{base_path}/{tenant_id}/{namespace}/tables/{table}/{MANIFEST_FILE}")
         }
         None => format!("{base_path}/{tenant_id}/{namespace}/{MANIFEST_FILE}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn publish_sets_and_increments_the_generation() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut manifest = SegmentManifest::new("tenant-1", "default");
+        manifest.owner = "compactor-a".to_string();
+        publish_manifest(&store, "base", &manifest)
+            .await
+            .expect("first publish should succeed");
+
+        let first = read_manifest(&store, "base", "tenant-1", "default")
+            .await
+            .unwrap()
+            .expect("manifest exists");
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.owner, "compactor-a");
+
+        let mut second = first.clone();
+        second.watermark = Some("v1/t/tenant-1/ns/default/t/trace-1".to_string());
+        publish_manifest(&store, "base", &second)
+            .await
+            .expect("second publish should succeed");
+
+        let latest = read_manifest(&store, "base", "tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.generation, 2);
+    }
+
+    #[tokio::test]
+    async fn a_stale_generation_cannot_overwrite_a_newer_manifest() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut initial = SegmentManifest::new("tenant-1", "default");
+        initial.owner = "compactor-a".to_string();
+        publish_manifest(&store, "base", &initial)
+            .await
+            .expect("initial publish should succeed");
+
+        let stale = read_manifest(&store, "base", "tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut first = stale.clone();
+        first.watermark = Some("first".to_string());
+        publish_manifest(&store, "base", &first)
+            .await
+            .expect("first writer should succeed");
+
+        let mut second = stale;
+        second.watermark = Some("second".to_string());
+        let error = publish_manifest(&store, "base", &second)
+            .await
+            .expect_err("stale writer must be rejected");
+
+        assert!(matches!(error, CompactError::ManifestConflict { .. }));
+        let latest = read_manifest(&store, "base", "tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.watermark.as_deref(), Some("first"));
+        assert_eq!(latest.generation, 2);
     }
 }

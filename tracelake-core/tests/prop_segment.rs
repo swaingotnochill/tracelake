@@ -202,6 +202,8 @@ fn manifest() -> impl Strategy<Value = SegmentManifest> {
                     tenant_id,
                     namespace,
                     table,
+                    generation: 0,
+                    owner: String::new(),
                     watermark,
                     deleted,
                     segments,

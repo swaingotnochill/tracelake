@@ -13,6 +13,12 @@ pub struct SegmentManifest {
     pub namespace: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
+    /// Fencing generation. Every successful publish increments it.
+    #[serde(default)]
+    pub generation: u64,
+    /// Identity of the compactor that produced this generation.
+    #[serde(default)]
+    pub owner: String,
     /// Last storage key compacted for this namespace or table. A later
     /// compaction only reads keys above it, so records are not copied twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +242,8 @@ impl SegmentManifest {
             tenant_id: tenant_id.into(),
             namespace: namespace.into(),
             table: None,
+            generation: 0,
+            owner: String::new(),
             watermark: None,
             deleted: Vec::new(),
             segments: Vec::new(),
