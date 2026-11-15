@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["tracelake-core", "tracelake-ingest", "tracelake-compact", "tracelake-query", "tracelake-server", "tracelake-bench"]
+members = [
+    "tracelake-core",
+    "tracelake-ingest",
+    "tracelake-compact",
+    "tracelake-query",
+    "tracelake-server",
+    "tracelake-bench",
+    "examples/schema-tour",
+]
 
 [workspace.package]
 edition = "2024"

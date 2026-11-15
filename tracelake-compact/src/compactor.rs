@@ -1319,12 +1319,12 @@ mod tests {
             .expect("text file");
         let bytes = store_get(&store, &text_file.path).await;
         assert_eq!(
-            crate::search_path_text_index(&bytes, "attributes.tool_output", "timeout", 10)
+            crate::search_path_text_index(&bytes, "attributes.tool_output", "timeout")
                 .expect("declared path search"),
             vec!["trace-1".to_string()]
         );
         assert!(
-            crate::search_path_text_index(&bytes, "attributes.secret", "hidden", 10)
+            crate::search_path_text_index(&bytes, "attributes.secret", "hidden")
                 .expect("undeclared path search")
                 .is_empty()
         );

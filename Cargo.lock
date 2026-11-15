@@ -4012,6 +4012,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "schema-tour"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde_json",
+ "slatedb",
+ "tokio",
+ "tracelake-compact",
+ "tracelake-core",
+ "tracelake-ingest",
+ "tracelake-query",
+]
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

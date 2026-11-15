@@ -188,6 +188,32 @@ TRACELAKE_STORE=s3 TRACELAKE_BUCKET=tracelake TRACELAKE_ENDPOINT=http://127.0.0.
 A live MinIO run is not recorded here because the Docker daemon was unavailable
 on the recording machine.
 
+## Schema tour example (2026-11-16)
+
+`cargo run --release -p schema-tour` exercises two span path schemas and two
+record table schemas in one process. Each query compares its count to a corpus
+oracle; timings are the p50 and p95 of 15 iterations after compaction.
+
+| Scenario | Phase | p50 | p95 | Oracle |
+|---|---|---|---|---|
+| support-agent | span ingest | 185 ms | 185 ms | 1,800 spans |
+| coding-agent | record ingest | 205 ms | 205 ms | 520 records |
+| all | compact | 809 ms | 809 ms | 2 span segments, 2 record segments |
+| support-agent | search status=error | 6.2 ms | 12.0 ms | 24 traces |
+| support-agent | path filter + rollup projection | 1.5 ms | 1.6 ms | 15 traces |
+| support-agent | attribute text filter | 5.4 ms | 6.8 ms | 64 traces |
+| support-agent | aggregate by region | 4.7 ms | 5.6 ms | 3 regions |
+| coding-agent | repo filter + sum rollup | 2.1 ms | 9.2 ms | 50 traces |
+| coding-agent | declared text path | 6.0 ms | 11.4 ms | 75 traces |
+| coding-agent | aggregate lines by repo | 3.7 ms | 6.1 ms | 3 repositories |
+| rag-documents | typed range query | 0.9 ms | 3.2 ms | 40 records |
+| code-reviews | typed boolean query | 0.2 ms | 1.7 ms | 80 records |
+| rag-documents | aggregate by source | 2.4 ms | 3.5 ms | 3 sources |
+
+The scorecard is written to `target/schema-tour-benchmark.json` and records the
+declared paths, materialized columns, text paths, rollups, table fields, and
+every result row.
+
 ## Reproduce
 
 ```bash

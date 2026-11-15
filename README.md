@@ -180,6 +180,15 @@ A runnable example, a real inspect-ai eval against GLM-4.7 plus the database que
 its log, is in [examples/inspect-ai-evals](examples/inspect-ai-evals). Run
 `examples/inspect-ai-evals/run.sh` to regenerate the log and the query output.
 
+A Rust end-to-end example with three different schemas is in
+[examples/schema-tour](examples/schema-tour). It declares span paths and
+rollups, registers two typed record tables, ingests, compacts, checks query
+oracles, and benchmarks every workload:
+
+```bash
+cargo run --release -p schema-tour
+```
+
 ## Documentation
 
 A static documentation site lives in `site/`. Open `site/index.html`, or serve it:
@@ -355,6 +364,7 @@ tracelake/
   tracelake-query/          # query engine (fetch, search, aggregate)
   tracelake-server/         # HTTP server
   tracelake-bench/          # benchmark suite
+  examples/schema-tour/     # multi-schema end-to-end example and scorecard
 ```
 
 ## Status
