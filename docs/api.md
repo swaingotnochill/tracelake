@@ -177,8 +177,8 @@ POST /v1/spans/aggregate
 Available metrics are `count`, `sum`, `avg`, `min`, `max`, `p50`, `p95`, and
 `p99`. Numeric metrics need a numeric field. Span aggregation includes hot spans
 and applies the same path filter tree as search; a path filter selects whole
-traces, then all spans of those traces are aggregated. Record aggregation reads
-the Parquet column files and does not accept a path filter.
+traces, then all spans of those traces are aggregated. Record aggregation unions
+hot records with the Parquet column files and does not accept a path filter.
 
 Response:
 

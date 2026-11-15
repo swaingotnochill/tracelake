@@ -123,9 +123,9 @@ is explicitly out of scope.
   exact span set, not through the Tantivy index, so a text predicate does not
   prune segments; the existing `text_query` remains the indexed path.
 - Span aggregation accepts the same predicate tree and includes hot spans.
-  Record aggregation still reads only compacted Parquet columns and rejects a
-  path filter. `TraceSearch.include_paths` projects selected span or trace paths
-  into each summary. Declared rollups are not exposed yet.
+  Record aggregation includes hot records and still rejects a path filter.
+  `TraceSearch.include_paths` projects selected span or trace paths into each
+  summary. Declared rollups are not exposed yet.
 - The server compacts on an interval by default, in addition to
   `POST /v1/compact`. Manifest publication is still last-writer-wins.
 - Bind to loopback or a private network. There is no authentication.

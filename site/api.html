@@ -144,7 +144,7 @@
   },
   "limit": 100
 }</code></pre>
-<p>Available metrics are <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>p50</code>, <code>p95</code>, and <code>p99</code>. Numeric metrics need a numeric field. Span aggregation includes hot spans and applies the same path filter tree as search; a path filter selects whole traces, then all spans of those traces are aggregated. Record aggregation reads the Parquet column files and does not accept a path filter.</p>
+<p>Available metrics are <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>p50</code>, <code>p95</code>, and <code>p99</code>. Numeric metrics need a numeric field. Span aggregation includes hot spans and applies the same path filter tree as search; a path filter selects whole traces, then all spans of those traces are aggregated. Record aggregation unions hot records with the Parquet column files and does not accept a path filter.</p>
 <p>Response:</p>
 <pre><code class="language-json">{
   "rows": [

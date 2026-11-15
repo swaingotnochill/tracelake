@@ -152,9 +152,10 @@ non-blocking) on `tracelake-core`.
   `String`, `serde_json::Value`, or the byte-slice reader; `merge_types` is finite
   but recursive and can gain a harness later.
 - Path text is a substring scan and does not use the Tantivy index. Record
-  aggregation still excludes hot records and rejects path filters. Manifest
-  publication is not fenced, so one process still owns a dataset. Declared
-  strict types and rollups are not wired to an endpoint.
+  aggregation includes hot records and rejects path filters; a crash between
+  segment publish and hot-key deletion can duplicate a record until the next
+  compaction. Manifest publication is not fenced, so one process still owns a
+  dataset. Declared rollups are not wired to an endpoint.
 - Text search over the hot store builds an index per query. It is correct but
   not benchmarked.
 - Aggregation accepts no filter yet. A filtered aggregate reads every column

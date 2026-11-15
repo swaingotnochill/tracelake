@@ -13,7 +13,9 @@ use serde_json::Value;
 use slatedb::object_store::path::Path;
 use std::collections::{BTreeMap, HashSet};
 use tempfile::TempDir;
-use tracelake_compact::{build_span_batch, encode_parquet, read_record_manifest};
+use tracelake_compact::{
+    build_record_batch, build_span_batch, encode_parquet, read_record_manifest,
+};
 use tracelake_core::{FieldType, SegmentEntry, SegmentFileKind, Span, TableSchema};
 
 use crate::path_filter::PathFilter;
@@ -161,11 +163,20 @@ impl TraceLakeReader {
                 .scan_record_tombstones(tenant_id, namespace, table)
                 .await?,
         );
+        let hot_records = self
+            .db
+            .get_table_records(tenant_id, namespace, table)
+            .await?;
+        let hot_parquet = if hot_records.is_empty() {
+            Vec::new()
+        } else {
+            vec![encode_parquet(&build_record_batch(&schema, &hot_records)?)?]
+        };
 
         self.aggregate_files(
             AggregateInput {
                 files,
-                hot_parquet: Vec::new(),
+                hot_parquet,
                 scanned_segments: 0,
                 pruned_segments: 0,
             },
@@ -897,6 +908,55 @@ mod tests {
             Arc::new(InMemory::new()) as Arc<dyn ObjectStore>,
             BASE_PATH,
         )
+    }
+
+    #[tokio::test]
+    async fn record_aggregation_includes_hot_records() {
+        let schema = TableSchema::builder("scores")
+            .field("id", FieldType::String)
+            .field("score", FieldType::F64)
+            .primary_key("id")
+            .build()
+            .expect("schema builds");
+        let records = vec![
+            tracelake_core::Record::new()
+                .set("id", json!("a"))
+                .set("score", json!(1.0)),
+            tracelake_core::Record::new()
+                .set("id", json!("b"))
+                .set("score", json!(2.0)),
+        ];
+        let db = TraceLakeDb::open_in_memory("/aggregate-record-hot")
+            .await
+            .expect("db should open");
+        db.put_records("tenantid-1", "default", &schema, &records)
+            .await
+            .expect("records should write");
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        tracelake_compact::put_schema(&store, BASE_PATH, "tenantid-1", "default", &schema)
+            .await
+            .expect("schema should register");
+        let reader = TraceLakeReader::new(db, store, BASE_PATH);
+        let request = AggregateRequest {
+            group_by: Vec::new(),
+            metrics: vec![
+                AggregateMetric::Count,
+                AggregateMetric::Sum {
+                    field: "score".to_string(),
+                },
+            ],
+            filter: None,
+            limit: 10,
+        };
+        let result = reader
+            .aggregate_records("tenantid-1", "default", "scores", &request)
+            .await
+            .expect("hot record aggregate should succeed");
+
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].get("count"), Some(&json!(2)));
+        assert_eq!(result.rows[0].get("sum_score"), Some(&json!(3.0)));
     }
 
     #[tokio::test]

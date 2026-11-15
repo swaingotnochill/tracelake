@@ -81,8 +81,9 @@ That is about 60 times faster at 46 MB, and the cost now follows the trace.
 - **Filtered span aggregation reads packs.** With a path filter, aggregation
   collects matching traces through the path index and builds a temporary
   Parquet batch, so it does not use the segment column files. Unfiltered
-  aggregation still reads the columns. Record aggregation still ignores hot
-  records.
+  aggregation still reads the columns. Record aggregation includes hot records;
+  a crash between segment publish and hot-key deletion can duplicate a record
+  until the next compaction.
 - **Path filters read the index whole.** A path predicate prunes segments from
   manifest bounds, then decodes the surviving segment's `.paths` object to get
   candidate trace ids. A byte-budgeted, range-readable layout is a later
