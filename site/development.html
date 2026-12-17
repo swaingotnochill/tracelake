@@ -14,25 +14,28 @@
 <li><a href="overview.html">Project overview</a></li>
 <li><a class="active" href="development.html">Development guide</a></li>
 <li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
 </ul>
 <p class="nav-section">Reference</p><ul>
 <li><a href="api.html">HTTP API</a></li>
-<li><a href="schemas.html">Custom table schemas</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
 </ul>
 <p class="nav-section">Architecture</p><ul>
 <li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
 </ul>
 <p class="nav-section">Operations</p><ul>
-<li><a href="alpha.html">Alpha readiness</a></li>
-<li><a href="performance.html">Performance review</a></li>
-<li><a href="security.html">Security review</a></li>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
-<li><a href="benchmark.html">Benchmark plan</a></li>
 </ul>
 <p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
 <li><a href="gap-analysis.html">Gap analysis</a></li>
 <li><a href="adr.html">Custom schemas decision</a></li>
 <li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
 <li><a href="fv-brief.html">Formal verification brief</a></li>
 <li><a href="rocq.html">Rocq of Rust assessment</a></li>
 <li><a href="fv-report.html">FV implementation report</a></li>
@@ -81,17 +84,18 @@
 <h3 id="what-tracelake-does-differently">What TraceLake Does Differently</h3>
 <p>The storage unit is a <strong>trace pack</strong> (all spans for a trace_id grouped together), not a span row. Object storage is the source of truth. Compute is stateless. NVMe is disposable cache.</p>
 <p>This means:</p>
-<ul><li>Fetching a full trace = one read, not a distributed row reconstruction.</li><li>Text search over prompts/outputs = native inverted index, not an external bolt-on.</li><li>Analytics = columnar scan over pre-built columns, not JSON extraction at query time.</li><li>Storage cost = S3 ($0.023/GB), not replicated EBS ($0.08-0.16/GB).</li></ul>
+<ul><li>Fetching a full trace = three range reads (header, directory, block), not a distributed row reconstruction.</li><li>Text search over prompts/outputs = native inverted index, not an external bolt-on.</li><li>Analytics = columnar scan over pre-built columns, not JSON extraction at query time.</li><li>Storage cost = S3 ($0.023/GB), not replicated EBS ($0.08-0.16/GB).</li></ul>
 <h3 id="benchmarks-we-must-beat">Benchmarks We Must Beat</h3>
-<p>Benchmark requirements, competitor numbers, target latencies, data shapes, and harness design live in <a href="benchmark.html">benchmark.md</a>.</p>
+<p>Benchmark requirements, competitor numbers, target latencies, data shapes, measured runs, and harness design live in <a href="benchmarks.html">docs/benchmarks.md</a>.</p>
 <hr>
 <h2 id="2-architecture">2. ARCHITECTURE</h2>
-<p>Database architecture details live in <a href="architecture.html">architecture.md</a>.</p>
+<p>Database architecture details live in <a href="architecture.html">docs/architecture.md</a>. Storage formats live in <a href="storage.html">docs/storage.md</a>. Algorithms and invariants live in <a href="internals.html">docs/internals.md</a>.</p>
 <h2 id="3-project-structure">3. PROJECT STRUCTURE</h2>
 <pre><code>tracelake/
   Cargo.toml                    # workspace root
   AGENTS.md                     # project guide
-  architecture.md               # database architecture
+  README.md                     # project overview and quick start
+  docs/                         # architecture, storage, internals, api, schemas, benchmarks, release
 
   tracelake-core/               # data types, key encoding, serialization
     src/
@@ -103,6 +107,7 @@
       trace_pack.rs             # trace pack format (write + read)
       record_pack.rs            # typed record pack format (write + read)
       segment.rs                # segment manifest and per-field stats formats
+      bloom.rs                  # bloom filter and its decode bounds
       crc.rs                    # shared checksum
 
   tracelake-ingest/             # SlateDB integration, ingest endpoint
@@ -113,23 +118,22 @@
 
   tracelake-compact/            # compaction pipeline
     src/
-      compactor.rs              # reads SlateDB SSTs, builds trace segments
-      trace_pack_writer.rs      # builds .tracepack
+      compactor.rs              # reads hot spans, builds trace segments
+      trace_pack_writer.rs      # range-read fetch and tiered pack cache
       column_writer.rs          # builds .columns (Parquet)
-      text_indexer.rs           # builds .text (Tantivy)
+      text_indexer.rs           # builds and searches .text (Tantivy)
       bloom_writer.rs           # builds .bloom
       stats_writer.rs           # builds .stats
-      manifest_writer.rs        # builds .manifest
+      manifest_writer.rs        # reads and publishes .manifest with a generation fence
       schema_store.rs           # registers and loads table schemas
       path_schema_store.rs      # per-namespace path schema objects
       path_schema_catalog.rs    # caches and persists inferred span path schemas
       record_compactor.rs       # builds record segments per table
+      record_pack_reader.rs     # reads and projects record packs
       record_stats_writer.rs    # per-field bounds for record pruning
-      text_indexer.rs           # Tantivy index build, storage, and search
 
   tracelake-query/              # query engine
     src/
-      planner.rs                # query planner (routes to correct engine)
       trace_fetch.rs            # get_trace() implementation
       path_index.rs             # reads a segment's path index for path filters
       path_filter.rs            # custom-path predicate tree and scopes
@@ -138,20 +142,23 @@
       record_query.rs           # typed record filters, projection, segment pruning
       merge.rs                  # merge hot (SlateDB) + compacted results
 
-  tracelake-server/             # HTTP/gRPC server
+  tracelake-server/             # HTTP server
     src/
-      main.rs                   # server entry point
-      ingest_handler.rs         # ingest endpoint
-      query_handler.rs          # search + aggregate endpoints
+      main.rs                   # server entry point and background compaction
+      lib.rs                    # router, auth middleware, app state
+      ingest_handler.rs         # ingest, delete, retention, compact
+      query_handler.rs          # trace fetch, search, span aggregate, path schema
+      table_handler.rs          # table schema, records, record query, evals
+      limits.rs                 # timeout, concurrency, rate
+      store.rs                  # local, S3, and GCS selection
 
   tracelake-bench/              # benchmark suite
     src/
+      main.rs                   # phases, oracle, scorecard
       data_gen.rs               # synthetic trace data generator
-      bench_ingest.rs           # ingest throughput benchmark
-      bench_fetch.rs            # trace fetch latency benchmark
-      bench_search.rs           # search latency benchmark
-      bench_aggregate.rs        # aggregation latency benchmark
-      bench_hydrate.rs          # hydration benchmark</code></pre>
+
+  examples/schema-tour/         # end-to-end span and table schema example
+  examples/inspect-ai-evals/    # real inspect-ai log through ingest and query</code></pre>
 <hr>
 <h2 id="4-step-by-step-build-order">4. STEP-BY-STEP BUILD ORDER</h2>
 <p>Each step produces working, testable code. No step depends on a future step.</p>
@@ -178,7 +185,7 @@
 <p>Extend Step 3 to also write .bloom, .stats, .manifest. (Tantivy text index and Parquet columns come in later steps.)</p>
 <p>Verify: build a segment, read it back, verify bloom filter catches non-existent traces. Benchmark: compaction throughput (spans/second).</p>
 <h3 id="step-5-tracelake-query-trace-fetch">Step 5: tracelake-query — Trace Fetch</h3>
-<p>Implement get_trace(): check SlateDB hot buffer first, then compacted segments. This is the merge path described in <a href="architecture.html">architecture.md</a>.</p>
+<p>Implement get_trace(): check SlateDB hot buffer first, then compacted segments. This is the merge path described in <a href="architecture.html">docs/architecture.md</a>.</p>
 <p>Verify: write a trace, fetch it before compaction (hot), fetch it after compaction (cold). Benchmark: trace fetch latency (warm and cold).</p>
 <h3 id="step-6-tracelake-query-search">Step 6: tracelake-query — Search</h3>
 <p>Implement search_traces() with status/model/time filters. Use bloom filters and stats for pruning.</p>
@@ -194,7 +201,7 @@
 <h3 id="step-10-tracelake-bench-full-benchmark-suite">Step 10: tracelake-bench — Full Benchmark Suite</h3>
 <p><code>tracelake-bench</code> runs ingest, flush, hot and cold fetch, structural search, and text search phases over one synthetic corpus, printing dataset shape and correctness counts with each timing. Run it with <code>cargo run --release -p tracelake-bench</code>. Do not claim performance wins until the benchmark harness proves correctness, discloses dataset shape, and separates warm-cache, cold-cache, ingest, search, hydration, and freshness results.</p>
 <h3 id="step-8-status">Step 8 status</h3>
-<p><code>.columns</code> Parquet files are written for every span and record segment. <code>aggregate_spans</code> and <code>aggregate_records</code> register those files in DataFusion and answer grouped count, sum, avg, min, max, and p50/p95/p99 queries. Filters are not pushed into aggregation yet.</p>
+<p><code>.columns</code> Parquet files are written for every span and record segment. <code>aggregate_spans</code> and <code>aggregate_records</code> register those files in DataFusion and answer grouped count, sum, avg, min, max, and p50/p95/p99 queries. An unfiltered span aggregate reads the column files. A path-filtered span aggregate collects matching traces through the path index and builds a temporary Parquet batch, so it does not use the segment columns. Record aggregation includes hot records and rejects path filters.</p>
 <h3 id="step-11-custom-table-schemas-and-eval-storage">Step 11: Custom Table Schemas and Eval Storage</h3>
 <p>Users define typed tables. Each table registers one schema per (tenant, namespace), validated on construction and again on load. A compatible change becomes the next schema version; record packs carry their own field descriptors, so older segments keep decoding. Records are validated at the ingest boundary, stored in the hot store under a record key family, compacted into typed record packs with per-field stats, and queried with typed filters, projection, and segment pruning. Eval runs from inspect-ai are stored as ordinary rows of the <code>inspect_ai_samples</code> table.</p>
 <p>This step also implements Step 7: compaction builds a Tantivy index over span name, input, output, and error, and <code>search_traces</code> accepts <code>text_query</code>.</p>
@@ -259,7 +266,8 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;</code></pre>
 <table><thead><tr><th>Tool</th><th>Purpose</th><th>Config</th></tr></thead><tbody><tr><td><code>rustfmt</code></td><td>Code formatting</td><td><code>rustfmt.toml</code> at workspace root (match SlateDB style)</td></tr><tr><td><code>clippy</code></td><td>Linting</td><td><code>clippy.toml</code> at workspace root</td></tr><tr><td><code>cargo-deny</code></td><td>License and dependency audit</td><td><code>deny.toml</code> at workspace root</td></tr></tbody></table>
 <h3 id="9-5-ci-requirements">9.5 CI Requirements</h3>
 <p>Every PR must pass:</p>
-<ol><li><code>cargo fmt --check</code></li><li><code>cargo clippy -- -D warnings</code></li><li><code>cargo nextest run</code> (all tests)</li><li><code>cargo audit</code> (RustSec advisories; the <code>audit</code> workflow runs it)</li></ol>
+<ol><li><code>cargo fmt --check</code></li><li><code>cargo clippy --workspace --all-targets -- -D warnings</code></li><li><code>cargo test --workspace</code> (all tests)</li><li><code>cargo audit</code> (RustSec advisories; the <code>audit</code> workflow runs it)</li></ol>
+<p><code>cargo nextest run --workspace</code> is a faster local runner, but CI uses <code>cargo test</code>.</p>
 <h3 id="9-6-how-to-profile-each-build-step">9.6 How to Profile Each Build Step</h3>
 <table><thead><tr><th>Step</th><th>What to Profile</th><th>Tool</th></tr></thead><tbody><tr><td>Step 2 (SlateDB ingest)</td><td>Put throughput, WAL flush latency, MemTable growth</td><td><code>tokio-console</code> + <code>tracing</code> span timing</td></tr><tr><td>Step 3 (Trace pack)</td><td>Serialization speed, deserialization speed, allocation count</td><td><code>cargo-flamegraph</code> on bench, <code>samply</code> for allocation</td></tr><tr><td>Step 4 (Segment builder)</td><td>Compaction throughput, I/O bytes per span, S3 PUT/GET count</td><td><code>tracing</code> event counters + <code>samply</code></td></tr><tr><td>Step 5 (Trace fetch)</td><td>Warm latency, cold latency, cache hit rate, bloom filter false positive rate</td><td><code>tracing</code> span timing, <code>cargo-flamegraph</code></td></tr><tr><td>Step 7 (Tantivy)</td><td>Index build time, index size, query latency</td><td><code>tracing</code> span timing</td></tr><tr><td>Step 8 (DataFusion)</td><td>Aggregation latency, Parquet scan throughput</td><td><code>tracing</code> span timing, DataFusion built-in metrics</td></tr></tbody></table>
 <hr>

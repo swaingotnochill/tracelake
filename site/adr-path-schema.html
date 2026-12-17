@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Path schema decision - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a class="active" href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="decision-path-schema-for-custom-trace-fields-plan-c">Decision: path schema for custom trace fields (Plan C)</h1>
+<p>Date: 2026-11-15.</p>
+<p>Status: accepted.</p>
+<p>Implementation status: Phase 1 landed. Paths are parsed, inferred from <code>Span.attributes</code> at ingest, cached and persisted per namespace, and exposed at <code>GET /v1/namespaces/{tenant}/{namespace}/schema</code>.</p>
+<p>Phase 2 foundation also landed. Compaction writes a <code>.paths</code> file per segment with presence and typed scalar values, and the manifest carries per-path min/max bounds plus a <code>paths_indexed</code> flag. <code>SegmentStats::path_may_match</code> can prune a segment before reading its pack, and <code>TraceLakeReader::read_path_index</code> loads the typed column when a segment survives.</p>
+<p>Phase 3 is in place. <code>TraceSearch.filter</code> accepts a predicate tree with <code>span</code>, <code>root</code>, <code>any</code>, <code>all</code>, and <code>trace</code> scopes; compaction bounds prune segments, the path index supplies candidate trace ids, and hot and compacted results are merged before the exact span-level check. <code>trace</code> scope reads a derived view containing root attributes, status, span count, models, token and cost totals, duration, latency, score bounds, and error counts.</p>
+<p>Phase 4 foundation is in the same trace view: automatic summary fields replace the need for a declaration for common trace-level questions, and <code>TraceSearch.include_paths</code> projects selected span or trace paths into each summary. A declared <code>trace.*</code> path with a <code>root</code>, <code>max</code>, <code>min</code>, <code>sum</code>, or <code>count</code> rollup is computed from its span source.</p>
+<p>Phase 5 foundation is in span aggregation: <code>AggregateRequest.filter</code> uses the same predicate tree, hot spans are included, and filtered aggregation collects matching traces from the path index. A declared <code>attributes.*</code> path with <code>materialize</code> is written into the Parquet columns and can be grouped or aggregated. Record aggregation includes hot records and still rejects path filters.</p>
+<p>Phase 6 foundation is a <code>text</code> path operator. Attribute JSON is indexed in the segment text index, so a single-token <code>attributes.*</code> predicate can use it to select candidate traces; multi-token predicates and other roots scan exact values. <code>text_query</code> remains the fixed-field indexed path.</p>
+<p>Phase 7 foundation is a background compaction interval in the server, sharing one process-local gate with <code>POST /v1/compact</code>. Manifests carry a generation and owner, and publication uses a conditional PUT on stores that support it; a stale writer is rejected. Bounded compaction passes are configured, and hot text search uses a base index plus deltas instead of rebuilding after every write. A second server can open the hot store read-only with <code>TRACELAKE_READ_ONLY=1</code>; writes and compaction return 503, and one writer still owns the hot store.</p>
+<h2 id="problem">Problem</h2>
+<p>The database stores one fixed span envelope. Everything a user adds that is not in that envelope lives in <code>Span.attributes</code>, <code>Span.input</code>, or <code>Span.output</code> as opaque JSON. Those fields are written and returned, but they cannot be filtered, projected, aggregated, or pruned. The only typed custom data path is a separate table, which is a silo: a record table has no trace tree, no trace fetch, and no text index.</p>
+<p>The user goal is custom fields on traces, not only a side table for evals. The competitors solve this without asking users to declare a full span schema:</p>
+<ul><li>SmithDB indexes JSON path existence, path plus value, and full-text values inside the same columnar scan (<code>json_key</code>, <code>json_key_search</code>, <code>search</code>).</li><li>Brainstore treats semi-structured data as first-class and plans filters, projections, and aggregations over arbitrary fields and subfields.</li><li>turbopuffer keeps one schema per namespace, infers attribute types from the data, indexes attributes by default, and lets a caller declare only the attributes that need a special type or index behaviour.</li></ul>
+<p>A trace tree adds two requirements those flat-document systems do not have: a query result is a trace, not a span, and trace-level fields are derived from spans.</p>
+<h2 id="decision">Decision</h2>
+<p>Adopt the span-first path model, Plan C:</p>
+<ol><li>The span remains the source of truth and the unit of storage.</li><li>A per-namespace <strong>path schema</strong> is inferred from written JSON. Paths are typed, indexed, and queryable without a declaration.</li><li>A declaration is optional. It pins a type, enables full-text search or materialization, or defines a trace-level rollup.</li><li>A <strong>trace document</strong> is derived from spans at compaction. It carries the trace summary, root-span attributes, and declared rollups.</li><li>Custom tables stay for side data. They are not the custom-trace-field answer.</li></ol>
+<p>The core fast path stays fixed: <code>trace_id</code>, <code>span_id</code>, parent, time, status, model, provider, latency, cost, and tokens remain core columns. Semi-structured fields are an additional path-indexed layer, not a replacement for the envelope.</p>
+<h2 id="model">Model</h2>
+<pre><code class="language-text">span write
+  ├── hot store: span JSON, recent trace summaries
+  └── compaction
+        ├── .tracepack   full spans grouped by trace_id
+        ├── .columns     core span columns + materialized paths
+        ├── .traces      derived trace documents
+        ├── .paths       path dictionary, postings, per-path stats
+        ├── .text        full-text index
+        ├── .bloom
+        ├── .stats
+        └── .manifest    fenced: schema version, path stats, offsets</code></pre>
+<p>Three entities:</p>
+<table><thead><tr><th>Entity</th><th>Role</th></tr></thead><tbody><tr><td>Span</td><td>Source of truth: one event in a trace</td></tr><tr><td>Trace</td><td>Derived list/filter/aggregate view over spans</td></tr><tr><td>Table</td><td>User-defined typed records, evals, side data</td></tr></tbody></table>
+<p>A collection is <code>(tenant_id, namespace, entity)</code>, where entity is <code>spans</code>, <code>traces</code>, or <code>table:&amp;lt;name&amp;gt;</code>. The collection is the unit of schema and indexing. It is not another user-facing namespace.</p>
+<h2 id="path-grammar">Path grammar</h2>
+<p>Paths are dotted, with bracket segments for keys that are not bare identifiers and for array positions:</p>
+<pre><code class="language-text">attributes.user_id
+attributes["user.id"]
+input.messages[].content
+input.messages[0].content
+scores[].name
+output.usage.total_tokens</code></pre>
+<ul><li>A bare key is <code>[A-Za-z_][A-Za-z0-9_-]*</code>.</li><li><code>[]</code> and <code>[*]</code> both mean "any array element". The canonical form is <code>[]</code>.</li><li>A scalar comparison on a wildcard path means "any element matches".</li><li><code>contains_any</code> and <code>contains_all</code> are explicit array operators.</li><li>Maximum path length is 256 bytes and maximum depth is 16 segments.</li><li>Paths are case-sensitive and canonicalised by the parser.</li></ul>
+<h2 id="type-system">Type system</h2>
+<p>Supported path types:</p>
+<pre><code class="language-text">bool, i64, f64, timestamp, string, json,
+[]bool, []i64, []f64, []string</code></pre>
+<p>Inference rules:</p>
+<ul><li><code>null</code> does not establish a type. Every path is nullable.</li><li>Integral JSON numbers become <code>i64</code>; other numbers become <code>f64</code>.</li><li><code>i64</code> and <code>f64</code> widen to <code>f64</code>.</li><li>Homogeneous scalar arrays become <code>[]T</code>; mixed arrays become <code>json</code>.</li><li>Objects are <code>json</code> containers, but their leaves are still flattened into paths.</li><li>A string, number, or bool conflict becomes <code>json</code>.</li><li><code>timestamp</code> is inferred only from core time fields or declared explicitly.</li></ul>
+<p>A path that becomes <code>json</code> stays readable and searchable, but typed range filtering and grouping are not promised on it.</p>
+<h2 id="type-epochs">Type epochs</h2>
+<p>turbopuffer rejects a type change for an existing attribute. That is too brittle for agent traces, where one tool payload can change shape. This database uses type epochs instead:</p>
+<ul><li>A path has a current type and an epoch per segment.</li><li>New writes may introduce a new type epoch.</li><li>Old segments keep their old type; no global rewrite.</li><li>The query planner checks the predicate against each segment's type. It uses the index on a safe coercion, and skips or falls back to a pack scan otherwise.</li><li>A declared <code>strict</code> path rejects a mismatched write with the path and expected type. A non-strict path keeps the value and records a conflict.</li></ul>
+<p>The schema is therefore schema-on-read with inferred write metadata, not a global registry that validates every span.</p>
+<h2 id="trace-documents-and-rollups">Trace documents and rollups</h2>
+<p>A trace document is built from the spans of one trace during compaction. It carries:</p>
+<ul><li>trace id, root span id, root name, root type</li><li>start, end, duration</li><li>worst status, span count, error count</li><li>models, providers, span types</li><li>token totals, cost total</li><li>tags and scores</li><li><code>attributes</code>: root-span attributes copied by default</li><li><code>rollups</code>: declared trace-level values</li></ul>
+<p>Root attributes need no declaration. A rollup is declared when a trace-level value is computed across spans:</p>
+<pre><code class="language-text">trace.max_score   = max(span.attributes.score)
+trace.has_error   = any(span.status == error)
+trace.models      = set(span.model)
+trace.user_id     = root.attributes.user_id
+trace.tool_calls  = count(span.span_type == tool)</code></pre>
+<p>The distinction matters. Without a rollup, <code>scope = any</code> answers "does any span match?" It does not answer "is the trace maximum below 0.5?" The API and docs must say which question is being asked.</p>
+<h2 id="physical-layout">Physical layout</h2>
+<p>The Phase 2 <code>.paths</code> file holds the path index for one segment:</p>
+<pre><code class="language-text">header             magic, version, truncated flag, document/path counts
+trace dictionary   unique trace ids
+document map       document id -&gt; trace dictionary index
+path entries       path string, type string, one typed column:
+                   presence doc ids, or (document id, scalar) pairs for
+                   bool, i64, f64, timestamp, and string
+crc32</code></pre>
+<p>Per-path bounds live in the segment manifest, not in the file, so the planner can prune before reading <code>.paths</code>. The manifest also carries <code>paths_indexed</code> and <code>paths_truncated</code>.</p>
+<p>Rules:</p>
+<ul><li>Document ids align with the flattened span order of <code>.columns</code> and <code>.tracepack</code>.</li><li>A path with <code>json</code>, array, or mixed type keeps presence only and never prunes on a typed comparison.</li><li><code>paths_indexed</code> false means the segment predates the index or is a record segment; a missing path cannot prune it. <code>paths_truncated</code> true means the path budget stopped indexing, so a missing path cannot prune it either.</li><li>At most 512 paths are indexed per segment. A path present in a truncated index still uses its own bounds.</li><li>A segment without <code>.paths</code> is still readable. The format is additive.</li><li><code>.pathdir</code> is a sidecar: it records each path entry's offset and length, the trace dictionary range, and the document-to-trace range. A single span-scoped predicate reads only those ranges. The <code>.paths</code> byte layout is unchanged, so older readers still decode it whole.</li><li>When a namespace has a path schema, only paths declared with <code>full_text_search: true</code> enter the segment text index; a namespace without a schema indexes every attribute. The segment's <code>text_paths</code> records which regime produced it.</li></ul>
+<p>The trace pack keeps full payloads, compressed per trace block with Zstd when that is smaller. List queries read <code>.traces</code> and <code>.columns</code>; only a full trace fetch reads <code>.tracepack</code>. This is late materialization. Segments also carry a <code>hot</code>/<code>warm</code>/<code>cold</code> tier: hot and warm blocks may be cached on local disk, while cold blocks always read object storage.</p>
+<h2 id="query-semantics">Query semantics</h2>
+<p>A filter is a tree over a path, a scope, an operator, and a value:</p>
+<pre><code class="language-text">scope: span | root | any | all | trace
+ops:   eq, ne, gt, ge, lt, le, in, exists,
+       contains_any, contains_all, prefix, glob, regex, text</code></pre>
+<ul><li><code>span</code>: the span itself, for span-level queries.</li><li><code>root</code>: the root span of the trace.</li><li><code>any</code>: at least one span in the trace matches.</li><li><code>all</code>: every span in the trace matches.</li><li><code>trace</code>: a field on the derived trace document.</li></ul>
+<p>Projection is explicit:</p>
+<pre><code class="language-text">include_payload: none   summary only
+include_payload: paths  selected paths from .columns or .traces
+include_payload: full   read the trace pack</code></pre>
+<p>Aggregation runs over materialized paths. Hot spans are folded in, not ignored. A path that is not materialized either computes a simple count/min/max from its postings or fails with a request to declare <code>materialize</code>.</p>
+<p>Strong consistency is the default: hot spans and hot trace summaries are part of the result. An eventual mode may skip hot data with an explicit staleness bound.</p>
+<h2 id="evolution-rules">Evolution rules</h2>
+<table><thead><tr><th>Change</th><th>Behaviour</th></tr></thead><tbody><tr><td>Add a path</td><td>Old documents read as null; no rewrite</td></tr><tr><td>Declare an inferred path</td><td>Index built on the next compaction; old segments scan until then</td></tr><tr><td>Change a type</td><td>New type epoch; old segments keep their type; planner coerces or skips</td></tr><tr><td>Rename a path</td><td>Alias; old path remains; no rewrite</td></tr><tr><td>Drop a path</td><td>Stop indexing; values stay in the payload and remain projectable</td></tr><tr><td>Enable text or materialization</td><td>Background build; 409 or a scan fallback while pending</td></tr><tr><td>Change a rollup</td><td>Bump the trace schema version; rebuild affected trace documents</td></tr></tbody></table>
+<p>There is no global migration for spans. A segment manifest records the path schema it was built with.</p>
+<h2 id="alternatives-considered">Alternatives considered</h2>
+<p><strong>A. Keep the fixed span and custom tables only.</strong> Rejected: the table is a silo, has no trace tree, and cannot answer "find traces whose tool output mentions a timeout and whose experiment variant is 2."</p>
+<p><strong>B. Require a declared span/trace schema.</strong> Rejected: trace data is messy and evolves; declaring every field is friction; every change becomes a migration. Declarations remain available as an optimization and a strictness option.</p>
+<p><strong>D. Copy turbopuffer literally.</strong> Rejected: turbopuffer's document is flat and its result is a document. A trace database must group spans, reconstruct a tree, and answer trace-level questions. The namespace schema and per-attribute indexing flags are the parts worth keeping.</p>
+<h2 id="consequences">Consequences</h2>
+<p>Positive:</p>
+<ul><li>Custom span and trace fields become first-class without a second database.</li><li>The core envelope keeps its fast path and its verification story.</li><li>No full schema declaration and no global migrations.</li><li>Trace list and filter queries stop decoding every span in every pack.</li><li>The work aligns with the existing record pack, stats, schema, and compaction machinery.</li></ul>
+<p>Costs:</p>
+<ul><li>A new segment file and format version.</li><li>Path cardinality and index size need budgets.</li><li>The query planner must understand per-segment types and epoch mismatches.</li><li>Trace documents duplicate a small summary and must be rebuilt when spans change.</li><li>Type conflicts must be visible, not silently coerced.</li></ul>
+<h2 id="invariants">Invariants</h2>
+<ol><li>A span written with valid core fields is never rejected because of a custom path unless that path is declared <code>strict</code>.</li><li>If a segment is pruned by a path predicate, no span or trace in that segment can satisfy the predicate.</li><li>A type mismatch is reported or falls back to a scan; it never returns a wrong typed comparison.</li><li>A trace document agrees with its spans at the same compaction watermark.</li><li>Old segments remain readable after a schema change.</li><li>Hot and compacted results agree after span-id deduplication; the hot copy wins.</li></ol>
+<h2 id="phases">Phases</h2>
+<table><thead><tr><th>Phase</th><th>Deliverable</th></tr></thead><tbody><tr><td>0</td><td>This ADR and its semantics</td></tr><tr><td>1</td><td>Path grammar, type inference, namespace schema, object-store catalog</td></tr><tr><td>2</td><td><code>.paths</code> presence/value columns, per-path manifest bounds, reader</td></tr><tr><td>3</td><td>Filter tree, scopes, projection, hot-span scan, explain counters</td></tr><tr><td>4</td><td>Derived <code>.traces</code> documents and declared rollups</td></tr><tr><td>5</td><td>Materialized paths, aggregation incl. hot rows</td></tr><tr><td>6</td><td>Path-aware full-text index</td></tr><tr><td>7</td><td>Background compaction, fenced manifest, incremental hot index</td></tr><tr><td>8</td><td>Production-shaped benchmarks and cost limits</td></tr></tbody></table>
+<p>Phase 7 is a prerequisite for a production-quality phase 2 through 5. It runs in parallel, not at the end.</p>
+<h2 id="non-goals">Non-goals</h2>
+<ul><li>A general SQL surface.</li><li>A required full schema for every tenant.</li><li>Vector or embedding indexes.</li><li>Indexing every path without a budget.</li><li>A global schema rewrite on a type change.</li><li>A second database for custom fields.</li><li>Elasticsearch-style mapping explosion.</li></ul>
+<h2 id="sources">Sources</h2>
+<ul><li><a href="https://www.langchain.com/blog/introducing-smithdb">Introducing SmithDB</a></li><li><a href="https://www.langchain.com/blog/full-text-search-in-smithdb-designing-an-inverted-index-for-object-storage">Full text search in SmithDB</a></li><li><a href="https://www.braintrust.dev/blog/brainstore-architecture">How Brainstore works</a></li><li><a href="https://turbopuffer.com/docs/write">turbopuffer write and schema documentation</a></li><li><a href="https://turbopuffer.com/docs/query">turbopuffer query documentation</a></li><li><a href="https://grafana.com/docs/tempo/latest/operations/architecture/">Grafana Tempo architecture</a></li></ul>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

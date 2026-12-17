@@ -1,402 +1,274 @@
-# TraceLake Architecture
+# Architecture
 
-## 1. Database Decisions
+TraceLake is a database for LLM agent traces. A trace is a tree of spans: model
+calls, tool calls, retrieval steps, agent decisions, and eval scores. The
+database stores the whole tree as one unit, keeps recent writes in a hot store,
+and compacts older writes into immutable segments on object storage.
 
-### Decision 1: Rust as the language
+The design starts from one query: "give me this trace." A row store that
+scatters one trace across many rows makes that query a reconstruction job. A
+trace pack makes it a few range reads: the header, the directory, and the one
+block that holds the trace. Everything else in the system follows from that
+choice.
 
-**Why**: Performance-critical paths (serialization, compaction, query execution) need
-tight control over memory and CPU. No GC pauses. Same ecosystem as SlateDB, DataFusion,
-Tantivy — all Rust. No FFI overhead.
+## The data model
 
-**Rejected**: Go (GC pauses, worse numerical perf), C++ (safety, build complexity),
-Java (GC, memory overhead).
+Three entities, with different jobs:
 
-### Decision 2: SlateDB for the ingest/WAL layer
+| Entity | What it is | Where it lives |
+|---|---|---|
+| Span | One event in a trace. Fixed envelope plus JSON payloads. | Hot store, then a trace pack |
+| Trace | A derived view over the spans that share a `trace_id` | Computed at read time |
+| Table | User-defined typed rows: eval samples, findings, side data | Hot store, then a record pack |
 
-**Why**: SlateDB is an embeddable, object-storage-first LSM-tree. It handles:
-- WAL durability (writes to object store, not local disk)
-- MemTable buffering (hot data in memory before flush)
-- SSTable compaction (merges and rewrites on object store)
-- Bloom filters (fast negative lookups)
-- Compression (Zstd, Snappy, LZ4)
-- Block caching (Foyer: memory + NVMe tiers)
-- Segmented compaction (per-key-prefix lifecycle management)
+A span has a fixed envelope: tenant, namespace, trace id, span id, parent,
+type, name, start and end time, status, model, provider, token usage, cost,
+error, tags, and scores. The parts that vary by application, `attributes`,
+`input`, and `output`, are JSON.
 
-We do NOT build our own WAL, our own memtable, or our own SSTable format.
-SlateDB gives us all of this. We focus on what makes TraceLake special: the trace-native
-format on top.
+A trace is not stored as its own object. The trace view is rebuilt from spans
+when a query asks for trace-level fields such as `trace.max_score` or
+`trace.has_error`. This keeps one source of truth and avoids a second copy that
+can disagree with its spans.
 
-**How we use it**: Spans are written as key-value pairs. The key encodes
-`tenant\0project\0day\0shard\0trace_id\0span_id`. SlateDB handles batching, WAL flush,
-and SSTable creation. A separate compactor reads SlateDB SSTables and builds trace segments.
+A table has a registered schema with a string primary key. A record carries
+only fields; its identity is the primary-key value. Records are validated when
+written and decoded by name, so a pack written under an older schema stays
+readable.
 
-**Rejected**: RocksDB (disk-bound, not object-store-first), Custom WAL (reinventing SlateDB),
-Write directly to Parquet (no real-time reads, no WAL).
-
-**Caveat**: SlateDB is a KV store, not a trace store. It does not understand trace_id
-grouping or columnar analytics. We build those on top. This is intentional — SlateDB
-handles the hard distributed systems problems (durability, compaction, caching) so we
-focus on trace-specific optimization.
-
-### Decision 3: SlateDB Segmented Compaction (RFC-0024)
-
-**Why**: SlateDB's segment-oriented compaction lets us define key prefixes as segments.
-Each segment has its own L0, compaction schedule, and lifecycle. We encode keys so that
-each `(tenant, project, day, shard)` is a segment. This gives us:
-
-- Per-segment parallel compaction (compacting tenant A's Monday doesn't block tenant B's Tuesday)
-- Natural retention (drop old day segments without touching recent data)
-- Per-tenant isolation (one noisy tenant doesn't affect compaction of others)
-- Backpressure scoped to segments, not global
-
-**Implementation**: A `PrefixExtractor` that returns the segment prefix from each key.
-SlateDB handles the rest — routing writes to segments, flushing per-segment L0 SSTs,
-compacting within segments.
-
-### Decision 4: Separate WAL Object Store (RFC-0009)
-
-**Why**: WAL writes go to object storage every 100ms (flush interval). On S3 Standard,
-each PUT has ~50-100ms latency. For high-throughput ingest, this is the bottleneck.
-
-SlateDB supports a separate, faster object store just for WAL. We can use:
-- S3 Express One Zone (~10ms PUT latency, higher cost but tiny data volumes)
-- Local MinIO (sub-ms latency, NVMe-backed)
-- Memory-backed object store for testing
-
-The main data SSTs still go to cheap S3 Standard. WAL is tiny (uncompressed batches)
-and short-lived (compacted away quickly), so the extra cost is negligible.
-
-**For MVP**: Use a single object store (MinIO for local dev, S3 for prod). Optimize later
-if profiling shows WAL latency is the bottleneck.
-
-### Decision 5: Trace Packs — the storage unit is the trace, not the span
-
-**Why**: The #1 query in a trace UI is "show me this entire trace." In ClickHouse, this
-requires scanning multiple tables, filtering by trace_id, and reconstructing the tree.
-In TraceLake, all spans for a trace_id are stored contiguously in a single trace pack.
-Fetching a trace = reading one contiguous block from one file.
-
-A trace pack is a binary file containing:
-```
-[header: segment metadata]
-[trace directory: trace_id → offset (sorted for binary search)]
-[trace 1: spans ordered by start_time]
-[trace 2: spans ordered by start_time]
-...
-[footer: offsets, checksum]
-```
-
-This is the core architectural bet. If traces were always one span, this would be
-pointless. But real traces are trees of 5-50 spans, and fetching the whole tree is the
-dominant query. Trace packs turn an N-read operation into a 1-read operation.
-
-**Rejected**: Span-per-row (ClickHouse approach — fast aggregates, slow trace fetch),
-Span-per-column-family (RocksDB approach — still N reads for trace fetch).
-
-### Decision 6: Separate column store for analytics
-
-**Why**: Trace packs are row-oriented (good for fetch, bad for analytics).
-For "p95 latency by model over 24h," we need columnar storage.
-
-After building trace packs, the compactor also writes a `.columns` file in Arrow/Parquet
-format containing: start_time, end_time, latency_ms, cost_usd, tokens, status, model,
-provider, scores. This gives us predicate pushdown (skip segments outside time range)
-and vectorized execution (scan only the columns we need).
-
-**Rejected**: Using ClickHouse for analytics (adds a whole system to operate),
-Querying trace packs with column extraction (slow — must deserialize full rows).
-
-### Decision 7: Tantivy for full-text search
-
-**Why**: Users search for "traces where the output mentions hallucination" or
-"tool errors containing timeout." This needs an inverted index.
-
-Tantivy is a Rust-native full-text search engine. It's fast, embeddable, and
-segment-based (matches our immutable-segment model). During compaction, we build
-a Tantivy index over input, output, name, and error fields and store it alongside
-the trace segment.
-
-**Rejected**: Elasticsearch (separate system to operate, network overhead, Java),
-Meilisearch (separate system, not embeddable), Custom inverted index (reinventing Tantivy).
-
-**Caveat**: Tantivy expects a local directory. We store index files on object storage
-and cache them locally (via SlateDB's Foyer cache). Cold queries that miss the cache
-will need to fetch index files from S3 — this adds ~100ms latency. Warm queries will
-be <5ms.
-
-### Decision 8: DataFusion for aggregation queries
-
-**Why**: Apache DataFusion is a Rust-native query engine built on Apache Arrow.
-It handles SQL parsing, query planning, and vectorized execution. We register a
-custom `TableProvider` that reads our `.columns` files, and DataFusion handles the rest.
-
-**Rejected**: DuckDB (C++, different ecosystem, not embeddable as a library in the same way),
-Custom aggregation engine (reinventing a query planner for no reason).
-
-**Caveat**: DataFusion is optimized for Parquet files. If our column format is Parquet,
-we get predicate pushdown and column pruning for free. If we need a custom format for
-performance reasons later, we write a custom `TableProvider`.
-
-### Decision 9: Object storage as source of truth
-
-**Why**: S3/GCS provide 11 9s durability, unlimited scale, and $0.023/GB/month pricing.
-No local disk management, no replication, no volume provisioning. Compute can be
-stateless — any node can serve any query from object storage.
-
-This is the turbopuffer architecture: NVMe is cache, S3 is truth. It works because:
-- Object storage GET latency is ~50-100ms (cold) — acceptable if we cache aggressively
-- Object storage throughput is massive — compaction never becomes I/O bound
-- Storage cost is 5-10x cheaper than EBS
-
-**Rejected**: Local disk as truth (requires replication, volume management, backup),
-Memory as truth (expensive, limited capacity, not durable).
-
-### Decision 10: FlatBuffers for serialization
-
-**Why**: FlatBuffers provide zero-copy deserialization (access fields directly from the
-byte buffer without parsing). This matters because trace packs can be large (1-10MB)
-and deserialization latency directly affects trace fetch time.
-
-SlateDB already uses FlatBuffers internally. We use the same ecosystem.
-
-**Rejected**: Protocol Buffers (requires allocation during deserialization),
-JSON (slow, large, no schema enforcement), Bincode (no zero-copy, no schema evolution).
-
-**Note**: We may use `serde_json::Value` for the `attributes` field (arbitrary JSON).
-FlatBuffers is for the fixed-schema span fields. JSON is for the flexible attributes.
-This is the standard pattern — structured fields in the fast path, flexible fields
-stored as opaque blobs.
-
-### Decision 11: Compression — Zstd
-
-**Why**: Zstd provides the best compression ratio at reasonable speed.
-Level 3 gives ~10-15x compression on trace data with <1ms decompression per MB.
-Higher levels give diminishing returns and slower compression during compaction.
-
-**Rejected**: Snappy (3-5x compression, same I/O cost), LZ4 (similar to Snappy),
-Gzip (slow decompression), No compression (storage cost explodes).
-
----
-
-## 2. Storage Layout
-
-Every decision below exists because of the query it serves. If you can't connect
-a storage decision to a query, it shouldn't exist.
+## The system map
 
 ```
-s3://bucket/
-  {tenant}/{project}/
-    segments/
-      day=2026-06-03/shard=000/
-        segment-000001.manifest   # offsets, checksums, span count, schema
-        segment-000001.tracepack  # row store: spans grouped by trace_id
-        segment-000001.columns    # columnar: Arrow/Parquet for analytics
-        segment-000001.text       # Tantivy inverted index
-        segment-000001.paths      # custom-path presence and typed values
-        segment-000001.bloom      # bloom: trace_ids, span_ids, tags
-        segment-000001.stats      # min/max: time, latency, cost, score, paths
+HTTP (axum)
+  ├── ingest, delete, retention, compact
+  ├── trace fetch, search, span aggregate
+  ├── path schema
+  └── table schema, records, record query, record aggregate, evals
+        │
+        ├── tracelake-query ── trace fetch, search, aggregation, record query
+        │        │
+        │        ├── tracelake-ingest ── SlateDB hot store
+        │        └── tracelake-compact ── segment files and manifests
+        │
+        └── tracelake-core ── span and record types, keys, packs, stats, bloom
 ```
 
-### Trace Pack (.tracepack) — Serves: get_trace(), search include_spans
+| Crate | Responsibility |
+|---|---|
+| `tracelake-core` | Data types, key encoding, trace pack, record pack, path grammar and index, segment manifest, bloom filter, CRC |
+| `tracelake-ingest` | SlateDB handle, span and record writes, deletes, tombstones, inspect-ai adapter |
+| `tracelake-compact` | Compaction, trace and record segment writers, Parquet columns, Tantivy text index, path index, schema stores, manifest publication |
+| `tracelake-query` | Trace fetch, search, path filters, span and record aggregation, record queries, hot/cold merge |
+| `tracelake-server` | HTTP routes, auth, limits, object store selection, background compaction |
+| `tracelake-bench` | Synthetic corpus, benchmark phases, oracles, scorecard |
+| `schema-tour` | End-to-end example with two span schemas and two record tables |
 
-Binary file. Spans grouped by trace_id, sorted by start_time within each trace.
-Trace directory at the front for O(log N) trace lookup by ID.
+The server is the only binary that matters at runtime. The library crates are
+usable on their own: the benchmark and the schema tour call them directly.
 
-### Columns (.columns) — Serves: aggregate()
-
-Parquet file. One row per span. Columns: start_time, end_time, latency_ms,
-cost_usd, token counts, status, model, provider, score fields.
-Predicate pushdown on time range, model, status.
-
-### Text (.text) — Serves: search_traces(text_query)
-
-Tantivy index segments. Indexed fields: input, output, name, error.
-Returns trace_ids + relevance scores. Caller then fetches trace packs.
-
-### Bloom (.bloom) — Serves: get_trace(), search_traces(trace_ids)
-
-Bloom filter over all trace_ids, span_ids, tags, user_ids in the segment.
-Used to avoid reading trace packs from S3 when the trace doesn't exist.
-
-### Stats (.stats) — Serves: search_traces(time_range), aggregate()
-
-Min/max values for time, latency, cost, score. Used to skip entire segments
-when the query's filter range doesn't overlap.
-
-### Manifest (.manifest) — Serves: everything (routing)
-
-JSON file. Lists all segment files, their sizes, checksums, time ranges,
-and stats. The query planner reads manifests to decide which segments to query.
-
----
-
-## 3. Data Flow
-
-### Write Path
+## Write path
 
 ```
-SDK sends spans
-    → Ingest API validates + batches
-    → SlateDB put() with key = tenant\0project\0day\0shard\0trace_id\0span_id
-    → SlateDB writes to WAL on object store (every ~100ms)
-    → SlateDB buffers in MemTable
-    → SlateDB flushes to L0 SSTables on object store
-    → ACK to SDK
-
-Note: The SDK gets an ACK when SlateDB confirms durability.
-The trace segment files are built later by the compactor.
-Real-time queries merge MemTable + L0 SSTs (via SlateDB) + compacted segments.
+client
+  → POST /v1/spans
+  → validate tenant, namespace, trace, and span identifiers
+  → one SlateDB WriteBatch: key = v1/t/{tenant}/ns/{namespace}/tr/{trace}/sp/{time}/{span}
+  → observe attributes and update the per-namespace path schema (best effort)
+  → 200 {"written": n}
 ```
 
-### Compaction Path
+The write is one batch. A key encodes the start time as a fixed-width decimal
+segment, so SlateDB's byte order is trace order, then start time, then span id.
+A prefix scan on `trace_prefix` returns one trace in display order.
+
+The hot store is a SlateDB instance. SlateDB owns the WAL, the memtable, L0
+SSTables, and its internal LSM compaction. TraceLake's compactor is separate: it
+reads hot spans and writes trace segments. TraceLake does not rebuild the LSM
+pieces.
+
+Path-schema observation happens after the durable write. If it fails, the span
+write still succeeds and the failure is logged. A schema is metadata, not a
+condition for accepting a span.
+
+A process opened with `TRACELAKE_READ_ONLY=1` uses a SlateDB reader handle. It
+serves reads and rejects ingest, delete, and compaction with 503. It sees data
+the writer has flushed. A write acknowledged by the writer is immediately
+visible to that writer's next read, not necessarily to another process.
+
+## Compaction
+
+Compaction turns hot spans into immutable segments. It runs on an interval
+(`TRACELAKE_COMPACT_INTERVAL_MS`, default 30 s) and on `POST /v1/compact`. Both
+paths share one process-local gate, so one process never runs two passes at
+once.
+
+One pass does this:
+
+1. Read all hot tombstones.
+2. Scan hot spans. Keep only keys above the namespace's manifest watermark and
+   not covered by a tombstone.
+3. Group the survivors by `(tenant, namespace)` and then by `trace_id`.
+4. Split a group at trace boundaries when it reaches `TRACELAKE_COMPACT_MAX_SPANS`.
+5. Write the segment files, then publish the manifest with a generation check.
+6. Delete the hot keys that the segment now holds.
+7. Rewrite any older segment whose bloom filter names a tombstoned id.
+
+A pass publishes at most `TRACELAKE_COMPACT_MAX_SEGMENTS` segments. Work left
+over is picked up by the next pass. A single trace larger than the span limit
+stays in one segment.
+
+Record compaction is a parallel path with the same shape: watermark, one
+segment per table, manifest publish, hot-key delete, tombstone rewrite. It has
+no per-pass segment bound today.
+
+The watermark is the last storage key in the published chunk. It is stored in
+the manifest. A late span whose key falls below the watermark stays in the hot
+store and is served from there. That is a known limit, not a silent loss.
+
+Manifest publication carries a generation and an owner. A publisher must present
+the generation it read. S3 and the in-memory store use a conditional PUT, so a
+stale writer is rejected. A local filesystem does not implement conditional
+update, so the publisher falls back to a plain PUT and one writer per directory
+remains the supported topology.
+
+## Read paths
+
+### Fetch one trace
 
 ```
-SlateDB L0 SSTables exist for a segment
-    → Compactor detects segment has enough L0 SSTs (or age threshold)
-    → Reads all L0 SSTs from SlateDB
-    → Groups spans by trace_id (trace locality sort)
-    → Writes .tracepack (row store, grouped by trace)
-    → Writes .columns (Parquet columnar)
-    → Writes .text (Tantivy index)
-    → Writes .bloom (bloom filter)
-    → Writes .stats (min/max ranges)
-    → Writes .manifest (metadata)
-    → Atomically publishes manifest
-    → Tells SlateDB to drop compacted SSTs (or lets SlateDB's own GC handle it)
+GET /v1/traces/{tenant}/{namespace}/{trace_id}
+  → read manifest
+  → union manifest tombstones and hot tombstones; return 404 if deleted
+  → for each segment: bloom check, then a range read of one trace block
+  → read hot spans for the trace
+  → merge by span_id, hot last
+  → sort by start time, then span_id
 ```
 
-### Read Path
+The bloom filter answers "could this segment hold the trace" without reading
+the pack. A hit costs three range reads: header, directory, and the one block
+that holds the trace. Fetch cost follows trace size, not segment size.
+
+### Search traces
 
 ```
-Query arrives
-    → Query planner analyzes the query
-    → Selects which segments to query (via manifest + stats pruning)
-    → For each relevant segment:
-        → Check bloom → skip if negative
-        → Check stats → skip if time range doesn't overlap
-    → Merge results from:
-        SlateDB hot buffer (MemTable + L0 SSTs)  → most recent data
-        Compacted trace segments                  → historical data
-    → For text queries: query Tantivy index first, get trace_ids, then fetch
-    → For aggregate queries: scan .columns via DataFusion
-    → For trace fetch: read .tracepack at trace_id offset
-    → Return results
+POST /v1/traces/search
+  → prune segments by time bounds and path bounds
+  → if a text query is set: collect matching trace ids from each segment index
+    and from the hot index
+  → if a path filter is set: ask the segment path index for candidate trace ids
+  → read only those traces from the pack, or the whole pack when the index
+    cannot answer
+  → merge hot spans last
+  → apply structural filters to each span
+  → summarize each trace, sort by latest match, truncate to limit
 ```
 
----
+The result is a list of `TraceSummary` objects, not full traces. A caller that
+needs payloads calls the fetch endpoint per trace.
 
-## 4. Key Encoding In SlateDB
+A structural search still reads whole packs for segments it cannot narrow. The
+time filter prunes at the segment level. Status and model filters are applied
+after the pack is decoded. A path index removes most of that cost when the query
+has a path filter, because it returns candidate trace ids. A text index narrows
+which spans survive the filter, but a query with only text still decodes the
+segment pack.
 
-All data in SlateDB is keyed by bytes. We encode spans as:
-
-```
-Primary key (span data):
-  {tenant_id}\x00{project_id}\x00{day}\x00{shard:03}\x00{trace_id}\x00{span_id}\x00
-  Example: "org_abc\x00proj_def\x002026-06-03\x00000\x00trace_123\x00span_456\x00"
-
-Trace index (for prefix scan — all spans in a trace):
-  Same prefix up to trace_id, no span_id suffix.
-  Scan prefix "org_abc\x00proj_def\x002026-06-03\x00000\x00trace_123\x00"
-  → returns all spans for that trace in that day/shard.
-```
-
-Segment prefix (what SlateDB's PrefixExtractor returns):
-```
-  {tenant_id}\x00{project_id}\x00{day}\x00{shard:03}\x00
-  Example: "org_abc\x00proj_def\x002026-06-03\x00000\x00"
-```
-
-This means:
-- Each segment is one (tenant, project, day, shard) combination.
-- Within a segment, spans are sorted by trace_id then span_id.
-- A prefix scan on trace_id returns all spans for that trace.
-- SlateDB's segment-oriented compaction (RFC-0024) handles per-segment lifecycle.
-
----
-
-## 5. Read Path: Merging Hot + Compacted
-
-This is the hardest part architecturally. Queries must see both:
-- **Hot data**: Spans in SlateDB's MemTable and L0 SSTs (not yet compacted)
-- **Compacted data**: Spans in trace segment files (already compacted)
-
-Merge strategy:
+### Aggregate spans
 
 ```
-fn execute_query(query) -> Result {
-    // Step 1: Get candidate trace_ids from compacted segments
-    let compacted_trace_ids = search_compacted_segments(query);
-
-    // Step 2: Get candidate trace_ids from SlateDB hot buffer
-    let hot_spans = scan_slatedb_for_recent_spans(query.time_range);
-    let hot_trace_ids = hot_spans.map(|s| s.trace_id).unique();
-
-    // Step 3: Merge (hot data takes precedence — it's newer)
-    let all_trace_ids = merge_trace_ids(compacted_trace_ids, hot_trace_ids);
-
-    // Step 4: For trace_ids found in compacted segments, read from .tracepack
-    // For trace_ids only in hot buffer, read from SlateDB directly
-    // For trace_ids in both, merge spans (hot spans are newer, compacted spans are older)
-}
+POST /v1/spans/aggregate
+  → unfiltered: read the `.columns` Parquet files and the hot spans as one
+    temporary Parquet batch
+  → filtered: collect matching traces through the path index, build a
+    temporary batch from their spans
+  → register the batches in DataFusion
+  → run grouped count, sum, avg, min, max, p50, p95, p99
+  → exclude tombstones and deduplicate hot/compacted pairs by (trace_id, span_id)
 ```
 
-The key insight: we NEVER rewrite spans that are in SlateDB's hot buffer.
-The compactor only processes SlateDB SSTables, which are already flushed.
-MemTable data is always read directly from SlateDB.
+An unfiltered aggregation reads the fixed columns and does not decode span
+payloads. A filtered aggregation reads spans from the pack to decide trace
+membership, then builds a temporary batch of the same fixed columns. The
+columns include identifiers, time, latency, cost, tokens, status, model,
+provider, error, and any declared materialized attribute path.
 
----
+### Query records
 
-## 6. SlateDB Integration
+```
+POST /v1/tables/{tenant}/{namespace}/{table}/query
+  → load and validate the schema
+  → validate filter fields and projection fields
+  → for each segment: prune by per-field bounds, then decode the pack
+  → read hot records
+  → merge by primary key, hot last
+  → sort by primary key, truncate to limit
+```
 
-### We use (don't rebuild):
+A record pack stores its own field descriptors, so a segment written before a
+schema change still decodes. Fields the current schema dropped are skipped.
+Fields the pack predates read as absent or take their declared default.
 
-| SlateDB Feature | How We Use It |
-|----------------|---------------|
-| `put()` / `put_with_options()` | Write spans as KV pairs |
-| `scan()` / `scan_prefix()` | Read all spans for a trace_id prefix |
-| `get()` | Point lookup for bloom filter checks |
-| WAL on object store | Durability for ingest |
-| MemTable | Hot buffer for recent spans |
-| L0 SSTables | Intermediate storage before our compaction |
-| Segmented compaction (RFC-0024) | Per (tenant, project, day, shard) lifecycle |
-| Bloom filters | Skip GETs for non-existent traces |
-| Foyer cache (memory + disk) | Cache hot segment data |
-| Zstd compression | Reduce S3 storage and GET costs |
-| Separate WAL store (RFC-0009) | Faster WAL for high-throughput ingest |
-| `PrefixExtractor` | Route keys to segments |
-| Delete / tombstones | GDPR deletion support |
+## Why the design looks like this
 
-### We build on top (SlateDB doesn't do this):
+**Remote object storage is the source of truth.** Durability, replication, and
+capacity come from S3 or GCS. Compute holds a disposable cache, and a node can
+disappear without losing data. With the local store, the data directory plays
+that role and the same durability rules apply to the volume.
 
-| Component | Why SlateDB Doesn't Do It |
-|-----------|--------------------------|
-| Trace pack format | SlateDB stores KV pairs, not grouped trace structures |
-| Column store | SlateDB is row-oriented (LSM), not columnar |
-| Text index | SlateDB has no inverted index |
-| Aggregation engine | SlateDB has no query planner or SQL |
-| Trace query planner | SlateDB doesn't understand trace shape |
+**SlateDB is the hot layer, not the database.** SlateDB supplies a WAL, a
+memtable, L0 SSTables, and a compaction engine. It does not know what a trace
+is. TraceLake supplies the key order, the trace pack, the column files, and the
+query planner.
 
----
+**The trace is the storage unit.** Spans for one trace are contiguous in a
+pack, with a directory at the front. This makes the dominant query a small
+number of range reads. The cost is that a pack is not sorted for analytics; the
+separate `.columns` file solves that.
 
-## 7. External Dependencies
+**Each query shape gets its own file.** A trace pack serves fetch. Parquet
+columns serve aggregation. A Tantivy index serves text. A path index serves
+custom-field filters. Bloom filters and stats serve pruning. No single file
+format is asked to do all five jobs.
 
-Keep this list minimal. Every dependency is a maintenance burden.
+**The hot and cold paths merge at read time.** Recent writes stay in SlateDB
+until compaction. Queries read both sources and deduplicate by span id or
+primary key. Hot wins, then newer segments. There is no separate freshness
+service and no wait for compaction.
 
-| Crate | Purpose | Required? |
-|-------|---------|-----------|
-| `slatedb` | WAL, SSTables, compaction, caching, bloom | Yes |
-| `tantivy` | Full-text search | Yes |
-| `datafusion` | Aggregation query engine | Yes |
-| `arrow` | In-memory columnar format | Yes |
-| `parquet` | Columnar storage format | Yes |
-| `object_store` | S3/GCS abstraction (re-exported by SlateDB) | Yes |
-| `flatbuffers` | Zero-copy serialization | Yes |
-| `serde` / `serde_json` | JSON attributes | Yes |
-| `axum` | HTTP server | Yes |
-| `tonic` | gRPC server | Yes |
-| `tokio` | Async runtime | Yes |
-| `thiserror` | Error types | Yes |
-| `tracing` | Structured logging | Yes |
-| `criterion` | Benchmarking | Dev only |
+**JSON for payloads, fixed columns for decisions.** Prompts and tool outputs
+are semi-structured and often large. They stay as JSON in the pack and in the
+text index. Anything a query filters, groups, or sorts on is lifted into a fixed
+column or a typed path entry.
 
-No other dependencies without justification.
+## What it does not do
+
+- No SQL surface. Queries are typed structs and JSON.
+- No vector or embedding index.
+- No multi-region replication.
+- No user accounts or attribute-based access control. Tenant tokens with read
+  and write roles are optional.
+- No OTLP or client SDK. Clients speak the JSON API.
+- No cross-process writer coordination on a local filesystem.
+- No automatic tiering to cheaper storage. The tier is recorded on the segment;
+  moving the files is an operator task.
+
+## Failure modes
+
+| Failure | Effect |
+|---|---|
+| Compaction crashes after writing files, before manifest publish | Orphan files. No reader sees the segment. The next pass writes a new segment. |
+| Compaction crashes after manifest publish, before hot-key delete | Both copies exist. The watermark skips the hot keys on the next pass; reads deduplicate. |
+| Two writers publish one namespace | The conditional PUT rejects the stale generation on S3 and in-memory stores. On a local filesystem, the last writer wins; do not run two writers. |
+| Hot store is lost | Published segments remain readable. Spans that were only in the hot store are lost. |
+| Segment file is corrupted | The pack CRC, block CRC, or container CRC rejects it. The query returns an error; it does not return partial rows. |
+| Late span below the watermark | It stays in the hot store and remains readable there. It is not copied into a segment. |
+
+## Where to read next
+
+- [Storage layer](storage.md): keys, files, formats, and compatibility.
+- [Internals](internals.md): algorithms, invariants, and verification tiers.
+- [HTTP API](api.md): every endpoint and status code.
+- [Benchmarks](benchmarks.md): measured numbers and the harness that produced them.
+- [Release](release.md): versioning, operations, security posture, and the
+  release checklist.

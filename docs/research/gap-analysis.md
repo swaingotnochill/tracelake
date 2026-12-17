@@ -40,7 +40,7 @@ schema.
 
 Trace fetch is range-based as of the performance review: a lookup reads the
 header, the directory, and one trace block, so its cost follows trace size
-rather than segment size. See [performance.md](../performance.md).
+rather than segment size. See [benchmarks.md](../benchmarks.md#2026-10-31-range-read-fix).
 
 ## Gaps that matter for alpha
 

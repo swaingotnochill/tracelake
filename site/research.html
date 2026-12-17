@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Research notes - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a class="active" href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="research-notes">Research notes</h1>
+<p>These documents are dated decision records and assessments. They are kept for the reasoning, not as current behavior. The current reference is <a href="architecture.html">../architecture.md</a>, <a href="storage.html">../storage.md</a>, and <a href="internals.html">../internals.md</a>.</p>
+<table><thead><tr><th>Document</th><th>Date</th><th>Status</th></tr></thead><tbody><tr><td><a href="adr.html">adr-custom-schemas.md</a></td><td>2026-10-31</td><td>Accepted. The type-change rule was later relaxed; the implementation migrates segments.</td></tr><tr><td><a href="grounding.html">adr-custom-schemas-grounding.md</a></td><td>2026-10-31</td><td>Supporting grounding for the custom-schemas decision</td></tr><tr><td><a href="adr-path-schema.html">adr-path-schema.md</a></td><td>2026-11-15</td><td>Accepted. Phases 1 through 7 landed; the <code>.traces</code> file named in the model was not built, and the trace view is computed at query time.</td></tr><tr><td><a href="gap-analysis.html">gap-analysis.md</a></td><td>2026-10-31</td><td>Snapshot. Several gaps have since closed: auth, limits, deletes, background compaction, and fenced manifests.</td></tr><tr><td><a href="fv-brief.html">formal-verification-brief.md</a></td><td>2026-10-31</td><td>Tool selection</td></tr><tr><td><a href="rocq.html">rocq-of-rust-assessment.md</a></td><td>2026-10-31</td><td>Rejected alternative</td></tr><tr><td><a href="fv-report.html">fv-implementation-report.md</a></td><td>2026-10-31</td><td>First results</td></tr></tbody></table>
+<p>When a note disagrees with the code, the code and the current reference win.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

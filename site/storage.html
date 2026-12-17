@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Storage layer - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a class="active" href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="storage-layer">Storage layer</h1>
+<p>This is the reference for what TraceLake writes, where it writes it, and how a reader interprets it. The short version: the hot store is a SlateDB key-value space; published data is an immutable segment with one trace or record pack plus its sidecar files; a JSON manifest routes every query.</p>
+<h2 id="key-families">Key families</h2>
+<p>All hot keys are UTF-8 and slash-separated. A tenant, namespace, table, trace, span, or record id may not be empty, contain <code>/</code> or <code>\</code>, be <code>.</code> or <code>..</code>, contain a control character, or exceed 1024 bytes.</p>
+<table><thead><tr><th>Key</th><th>Format</th></tr></thead><tbody><tr><td>Span</td><td><code>v1/t/{tenant}/ns/{namespace}/tr/{trace_id}/sp/{start_ns:020}/{span_id}</code></td></tr><tr><td>Record</td><td><code>v1/r/t/{tenant}/ns/{namespace}/tb/{table}/r/{record_id}</code></td></tr><tr><td>Trace tombstone</td><td><code>v1/d/t/{tenant}/ns/{namespace}/tr/{trace_id}</code></td></tr><tr><td>Record tombstone</td><td><code>v1/d/t/{tenant}/ns/{namespace}/tb/{table}/r/{record_id}</code></td></tr></tbody></table>
+<p>The span timestamp is a zero-padded 20-digit decimal of non-negative nanoseconds. Lexicographic byte order on that segment equals numeric order, so SlateDB returns a trace in display order without a sort. Negative start times are rejected.</p>
+<p>Span and record keys have disjoint roots (<code>v1/t/</code> and <code>v1/r/</code>). A span scan cannot deserialize a record value, and the reverse is also true. Tombstones live under <code>v1/d/</code> so they never collide with either.</p>
+<p>A tombstone value is the deletion time as an <code>i64</code> count of nanoseconds since the Unix epoch, little-endian. The value is 8 bytes.</p>
+<h2 id="hot-store">Hot store</h2>
+<p>The hot store is one SlateDB instance at <code>hot</code> inside the selected store root. SlateDB owns the WAL, memtable, L0 SSTables, and its internal LSM compaction. TraceLake's compactor is a separate process that reads hot spans and writes trace segments; it does not replace SlateDB's compaction.</p>
+<table><thead><tr><th>Store</th><th>Hot path</th><th>Segment path</th></tr></thead><tbody><tr><td>Local (<code>TRACELAKE_DATA_DIR</code>, default <code>./tracelake-data</code>)</td><td><code>hot</code></td><td><code>segments</code></td></tr><tr><td>S3 or GCS with <code>TRACELAKE_PREFIX</code> (default <code>tracelake</code>)</td><td><code>tracelake/hot</code></td><td><code>tracelake/segments</code></td></tr></tbody></table>
+<p>An empty prefix keeps both paths flat. One writer owns the hot store. A read-only server opens a SlateDB reader at the same path.</p>
+<p>Hot values are JSON: one serialized <code>Span</code> or one serialized <code>Record</code> per key. The pack formats begin only at compaction.</p>
+<h2 id="object-layout">Object layout</h2>
+<pre><code>{segment_path}/{tenant}/{namespace}/
+  manifest.json
+  spans/schema.json
+  segment-000001.tracepack
+  segment-000001.bloom
+  segment-000001.stats
+  segment-000001.text
+  segment-000001.columns
+  segment-000001.paths
+  segment-000001.pathdir
+
+{segment_path}/{tenant}/{namespace}/tables/{table}/
+  schema.json
+  manifest.json
+  segment-000001.recordpack
+  segment-000001.bloom
+  segment-000001.stats
+  segment-000001.columns</code></pre>
+<p><code>spans/schema.json</code> is the inferred path schema. It sits beside the collection it describes, not beside the segment. A table has one <code>schema.json</code> and one <code>manifest.json</code> under its own directory.</p>
+<p>Every published segment is immutable. A rewrite produces a new segment id and deletes the old files only after the new manifest is published.</p>
+<h2 id="manifest">Manifest</h2>
+<p><code>manifest.json</code> is a <code>SegmentManifest</code>:</p>
+<pre><code class="language-json">{
+  "version": 1,
+  "tenant_id": "acme",
+  "namespace": "prod",
+  "generation": 7,
+  "owner": "tracelake-12345-1712345678901",
+  "watermark": "v1/t/acme/ns/prod/tr/trace-9/sp/00000001700000000000/span-z",
+  "deleted": [{"id": "trace-4", "deleted_at_ns": 1700000000000000000}],
+  "segments": [
+    {
+      "segment_id": "segment-000001",
+      "trace_count": 100,
+      "span_count": 2000,
+      "tier": "hot",
+      "files": [
+        {"kind": "trace_pack", "path": "...", "size_bytes": 1234, "crc32": 305419896}
+      ],
+      "stats": {"trace_count": 100, "span_count": 2000}
+    }
+  ]
+}</code></pre>
+<p>A table manifest sets the top-level <code>"table"</code>, and each of its segment entries carries a <code>record_stats</code> object. A trace manifest omits both.</p>
+<p>The generation is a fencing token. A publisher must present the generation it read; a successful publish increments it. S3 and the in-memory store use a conditional PUT. A local filesystem falls back to a plain PUT, so concurrent writers on one directory are unsupported.</p>
+<p>The owner identifies the compactor process. The watermark is the last hot key included in a published segment. Compaction only reads keys above it.</p>
+<p><code>deleted</code> holds ids that must stay hidden from older segments and from any hot copy that can reappear. After a rewrite, a tombstone is retained only while a hot copy of the id still exists. The <code>apply_tombstones</code> method only adds or refreshes an entry; <code>rewrite_segments</code> drops the entries that no longer mask a hot copy.</p>
+<h2 id="trace-pack">Trace pack</h2>
+<p>File extension <code>.tracepack</code>. The current format is version 3; version 2 packs remain readable.</p>
+<pre><code>[magic: "TRCPAK03" (8 bytes)]
+[trace_count: u32]
+[span_count: u64]
+[directory_offset: u64]
+[flags: u8]                       # version 3 only; bit 0 = framed blocks
+[trace blocks]
+[entry offsets: u64 x trace_count]
+[directory entries]
+[footer: crc32 u32 over every preceding byte]</code></pre>
+<p>A version 2 header stops after <code>directory_offset</code> and its blocks are raw span JSON.</p>
+<p>A version 3 trace block is:</p>
+<pre><code>[codec: u8]                       # 0 = raw, 1 = Zstd
+[raw length: u32]                 # only for Zstd
+[payload]</code></pre>
+<p>A block is compressed with Zstd level 3 only when that makes it smaller and the raw block is at least 256 bytes. A decompressed block is capped at 1 GiB.</p>
+<p>A directory entry is:</p>
+<pre><code>[trace_id length: u16]
+[trace_id bytes]
+[span count: u32]
+[block offset: u64]
+[block length: u64]
+[block crc32: u32]</code></pre>
+<p>The block CRC covers the codec byte and the stored payload, so corruption is detected before decompression. The footer CRC covers the whole pack.</p>
+<p>A raw block holds length-prefixed span JSON: <code>u32 length</code> then the bytes, for each span. Spans are already in start-time order.</p>
+<p>A fetch issues one HEAD for the object size and reads three ranges: the header, the directory (from <code>directory_offset</code> to end of object), and the one block. The block CRC is verified after the range read.</p>
+<h2 id="record-pack">Record pack</h2>
+<p>File extension <code>.recordpack</code>. Format marker <code>TRCREC01</code>, version 1.</p>
+<pre><code>[magic: "TRCREC01"]
+[field count: u16]
+[field descriptors]               # name length u16, name, type tag u8
+[record count: u32]
+[directory offset: u64]
+[record blocks]
+[entry offsets: u64 x record_count]
+[directory entries]               # id length u16, id, block offset u64, block length u64
+[footer: crc32 u32]</code></pre>
+<p>A record block is a presence bitmap over the pack's own fields, followed by the present values in field order:</p>
+<table><thead><tr><th>Field type</th><th>Encoding</th></tr></thead><tbody><tr><td><code>string</code></td><td><code>u32</code> byte length, then UTF-8</td></tr><tr><td><code>i64</code></td><td>8 bytes, little-endian</td></tr><tr><td><code>f64</code></td><td>8 bytes, IEEE 754 bits, little-endian</td></tr><tr><td><code>bool</code></td><td>1 byte</td></tr><tr><td><code>json</code></td><td><code>u32</code> byte length, then JSON</td></tr><tr><td><code>timestamp</code></td><td>8 bytes, nanoseconds since the Unix epoch, little-endian</td></tr></tbody></table>
+<p>The pack describes itself. A reader maps fields by name, skips fields the current schema dropped, and fills declared defaults for fields the pack predates. A field whose stored type differs from the declared type is reported only when that field is read.</p>
+<h2 id="parquet-columns">Parquet columns</h2>
+<p>File extension <code>.columns</code>. One row per span or record, written with the Parquet writer's default properties (uncompressed).</p>
+<p>Span columns:</p>
+<pre><code>trace_id, span_id, span_type, name, status, model, provider,
+start_time_ns, end_time_ns, latency_ms, cost_usd, tokens_total, error</code></pre>
+<p>A declared <code>attributes.*</code> path with <code>materialize: true</code> is appended as one nullable column with its declared Arrow type. Array paths and <code>json</code> paths are not materialized.</p>
+<p>Record columns are every declared field except <code>json</code>, which has no fixed Arrow type and stays in the record pack.</p>
+<p>Aggregation reads these files through DataFusion. Hot spans or records are written to a temporary Parquet batch and unioned with the segment files, so a query sees both sources.</p>
+<h2 id="text-index">Text index</h2>
+<p>File extension <code>.text</code>. The container format is:</p>
+<pre><code>[magic: "TRCTEXT1"]
+[file count: u32]
+[for each file: name length u16, name, byte length u32, bytes]
+[footer: crc32 u32]</code></pre>
+<p>The files are a complete Tantivy index. <code>.lock</code> files are skipped. A reader unpacks the container into a temporary directory, opens the index, runs the query, and drops the directory. Container names must be relative and free of <code>..</code>, so a crafted object cannot write outside that directory.</p>
+<p>The index schema:</p>
+<table><thead><tr><th>Field</th><th>Tantivy type</th></tr></thead><tbody><tr><td><code>trace_id</code></td><td>string, stored</td></tr><tr><td><code>span_id</code></td><td>string, stored</td></tr><tr><td><code>name</code></td><td>text</td></tr><tr><td><code>input</code></td><td>text</td></tr><tr><td><code>output</code></td><td>text</td></tr><tr><td><code>error</code></td><td>text</td></tr><tr><td><code>attributes</code></td><td>JSON, text</td></tr></tbody></table>
+<p><code>input</code> and <code>output</code> are flattened to their string leaves. <code>name</code>, <code>input</code>, <code>output</code>, and <code>error</code> are clipped at 256 KiB (<code>MAX_INDEXED_TEXT_BYTES</code>). A prompt larger than that stays searchable in its first 256 KiB. Attribute JSON is indexed as written; the declared <code>max_indexed_bytes</code> budget is not enforced by the current indexer.</p>
+<p>A namespace with a path schema indexes only attribute paths declared <code>full_text_search: true</code>. A namespace without a path schema indexes every attribute. The segment's <code>stats.text_paths</code> records which regime produced it.</p>
+<h2 id="path-index">Path index</h2>
+<p>File extension <code>.paths</code>, with a sidecar <code>.pathdir</code>.</p>
+<pre><code>[magic: "TLPATH01"]
+[version: u32]
+[truncated: u8]
+[doc_count: u32]
+[trace_count: u32]
+[path_count: u32]
+[trace dictionary: length-prefixed strings]
+[document map: u32 trace index per document]
+[path entries]
+[footer: crc32 u32]</code></pre>
+<p>A document is a span position in the segment. A path entry is:</p>
+<pre><code>[path string]
+[type string]
+[column]</code></pre>
+<p>A scalar column stores <code>(document id, value)</code> pairs. A string longer than 64 KiB keeps presence only and is not stored as a scalar value. A <code>json</code>, array, or mixed path also stores presence only, so it can prove a value exists but cannot answer a typed comparison. The declared <code>max_indexed_bytes</code> budget is recorded in the schema but is not applied by the current index builder.</p>
+<p>The <code>.pathdir</code> sidecar records the byte range of every path entry and of the trace dictionary and document map. A single span-scoped predicate can range-read one path entry plus the mapping instead of decoding the whole index.</p>
+<p>Limits:</p>
+<ul><li>At most 512 paths per segment. Beyond that the index is marked <code>truncated</code>.</li><li>At most 10,000 values per path.</li><li>A decoder refuses more than 4,096 paths.</li></ul>
+<p>The manifest carries per-path min and max bounds and two flags: <code>paths_indexed</code> and <code>paths_truncated</code>. A segment with no complete index never prunes on a missing path. A truncated index still prunes on the bounds of paths it did index.</p>
+<h2 id="bloom-filter">Bloom filter</h2>
+<p>File extension <code>.bloom</code>:</p>
+<pre><code>[num_bits: u64]
+[num_hashes: u32]
+[bit words: u64, little-endian]</code></pre>
+<p>The target false-positive rate is 0.01. A trace segment's filter covers every trace id, span id, and tag. A record segment's filter covers record ids. A negative answer is definitive; a positive answer costs a pack read.</p>
+<h2 id="stats">Stats</h2>
+<p>File extension <code>.stats</code>. JSON, no magic and no checksum of its own; the manifest embeds the same <code>SegmentStats</code> or <code>RecordStats</code> value.</p>
+<p>A trace segment records counts and min/max for start time, end time, latency, cost, and score, plus per-path bounds.</p>
+<p>A record segment records, per field:</p>
+<ul><li>The type the bounds were computed from.</li><li><code>i64</code>, <code>f64</code>, or string min and max.</li><li>Up to 64 distinct string values for low-cardinality fields.</li></ul>
+<p>A query never compares bounds across a type. A field without bounds never prunes.</p>
+<h2 id="schema-objects">Schema objects</h2>
+<p>A table schema is <code>TableSchema</code> JSON: version, table, primary key, and fields. A field has a name, type, required flag, and optional default. The registry assigns the version.</p>
+<p>A path schema is <code>NamespaceSchema</code> JSON: version, tenant, namespace, collection, a map of path entries, and a truncated flag. Each entry carries its type, index flags, epoch, observation count, conflict count, and optional rollup.</p>
+<h2 id="storage-tiers">Storage tiers</h2>
+<p>Each segment records a tier: <code>hot</code>, <code>warm</code>, or <code>cold</code>. The default is <code>hot</code>; <code>TRACELAKE_SEGMENT_TIER</code> sets the tier on new segments. The tier does not move files. It controls the local pack cache.</p>
+<p>With <code>TRACELAKE_PACK_CACHE</code> set, a reader caches hot and warm trace blocks on local disk under a key derived from the pack path and trace id. Cold segments always read object storage. The cache is disposable: a lost entry costs one refetch.</p>
+<h2 id="compatibility">Compatibility</h2>
+<table><thead><tr><th>Format</th><th>Current</th><th>Older data</th></tr></thead><tbody><tr><td>Trace pack</td><td>v3 (<code>TRCPAK03</code>)</td><td>v2 (<code>TRCPAK02</code>) decodes</td></tr><tr><td>Record pack</td><td>v1 (<code>TRCREC01</code>)</td><td>No older version</td></tr><tr><td>Path index</td><td>v1 (<code>TLPATH01</code>)</td><td>No older version</td></tr><tr><td>Path directory</td><td>v1 (<code>TLPATHD1</code>)</td><td>Optional; absent means decode the whole index</td></tr><tr><td>Manifest</td><td>version 1</td><td>Older manifests default missing fields</td></tr><tr><td>Parquet columns</td><td>Schema by name</td><td>A missing materialized column reads as null</td></tr></tbody></table>
+<p>Forward compatibility is not promised. An older binary that meets a newer file kind in a manifest can fail to deserialize the manifest. Pin one binary version to one data directory, or test the upgrade before switching.</p>
+<h2 id="sizing-notes">Sizing notes</h2>
+<ul><li>A trace pack holds one block per trace. Its size is dominated by the input and output payloads. A 100,000-span segment with 1 KiB per payload field is hundreds of megabytes before compression; Zstd helps when text repeats.</li><li>Parquet columns are uncompressed by default. They are the first place to look if storage cost matters more than scan speed.</li><li>The text index is built per segment. Index size tracks the indexed text, not the number of spans alone. The 256 KiB clip bounds each fixed text field; attribute JSON is not clipped.</li><li>The manifest grows with the number of segments and with live tombstones. A segment rewrite replaces an entry; it does not append a second one.</li><li>The local pack cache is one file per trace block. It has no eviction today; point it at a disposable directory and clear it when disk pressure matters.</li></ul>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

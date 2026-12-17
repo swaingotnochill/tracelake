@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Internals - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a class="active" href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="internals">Internals</h1>
+<p>This is the working guide to the code: where each behavior lives, which invariants hold, and how the pieces are verified. It is not a file-by-file summary. It follows the decisions a maintainer has to make.</p>
+<h2 id="module-map">Module map</h2>
+<table><thead><tr><th>File</th><th>Owns</th></tr></thead><tbody><tr><td><code>tracelake-core/src/span.rs</code></td><td><code>Span</code>, <code>Trace</code>, <code>SpanType</code>, <code>SpanStatus</code>, <code>TokenUsage</code>, <code>EvalScore</code></td></tr><tr><td><code>tracelake-core/src/key.rs</code></td><td>Span, record, and tombstone keys; identifier validation; timestamp codec</td></tr><tr><td><code>tracelake-core/src/trace_pack.rs</code></td><td>Trace pack encode, decode, block framing, directory lookup</td></tr><tr><td><code>tracelake-core/src/record_pack.rs</code></td><td>Record pack encode, decode, field descriptors, projection</td></tr><tr><td><code>tracelake-core/src/segment.rs</code></td><td>Manifest, segment entry, file kinds, stats, tombstones</td></tr><tr><td><code>tracelake-core/src/bloom.rs</code></td><td>Bloom filter and its decode bounds</td></tr><tr><td><code>tracelake-core/src/schema.rs</code></td><td><code>TableSchema</code>, <code>FieldType</code>, record validation, defaults, evolution, coercion</td></tr><tr><td><code>tracelake-core/src/path_schema.rs</code></td><td>Path grammar, type inference, namespace schema, declarations, rollups</td></tr><tr><td><code>tracelake-core/src/path_index.rs</code></td><td>Per-segment path presence and typed values, path directory</td></tr><tr><td><code>tracelake-ingest/src/db.rs</code></td><td>SlateDB handle, span and record writes, deletes, tombstones, scans</td></tr><tr><td><code>tracelake-ingest/src/ingest.rs</code></td><td>Ingest errors and validation boundary</td></tr><tr><td><code>tracelake-ingest/src/inspect_ai.rs</code></td><td>inspect-ai log to <code>inspect_ai_samples</code> rows</td></tr><tr><td><code>tracelake-compact/src/compactor.rs</code></td><td>Trace compaction, grouping, splitting, segment writes, rewrite</td></tr><tr><td><code>tracelake-compact/src/record_compactor.rs</code></td><td>Record compaction, migration, rewrite</td></tr><tr><td><code>tracelake-compact/src/manifest_writer.rs</code></td><td>Manifest read, generation fence, conditional publish</td></tr><tr><td><code>tracelake-compact/src/column_writer.rs</code></td><td>Span and record Arrow batches and Parquet</td></tr><tr><td><code>tracelake-compact/src/text_indexer.rs</code></td><td>Tantivy index build, container, search</td></tr><tr><td><code>tracelake-compact/src/path_schema_store.rs</code></td><td>Per-namespace path schema objects</td></tr><tr><td><code>tracelake-compact/src/path_schema_catalog.rs</code></td><td>Observe, merge, cache, and declare path schemas</td></tr><tr><td><code>tracelake-compact/src/schema_store.rs</code></td><td>Table schema registry and evolution</td></tr><tr><td><code>tracelake-compact/src/trace_pack_writer.rs</code></td><td>Range-read fetch and tiered pack cache</td></tr><tr><td><code>tracelake-query/src/trace_fetch.rs</code></td><td><code>get_trace</code>, bloom checks, hot/cold merge</td></tr><tr><td><code>tracelake-query/src/search.rs</code></td><td><code>search_traces</code>, segment pruning, hot text index</td></tr><tr><td><code>tracelake-query/src/path_filter.rs</code></td><td>Predicate tree, scopes, trace view, projection</td></tr><tr><td><code>tracelake-query/src/aggregate.rs</code></td><td>Span and record aggregation through DataFusion</td></tr><tr><td><code>tracelake-query/src/record_query.rs</code></td><td>Record filters, pruning, projection, point lookup</td></tr><tr><td><code>tracelake-query/src/merge.rs</code></td><td>Span merge and precedence</td></tr><tr><td><code>tracelake-server/src/lib.rs</code></td><td>Router, auth middleware, app state, compaction gate</td></tr><tr><td><code>tracelake-server/src/limits.rs</code></td><td>Per-tenant timeout, concurrency, rate</td></tr><tr><td><code>tracelake-server/src/store.rs</code></td><td>Local, S3, and GCS store selection</td></tr><tr><td><code>tracelake-server/src/*_handler.rs</code></td><td>Request parsing and status mapping</td></tr></tbody></table>
+<h2 id="invariants">Invariants</h2>
+<p>These are the rules the code relies on. A change that breaks one is a bug even if every test still passes.</p>
+<ol><li>A span key sorts by tenant, namespace, trace id, start time, then span id.</li><li>Every span in a trace block belongs to that block's trace. The pack directory is sorted by trace id.</li><li>A segment is immutable after its manifest entry is published.</li><li>On a store with conditional PUT, a manifest generation only moves forward and a stale publisher is rejected. A local filesystem has no fence.</li><li>A query never returns a span from a deleted trace. Tombstones from the manifest and the hot store are unioned before any read.</li><li>On a duplicate <code>span_id</code>, the hot copy wins, then the newer segment.</li><li>A pruned segment cannot contain a matching row. This holds for time bounds, record field bounds, and path bounds.</li><li>A bloom negative is definitive. A bloom positive is only a candidate.</li><li>A record is identified by its primary-key value. There is no second id.</li><li>A pack written under an older table schema stays readable after the schema evolves.</li><li>The hot store keeps the newest copy of every record until compaction deletes it. Record pruning assumes this.</li><li>The compactor deletes a hot key only after the manifest that names its segment is published.</li></ol>
+<h2 id="algorithms">Algorithms</h2>
+<h3 id="key-encoding">Key encoding</h3>
+<p><code>encode_span_key</code> writes the timestamp as exactly 20 ASCII digits. The largest non-negative <code>i64</code> has 19 digits, so every value fits and byte order equals numeric order. <code>decode_timestamp</code> refuses anything that is not 20 digits or does not fit in <code>i64</code>. Kani proves the codec round-trips and orders every non-negative <code>i64</code>.</p>
+<p>Identifiers are validated before they enter a key or an object path. <code>validate_path_segment</code> rejects <code>/</code>, <code>\</code>, <code>.</code>, <code>..</code>, control characters, empty values, and values over 1024 bytes.</p>
+<h3 id="grouping">Grouping</h3>
+<p><code>group_spans</code> walks spans in key order once. A change of tenant, namespace, or trace id starts a new group or trace. It does not sort and it does not hash, so its cost is linear and its output order is the key order. A property test pins the partition law: every span appears exactly once and groups keep first-seen order.</p>
+<h3 id="compaction-watermark">Compaction watermark</h3>
+<p>Each namespace manifest stores the last key it published. <code>collect_pending</code> keeps only keys strictly above it. After a successful publish, the compactor deletes those hot keys. A crash between publish and delete leaves duplicates that the watermark skips on the next pass.</p>
+<p>A late key below the watermark stays hot. It is readable, but it is not copied into a segment. There is no automatic fix today. The options are to stop writing a trace after its compaction window, or to change the watermark policy in a future release.</p>
+<h3 id="manifest-fence">Manifest fence</h3>
+<p><code>publish_manifest</code> reads the current object, compares the caller's generation with the stored one, increments, and writes with <code>PutMode::Update</code> (or <code>PutMode::Create</code> for the first publish). A precondition failure becomes <code>ManifestConflict</code>. Local filesystems return <code>NotImplemented</code> for conditional updates, so the function falls back to a plain PUT. That is why one writer per local directory is the supported topology.</p>
+<h3 id="fetch">Fetch</h3>
+<p><code>get_trace</code> reads the manifest, unions tombstones, checks each segment's bloom, and calls <code>read_trace_tiered</code>. That function reads the header, then the directory, finds the entry by binary search, and reads only the block. The block CRC is checked before decompression. The hot spans are read last and merged by <code>span_id</code>.</p>
+<h3 id="bloom-filters">Bloom filters</h3>
+<p>The filter uses double hashing: two base hashes produce <code>k</code> positions. The bit position function is shared by insert and contains, so a false negative is structurally impossible. The decoder validates the bit count against the stored word count before allocating. A property test bounds the observed false-positive rate below 5% at the 1% target.</p>
+<h3 id="stats-pruning">Stats pruning</h3>
+<p>A trace segment prunes on time bounds only. Status and model are applied after the pack is decoded. A path predicate prunes on per-path min and max before the pack is read. A record segment prunes on per-field bounds and on up to 64 distinct string values.</p>
+<p>The pruning law is one-directional: if a segment is pruned, no row in it can match. A missing bound never prunes. A path bound is never compared across types: if the segment's path type cannot hold the predicate value, the segment prunes; a <code>json</code> or array path never prunes.</p>
+<h3 id="path-filters">Path filters</h3>
+<p>A predicate has a scope, a path, an operator, and a value. Scopes:</p>
+<table><thead><tr><th>Scope</th><th>Meaning</th></tr></thead><tbody><tr><td><code>span</code></td><td>The span itself. In trace search it behaves like <code>any</code>.</td></tr><tr><td><code>root</code></td><td>The trace's root span</td></tr><tr><td><code>any</code></td><td>At least one span matches</td></tr><tr><td><code>all</code></td><td>Every span matches</td></tr><tr><td><code>trace</code></td><td>A field on the derived trace view</td></tr></tbody></table>
+<p>The evaluation order is deliberate:</p>
+<ol><li>Validate the tree once, before any read.</li><li>Ask the manifest bounds whether the segment can match.</li><li>If the filter is one span-scoped predicate, range-read its <code>.pathdir</code> entry and answer from that entry.</li><li>Otherwise decode the whole <code>.paths</code> object and intersect or union document sets.</li><li>If the index cannot answer (<code>root</code>, <code>all</code>, <code>trace</code>, negation, <code>contains_*</code>, text, or a truncated index), read the pack and test exact spans.</li><li>Merge hot spans last, then test the full trace.</li></ol>
+<p>The trace view is computed from spans at query time. It exposes <code>trace_id</code>, <code>span_count</code>, <code>status</code>, <code>error</code>, <code>error_count</code>, <code>has_error</code>, <code>models</code>, <code>span_types</code>, <code>tool_calls</code>, <code>total_cost</code>, <code>total_tokens</code>, <code>duration_ms</code>, <code>max_latency_ms</code>, <code>max_score</code>, <code>min_score</code>, and <code>attributes</code> from the root span. A declared <code>trace.*</code> rollup adds a computed field.</p>
+<h3 id="text-search">Text search</h3>
+<p>A segment <code>.text</code> file is a Tantivy index over <code>name</code>, <code>input</code>, <code>output</code>, <code>error</code>, and attribute JSON. Search returns trace ids, not a ranked document list, because one trace can match on several spans. The caller uses those ids to keep only matching spans. A query with text but no path filter still decodes the segment pack; only a path filter narrows the trace reads.</p>
+<p>Hot text search keeps one base index per tenant and namespace. A write bumps a version counter. A new span builds a small delta index; an updated or removed span forces a full rebuild. The cache allows 8 deltas or 10,000 delta spans before a rebuild, and holds at most 32 namespaces.</p>
+<p>A single-token <code>attributes.*</code> text predicate can use the segment JSON index when the path was declared <code>full_text_search: true</code>. Multi-token predicates and other roots scan exact span values.</p>
+<h3 id="aggregation">Aggregation</h3>
+<p><code>aggregate_spans</code> and <code>aggregate_records</code> build a set of Parquet files, register them in a DataFusion <code>SessionContext</code>, and run one SQL statement.</p>
+<ul><li>Unfiltered span aggregation reads the segment <code>.columns</code> files plus a temporary batch for hot spans.</li><li>Filtered span aggregation collects matching traces through the path index, then builds a temporary batch from their spans. It does not read <code>.columns</code>.</li><li>Record aggregation reads the table's <code>.columns</code> files plus a hot batch.</li><li>A <code>NOT IN (SELECT id FROM tombstones)</code> clause removes deleted ids.</li><li>A <code>ROW_NUMBER()</code> over <code>(trace_id, span_id)</code> or the record primary key keeps the hot copy and drops the compacted duplicate.</li></ul>
+<p>The metric aliases are <code>count</code>, <code>sum_&amp;lt;field&amp;gt;</code>, <code>avg_&amp;lt;field&amp;gt;</code>, <code>min_&amp;lt;field&amp;gt;</code>, <code>max_&amp;lt;field&amp;gt;</code>, <code>p50_&amp;lt;field&amp;gt;</code>, <code>p95_&amp;lt;field&amp;gt;</code>, and <code>p99_&amp;lt;field&amp;gt;</code>. Percentiles use DataFusion's <code>approx_percentile_cont</code>, so they are approximate.</p>
+<h3 id="record-query">Record query</h3>
+<p><code>query_records</code> validates the filter and projection against the schema before reading. It prunes each segment with <code>record_stats_may_match</code>, decodes only the fields the query needs plus the primary key, merges hot records last, sorts by primary key, and truncates to the limit.</p>
+<p>A filter or projection that names an undeclared field, or uses a value of the wrong type, fails before the first segment read. A comparison matches only when the field is present and not null.</p>
+<h2 id="concurrency-and-limits">Concurrency and limits</h2>
+<p>One process owns the hot store for writing. Any number of processes may open it read-only, but they see flushed data only.</p>
+<p>Compaction is serialized per process by a <code>tokio::sync::Mutex</code>. Two processes can still compact the same namespace; the manifest fence rejects the stale publisher on S3 and in-memory stores. A local directory has no fence.</p>
+<table><thead><tr><th>Limit</th><th>Default</th><th>Configuration</th></tr></thead><tbody><tr><td>Request body</td><td>32 MiB</td><td>fixed</td></tr><tr><td>Query timeout</td><td>30 s</td><td><code>TRACELAKE_QUERY_TIMEOUT_MS</code></td></tr><tr><td>Concurrent reads per tenant</td><td>16</td><td><code>TRACELAKE_TENANT_CONCURRENCY</code></td></tr><tr><td>Reads and ingest per tenant per second</td><td>disabled</td><td><code>TRACELAKE_TENANT_RATE</code></td></tr><tr><td>Compaction interval</td><td>30 s</td><td><code>TRACELAKE_COMPACT_INTERVAL_MS</code></td></tr><tr><td>Spans per segment</td><td>100,000</td><td><code>TRACELAKE_COMPACT_MAX_SPANS</code></td></tr><tr><td>Segments per pass</td><td>8</td><td><code>TRACELAKE_COMPACT_MAX_SEGMENTS</code></td></tr><tr><td>Search results</td><td>100</td><td>request <code>limit</code></td></tr><tr><td>Aggregate groups</td><td>100</td><td>request <code>limit</code></td></tr><tr><td>Record results</td><td>100</td><td>request <code>limit</code></td></tr></tbody></table>
+<p>There is no hard maximum on <code>limit</code>. The server trusts the caller to keep it bounded. A public deployment should add one.</p>
+<p>The timeout wraps the database call. The concurrency permit is released when the call returns, times out, or is cancelled. Reads and ingest share one per-tenant rate bucket.</p>
+<h2 id="error-mapping">Error mapping</h2>
+<table><thead><tr><th>Source</th><th>Status</th></tr></thead><tbody><tr><td>Invalid identifier, key, schema, filter, or aggregate</td><td>400</td></tr><tr><td>Trace, record, or schema not found</td><td>404</td></tr><tr><td>Incompatible schema change</td><td>409</td></tr><tr><td>Request over 32 MiB</td><td>413</td></tr><tr><td>Missing or wrong bearer token</td><td>401</td></tr><tr><td>Token for another tenant, or a read token on a write</td><td>403</td></tr><tr><td>Over the concurrency cap or the rate cap</td><td>429</td></tr><tr><td>Read-only process asked to write or compact</td><td>503</td></tr><tr><td>Query past its timeout</td><td>504</td></tr><tr><td>Storage, pack, or internal failure</td><td>500; trace and span query paths redact the detail to stderr</td></tr></tbody></table>
+<p>Trace fetch, search, span aggregate, and compaction return <code>{"error":"internal error"}</code> on a 500. Ingest and table endpoints return the underlying error text, which can name an internal path. That is a known redaction gap. Record aggregation with a <code>filter</code> is a separate mismatch: it returns 500 today, where 400 is intended.</p>
+<h2 id="verification-tiers">Verification tiers</h2>
+<p>Every claim of "verified" names one tier:</p>
+<table><thead><tr><th>Tier</th><th>Meaning</th><th>Where</th></tr></thead><tbody><tr><td>PROVEN</td><td>Holds for all inputs within documented bounds</td><td><code>#[cfg(kani)] mod verify</code></td></tr><tr><td>PROPERTY</td><td>Holds for randomized, shrunk cases; seeds committed</td><td><code>tests/prop_*.rs</code>, <code>src/*/verification.rs</code></td></tr><tr><td>INTEGRATION</td><td>Checked end to end on concrete scenarios</td><td><code>#[tokio::test]</code> suites, HTTP tests</td></tr></tbody></table>
+<p>The proven core includes the timestamp codec, the bloom bit core and decoder, the trace pack and record pack decoders, the merge laws, <code>FieldType</code> tags, and the record prune bounds. SlateDB, tokio, axum, <code>object_store</code>, serde, chrono, and crc32fast are trusted boundaries. No proof crosses into them.</p>
+<p>The full coverage manifest and the contributor protocol are in <a href="verification.html">verification.md</a>. A new pure function in <code>tracelake-core</code> or the pure helpers in <code>tracelake-query</code> needs a property test, and a Kani harness when the solver can reach it.</p>
+<h2 id="debugging-playbook">Debugging playbook</h2>
+<p><strong>A write fails with a key error.</strong> Check the identifier first. The error names the field: empty, <code>/</code>, <code>\</code>, <code>.</code> or <code>..</code>, a control character, or over 1024 bytes.</p>
+<p><strong>A fetch returns 404 for a trace that was written.</strong> Check the tombstone list first. Then check whether compaction published the trace and deleted the hot key. A read-only process sees only flushed hot data.</p>
+<p><strong>A trace is out of order.</strong> The timestamp segment is 20 digits. A hand-built key with a different width sorts wrong.</p>
+<p><strong>A search returns fewer rows than expected.</strong> Check <code>limit</code> (default 100), then the time bounds, then tombstones. A path filter that cannot use the index falls back to a pack scan; that is slower, not wrong.</p>
+<p><strong>A text query misses a recent span.</strong> Check whether the namespace declares a path schema. With a schema, only paths declared <code>full_text_search: true</code> enter the segment index. <code>text_query</code> still searches name, input, output, and error.</p>
+<p><strong>An aggregate has no rows for a materialized path.</strong> Check that the path is declared <code>materialize: true</code>, starts with <code>attributes.</code>, has no <code>[]</code>, and has an ordered scalar type. Then compact so the column exists.</p>
+<p><strong>Compaction returns a manifest conflict.</strong> Another publisher advanced the generation. Read the manifest again and retry. On a local store, check that only one writer is running.</p>
+<p><strong>A query returns 429 or 504.</strong> Read <code>TRACELAKE_TENANT_CONCURRENCY</code>, <code>TRACELAKE_TENANT_RATE</code>, and <code>TRACELAKE_QUERY_TIMEOUT_MS</code>. The concurrency and rate caps are per process and per tenant name; the timeout is per request.</p>
+<h2 id="where-to-change-what">Where to change what</h2>
+<ul><li><strong>New HTTP route.</strong> Add the handler, register it in <code>build_router</code>, add the route to <code>tenant_source</code> and <code>BODY_TENANT_ROUTES</code> if it names a tenant, and update the API reference.</li><li><strong>New segment file.</strong> Add a <code>SegmentFileKind</code>, write it in the compactor, list it in the manifest entry, and teach every reader to tolerate its absence.</li><li><strong>New path operator.</strong> Add it to <code>PathOperator</code>, validate its value, implement exact matching, implement <code>may_match_segment</code>, implement index matching or return <code>None</code> for fallback, and add a property test for the fallback path.</li><li><strong>New field type.</strong> Add the <code>FieldType</code> tag, the JSON coercion, the Arrow mapping, the record pack encoding, and the stats bounds. A tag is part of the pack format.</li><li><strong>New index flag.</strong> Add it to <code>PathDeclaration</code>, <code>PathSchema</code>, the declaration merge, the compactor, and the schema endpoint response.</li><li><strong>New verified function.</strong> Add the property test, the Kani harness when reachable, and the row in the coverage manifest.</li></ul>
+<p>Do not add a second manifest, a second key family, or a second span shape without removing the first. The system is small because each concept has one representation.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

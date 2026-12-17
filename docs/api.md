@@ -1,23 +1,75 @@
 # HTTP API
 
-TraceLake serves traces, user-defined tables, and eval logs over one HTTP API.
-The default address is `127.0.0.1:8080`. There is no authentication; keep the
-server on loopback or a private network.
+TraceLake serves traces, custom path schemas, typed tables, eval logs, and
+aggregation over one HTTP API. The default address is `127.0.0.1:8080`.
 
-All request and response bodies are JSON. Errors use the shape
-`{"error": "message"}`.
+All request and response bodies are JSON. Error bodies have the shape
+`{"error":"message"}`. Timestamps are RFC 3339 strings in UTC. Token counts and
+costs are numbers.
+
+## Authentication
+
+Authentication is optional. With neither token variable set, the server trusts
+the network. It binds to loopback by default regardless of auth.
+
+| Variable | Meaning |
+|---|---|
+| `TRACELAKE_API_TOKEN` | Admin bearer token. Required on every route when set. Reaches every tenant. |
+| `TRACELAKE_TENANT_TOKENS` | Comma-separated `tenant:token[:read]` grants. |
+
+Send the token as `Authorization: Bearer <token>`.
+
+A tenant token may touch only its own tenant. A `read` grant may call GET routes
+and the read-shaped POST routes: `/v1/traces/search`, any path ending in
+`/query`, and any path ending in `/aggregate`. Every other POST and every DELETE
+need a write grant for that tenant. `/v1/compact` needs the admin token.
+
+A request with no token, or an unknown token, returns 401. A token for another
+tenant, a read token on a write route, or a tenant token on `/v1/compact`
+returns 403.
 
 ## Limits
 
 | Limit | Default | Configuration |
-|-------|---------|---------------|
+|---|---|---|
 | Request body | 32 MiB | fixed |
 | Query timeout | 30 s | `TRACELAKE_QUERY_TIMEOUT_MS` |
 | Concurrent reads per tenant | 16 | `TRACELAKE_TENANT_CONCURRENCY` |
+| Reads and ingest per tenant per second | disabled | `TRACELAKE_TENANT_RATE` |
+| Search results | 100 | request `limit` |
+| Aggregate groups | 100 | request `limit` |
+| Record results | 100 | request `limit` |
 
-A read over the concurrency cap returns 429. A read past the timeout returns 504.
-Both apply to fetch, search, record query, and both aggregate endpoints. Writes
-are not throttled.
+The timeout and the concurrency cap apply to trace fetch, search, record query,
+record aggregate, and span aggregate. Ingest is rate-capped but not
+concurrency-capped. A request over the concurrency or rate cap returns 429. A
+request past the timeout returns 504.
+
+`limit` has no hard maximum. A public deployment should add one at the proxy or
+in the handler.
+
+## Errors
+
+| Code | Meaning |
+|---|---|
+| 200 | Success |
+| 400 | Invalid identifier, key, filter, schema, or query |
+| 401 | Missing or wrong bearer token |
+| 403 | Token is for another tenant, or a read token tried to write |
+| 404 | Trace, record, or schema not found |
+| 409 | Incompatible schema change |
+| 413 | Request body over 32 MiB |
+| 415 | Missing or wrong `content-type` |
+| 422 | JSON parsed but a field is missing or has the wrong type |
+| 429 | Tenant at its concurrency or rate cap |
+| 500 | Internal error. The trace and span query paths redact the detail; ingest and table paths return it. |
+| 503 | The process is read-only, or the database is read-only |
+| 504 | Query exceeded its timeout |
+
+Trace fetch, search, span aggregate, and compaction return
+`{"error":"internal error"}` on a 500. Ingest and table endpoints currently
+return the underlying error text, which can name an internal path. That is a
+known redaction gap.
 
 ## Ingest spans
 
@@ -56,10 +108,20 @@ POST /v1/spans
 
 Response: `{"written": 1}`.
 
-`span_type` is one of `llm`, `tool`, `retriever`, `agent`, `chain`, `eval`,
-`system`, or `{"custom": "name"}`. `status` is `ok`, `error`, or `timeout`.
-`tenant_id`, `namespace`, `trace_id`, and `span_id` cannot be empty or contain
-`/`.
+When tenant tokens are in use, every span in one batch must name the same
+tenant. A mixed batch returns 403. Without auth, a batch may mix tenants and
+each span is written under its own tenant.
+
+`span_type` is `llm`, `tool`, `retriever`, `agent`, `chain`, `eval`, `system`,
+or `{"custom":"name"}`. `status` is `ok`, `error`, or `timeout`.
+
+`tenant_id`, `namespace`, `trace_id`, and `span_id` cannot be empty, contain
+`/` or `\`, be `.` or `..`, contain a control character, or exceed 1024 bytes.
+`start_time` must not be before the Unix epoch.
+
+The write is one SlateDB batch. A 200 means the hot store accepted the batch.
+Path-schema inference runs after the write; a failure there is logged and does
+not fail the request.
 
 ## Fetch a trace
 
@@ -67,9 +129,56 @@ Response: `{"written": 1}`.
 GET /v1/traces/{tenant_id}/{namespace}/{trace_id}
 ```
 
-Response: a `Trace` object with `tenant_id`, `namespace`, `trace_id`, and
-`spans` sorted by start time. Returns 404 when the trace does not exist or has
-been deleted.
+Response:
+
+```json
+{
+  "tenant_id": "acme",
+  "namespace": "prod",
+  "trace_id": "trace-1",
+  "spans": [
+    {
+      "tenant_id": "acme",
+      "namespace": "prod",
+      "trace_id": "trace-1",
+      "span_id": "span-a",
+      "parent_span_id": null,
+      "span_type": "llm",
+      "name": "completion",
+      "start_time": "2026-10-01T12:00:00Z",
+      "end_time": "2026-10-01T12:00:01Z",
+      "status": "ok",
+      "attributes": {"env": "prod"},
+      "input": {"prompt": "hello"},
+      "output": {"text": "world"},
+      "tokens": {"prompt": 10, "completion": 20, "total": 30},
+      "cost_usd": 0.001,
+      "model": "gpt-4o",
+      "provider": "openai",
+      "error": null,
+      "tags": ["support"],
+      "scores": [{"name": "quality", "value": 0.8}]
+    }
+  ]
+}
+```
+
+Spans are sorted by `start_time`, then `span_id`. Hot spans override compacted
+copies with the same `span_id`. Returns 404 when no source holds the trace or
+when it has been deleted.
+
+## Delete a trace
+
+```
+DELETE /v1/traces/{tenant_id}/{namespace}/{trace_id}
+```
+
+Response: `{"deleted_spans": 2}`.
+
+The hot spans are deleted and a tombstone is written. Compacted copies stay in
+their segments until a compaction rewrites them; the tombstone hides them from
+every read path in the meantime. The call returns 200 even when no span exists,
+because the tombstone is still written.
 
 ## Search traces
 
@@ -91,37 +200,26 @@ POST /v1/traces/search
 }
 ```
 
-Every filter is optional. `time_start` and `time_end` bound span start time. A
-trace matches when at least one span satisfies every filter. `text_query`
-searches span name, input, output, and error through the Tantivy index, and is
-combined with the structural filters.
+Every filter is optional. The tenant and namespace are required.
 
-`filter` is a predicate tree over custom paths:
+| Field | Type | Meaning |
+|---|---|---|
+| `time_start` | timestamp | Inclusive lower bound on span start time |
+| `time_end` | timestamp | Inclusive upper bound on span start time |
+| `status` | `ok`, `error`, `timeout` | Span status |
+| `model` | string | Exact span model |
+| `text_query` | string | Tantivy query over span name, input, output, and error |
+| `filter` | path filter | Predicate tree over custom paths |
+| `include_paths` | string array | Paths to project into each summary |
+| `limit` | integer | Maximum traces to return. Default 100. |
 
-```json
-{
-  "filter": {
-    "predicate": {
-      "scope": "any",
-      "path": "attributes.user_id",
-      "op": "eq",
-      "value": "u1"
-    }
-  }
-}
-```
+A span matches when it satisfies every set filter. A trace matches when at least
+one of its spans matches. A path filter is evaluated against the whole trace
+according to its scope, then the structural filters select the matching spans
+inside that trace.
 
-Scopes are `span`, `root`, `any`, `all`, and `trace`. Operators are `eq`, `ne`,
-`gt`, `ge`, `lt`, `le`, `in`, `exists`, `contains_any`, and `contains_all`.
-Compose predicates with `{"and": [...]}`, `{"or": [...]}`, and
-`{"not": {...}}`.
-
-Span-scoped paths start with `attributes`, `input`, or `output`. Trace-scoped
-paths start with `trace` and expose `trace.attributes.*` from the root span plus
-`trace.trace_id`, `trace.span_count`, `trace.status`, `trace.error`,
-`trace.error_count`, `trace.has_error`, `trace.models`, `trace.span_types`,
-`trace.tool_calls`, `trace.total_cost`, `trace.total_tokens`, `trace.duration_ms`,
-`trace.max_latency_ms`, `trace.max_score`, and `trace.min_score`.
+`text_query` uses Tantivy query syntax. A term that appears in any of the four
+indexed fields matches. The text filter is combined with the structural filters.
 
 Response: an array of summaries.
 
@@ -143,8 +241,9 @@ Response: an array of summaries.
 ]
 ```
 
-Results are ordered by latest matching span, newest first, and capped at
-`limit`.
+Results are ordered by `last_match_time`, newest first, then by `trace_id`.
+`span_count` counts every span in the trace after hot/cold deduplication.
+`matched_spans` counts only spans that satisfy the structural filters.
 
 ## Aggregate spans
 
@@ -174,35 +273,53 @@ POST /v1/spans/aggregate
 }
 ```
 
-Available metrics are `count`, `sum`, `avg`, `min`, `max`, `p50`, `p95`, and
-`p99`. Numeric metrics need a numeric field. Span aggregation includes hot spans
-and applies the same path filter tree as search; a path filter selects whole
-traces, then all spans of those traces are aggregated. Record aggregation unions
-hot records with the Parquet column files and does not accept a path filter.
+`group_by` names span columns or materialized attribute paths. `metrics` accepts
+`count`, `sum`, `avg`, `min`, `max`, `p50`, `p95`, and `p99`. A numeric metric
+needs a numeric field.
+
+The filter is optional. When set, it selects whole traces; every span of a
+matching trace is aggregated. A filter on a path that is not materialized still
+works because the spans are read from the pack, but it is slower than the
+unfiltered column scan.
 
 Response:
 
 ```json
 {
   "rows": [
-    {"model": "gpt-4o", "count": 120, "p95_latency_ms": 812.0, "sum_cost_usd": 1.42}
+    {
+      "model": "gpt-4o",
+      "count": 120,
+      "p95_latency_ms": 812.0,
+      "sum_cost_usd": 1.42
+    }
   ],
   "scanned_segments": 4,
   "pruned_segments": 0
 }
 ```
 
+Metric aliases are `count`, `<agg>_<field>`, for example `p95_latency_ms`. A
+dotted field keeps its dots in the alias, for example
+`avg_attributes.score`. Percentiles are approximate.
+
+Available span columns: `trace_id`, `span_id`, `span_type`, `name`, `status`,
+`model`, `provider`, `start_time_ns`, `end_time_ns`, `latency_ms`, `cost_usd`,
+`tokens_total`, and `error`. A declared `attributes.*` path with
+`materialize: true` adds its own column.
+
 ## Path schema
 
-```text
+```
 GET /v1/namespaces/{tenant_id}/{namespace}/schema
 ```
 
 Returns the inferred path schema for spans in one namespace. Ingestion observes
-`Span.attributes` and records each path with its inferred type, epoch, and index
-flags. A path that changes type keeps its old segments; an incompatible change
-becomes `json` and increments the conflict count. The endpoint returns 404 until
-the namespace has observed at least one path.
+`Span.attributes` and records each path with its type, epoch, and index flags. A
+path that changes type keeps its old segments; an incompatible change becomes
+`json` and increments the conflict count.
+
+Response:
 
 ```json
 {
@@ -232,12 +349,13 @@ the namespace has observed at least one path.
 }
 ```
 
-`field_type` is one of `bool`, `i64`, `f64`, `timestamp`, `string`, `json`, or
-an array such as `[]string`.
+`field_type` is `bool`, `i64`, `f64`, `timestamp`, `string`, `json`, or an array
+such as `[]string`. Returns 404 until the namespace has observed or declared at
+least one path.
 
-Declare or override a path:
+### Declare paths
 
-```text
+```
 PUT /v1/namespaces/{tenant_id}/{namespace}/schema
 ```
 
@@ -255,45 +373,42 @@ PUT /v1/namespaces/{tenant_id}/{namespace}/schema
 ```
 
 A new path requires `field_type`. Unspecified flags keep their inferred values.
-Declared paths pin their type; incompatible observed values increment
-`conflicts` instead of changing the declared type. Span paths must start with
-`attributes`, `input`, or `output`.
+Declared paths pin their type; an incompatible observed value increments
+`conflicts` instead of changing the declared type.
 
-Declare a trace rollup with a `trace.*` path and a `rollup` source:
+Span paths must start with `attributes`, `input`, or `output`. A `trace.*` path
+must declare a `rollup`:
 
 ```json
 {
   "paths": {
     "trace.max_score": {
       "field_type": "f64",
-      "rollup": { "max": { "source": "attributes.score" } }
+      "rollup": {"max": {"source": "attributes.score"}}
     }
   }
 }
 ```
 
 `rollup` supports `root`, `max`, `min`, `sum`, and `count` over a span path.
-The resulting value is available as `trace.max_score` in filters and
-`include_paths`.
+The result is available as `trace.max_score` in filters and `include_paths`.
 
 Set `"materialize": true` on an `attributes.*` path to write it as a Parquet
-column during compaction. A materialized path can be used in span aggregation
-`group_by` and metrics.
+column during compaction. The path must have an ordered scalar type and no
+`[]`. A materialized path can be used in span aggregation `group_by` and
+metrics.
 
-Path text matching is case-insensitive token matching. A single-token
-`attributes.*` text predicate uses the segment's JSON text index when that path
-was declared with `full_text_search: true`; a namespace without a path schema
-indexes every attribute. Multi-token predicates and other roots scan exact span
-values.
+Set `"full_text_search": true` on an `attributes.*` path to include it in the
+segment text index. A namespace with a path schema indexes only the paths that
+set this flag. A namespace without a schema indexes every attribute.
 
-The schema is descriptive and drives search filtering. `TraceSearch.filter`
-accepts the predicate tree documented under search, and `include_paths`
-returns selected values with each summary.
+Response: the updated `NamespaceSchema`.
 
 ## Tables
 
-A table is a typed schema with a primary key. One schema is registered per
-tenant, namespace, and table. A compatible change becomes the next version.
+A table is a typed schema with a string primary key. One schema is registered
+per tenant, namespace, and table. A compatible change becomes the next version.
+
 Field names use letters, digits, `_`, `.`, or `-`, up to 128 bytes.
 
 ### Register a schema
@@ -317,13 +432,15 @@ PUT /v1/tables/{tenant_id}/{namespace}/{table}/schema
 ```
 
 `field_type` is `string`, `i64`, `f64`, `bool`, `json`, or `timestamp`.
-`timestamp` is an integer count of nanoseconds since the Unix epoch. The version
-in the body is ignored; the registry assigns it.
+`timestamp` is an integer count of nanoseconds since the Unix epoch.
+
+The body must include `version`, but the registry ignores its value and assigns
+the next version. The `table` field must match the path.
 
 Response: `{"table": "findings", "version": 2}`.
 
 Compatible changes are: add an optional field, add a required field with a
-default, drop a field, and change a field's type. A primary key change returns
+default, drop a field, and change a field's type. A primary-key change returns
 409. An added required field without a default returns 400.
 
 A type change rewrites every stored segment of the table under the new type and
@@ -331,8 +448,8 @@ converts the values. Text converts to numbers when it parses, numbers convert to
 text, booleans convert to 0 and 1, and integral floats convert to integers. A
 value that cannot convert stops the migration before anything is written and
 returns 400; the schema and data stay unchanged. A field that changes to or from
-`json` accepts any value converted to `json`, and cannot convert from an object
-or array to a scalar.
+`json` accepts any value converted to `json`, and cannot convert an object or
+array to a scalar.
 
 ### Read a schema
 
@@ -340,7 +457,7 @@ or array to a scalar.
 GET /v1/tables/{tenant_id}/{namespace}/{table}/schema
 ```
 
-Response: the registered schema, or 404.
+Response: the registered `TableSchema`, or 404.
 
 ### Write records
 
@@ -361,15 +478,29 @@ required fields, and wrong types return 400.
 
 Response: `{"written": 1}`.
 
-### Read, delete, and query records
+### Read a record
 
 ```
-GET    /v1/tables/{tenant_id}/{namespace}/{table}/records/{record_id}
+GET /v1/tables/{tenant_id}/{namespace}/{table}/records/{record_id}
+```
+
+Response: the record's fields as one JSON object, or 404. The primary key is
+always present.
+
+### Delete a record
+
+```
 DELETE /v1/tables/{tenant_id}/{namespace}/{table}/records/{record_id}
-POST   /v1/tables/{tenant_id}/{namespace}/{table}/query
 ```
 
-Query body:
+Response: `{"deleted": true}` when a hot copy existed, `{"deleted": false}`
+when only compacted copies existed. A tombstone is written either way.
+
+### Query records
+
+```
+POST /v1/tables/{tenant_id}/{namespace}/{table}/query
+```
 
 ```json
 {
@@ -385,13 +516,24 @@ Query body:
 ```
 
 Filters are `and`, `or`, `eq`, `gt`, `ge`, `lt`, and `le`. A comparison matches
-only when the field is present and not null. The primary key is always included
-in the result, and rows are sorted by primary key.
+only when the field is present and not null. A filter or projection that names
+an undeclared field, or uses a value of the wrong type, returns 400 before any
+segment is read.
 
-Response: `{"records": [...], "scanned_segments": 1, "pruned_segments": 0}`.
+Response:
 
-Delete returns `{"deleted": true}` or `{"deleted": false}` when only compacted
-copies existed. Either way a tombstone is written.
+```json
+{
+  "records": [
+    {"finding_id": "f-1", "severity": "high", "confidence": 0.9}
+  ],
+  "scanned_segments": 1,
+  "pruned_segments": 0
+}
+```
+
+The primary key is always included. Rows are sorted by primary key and capped
+at `limit`.
 
 ### Aggregate records
 
@@ -399,10 +541,12 @@ copies existed. Either way a tombstone is written.
 POST /v1/tables/{tenant_id}/{namespace}/{table}/aggregate
 ```
 
-Body and response match span aggregation, without a filter. Records with a
-deleted tombstone are excluded, including from old column files.
+The body and response match span aggregation, without a `filter`. A body with a
+filter is rejected; the current handler classifies that rejection as an
+internal error and returns 500, although 400 is the intended status. Records
+with a tombstone are excluded, including from old column files.
 
-## Evals
+## Ingest evals
 
 ```
 POST /v1/evals
@@ -413,7 +557,11 @@ POST /v1/evals
   "tenant_id": "acme",
   "namespace": "evals",
   "log": {
-    "eval": {"eval_id": "eval-1", "task": "gsm8k", "model": "openai/gpt-4o"},
+    "eval": {
+      "eval_id": "eval-1",
+      "task": "gsm8k",
+      "model": "openai/gpt-4o"
+    },
     "samples": [
       {
         "id": "17",
@@ -432,8 +580,13 @@ POST /v1/evals
 ```
 
 `log` is an inspect-ai eval log in JSON form, as produced by
-`inspect log dump`. The adapter writes rows to `inspect_ai_samples`. Pass, fail,
-and partial score sentinels (`C`, `I`, `P`) become 1.0, 0.0, and 0.5.
+`inspect log dump`. The endpoint registers `inspect_ai_samples` if it does not
+exist, then writes one row per sample.
+
+`sample_id` is `{id}@{epoch}`. `status` is `error` when the sample has an error,
+otherwise `success`. The typed `score` column uses the first scorer by name.
+Inspect pass, fail, and partial sentinels (`C`, `I`, `P`) map to 1.0, 0.0, and
+0.5. The full scorer map stays in the `scores` JSON column.
 
 Response: `{"written": 1, "table": "inspect_ai_samples"}`.
 
@@ -447,9 +600,12 @@ POST /v1/retention
 {"tenant_id": "acme", "namespace": "prod", "before": "2026-09-01T00:00:00Z"}
 ```
 
-Deletes every trace whose latest span starts before `before`, and writes
-tombstones so compacted copies stay hidden. Response:
-`{"deleted_traces": 12}`.
+Deletes every trace whose latest span starts before `before`. Writes tombstones
+so compacted copies stay hidden. Response: `{"deleted_traces": 12}`.
+
+Retention scans the hot store. A trace that exists only in compacted segments is
+not found by the scan, so retention applies to hot data. Delete such a trace by
+id instead.
 
 ## Compact
 
@@ -457,38 +613,200 @@ tombstones so compacted copies stay hidden. Response:
 POST /v1/compact
 ```
 
-Compacts spans and records that were written since the last run, applies
-tombstones, and rewrites segments that still hold deleted rows. Response:
+Compacts spans and records written since the last run, applies tombstones, and
+rewrites segments that still hold deleted rows.
+
+Response:
 
 ```json
 {"segments": ["segment-000003"], "record_segments": ["segment-000004"]}
 ```
 
 A run with no new data and no deleted rows returns empty lists. A segment that
-becomes empty is removed from its manifest.
+becomes empty is removed from its manifest. A read-only process returns 503.
 
-## Status codes
+## Data types
 
-| Code | Meaning |
-|------|---------|
-| 200 | Success |
-| 400 | Invalid body, identifier, schema change, or query |
-| 404 | Trace, record, or schema not found |
-| 409 | Incompatible schema change |
-| 413 | Request body over 32 MiB |
-| 429 | Tenant at its concurrent read cap |
-| 500 | Internal error; details go to server stderr |
-| 504 | Query exceeded its timeout |
+### Span
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `tenant_id` | string | yes | Key segment |
+| `namespace` | string | yes | Key segment |
+| `trace_id` | string | yes | Key segment |
+| `span_id` | string | yes | Key segment |
+| `parent_span_id` | string or null | no | No referential check |
+| `span_type` | enum | yes | See below |
+| `name` | string | yes | Indexed as text |
+| `start_time` | timestamp | yes | Must be non-negative |
+| `end_time` | timestamp or null | no | Used for latency |
+| `status` | enum | yes | `ok`, `error`, `timeout` |
+| `attributes` | JSON | no | Defaults to null |
+| `input` | JSON or null | no | Indexed as text |
+| `output` | JSON or null | no | Indexed as text |
+| `tokens` | object or null | no | `prompt`, `completion`, `total` as u32 |
+| `cost_usd` | number or null | no | |
+| `model` | string or null | no | |
+| `provider` | string or null | no | |
+| `error` | string or null | no | Indexed as text |
+| `tags` | string array | no | Empty by default |
+| `scores` | score array | no | Empty by default |
+
+`SpanType` is `llm`, `tool`, `retriever`, `agent`, `chain`, `eval`, `system`, or
+`{"custom":"name"}`. `SpanStatus` is `ok`, `error`, or `timeout`. A score is
+`{"name":"quality","value":0.8}`.
+
+Null `attributes` and empty `tags` or `scores` are omitted from a serialized
+span. A client must treat a missing field as null or empty.
+
+### Path filter
+
+```json
+{
+  "and": [
+    {"predicate": {"scope": "any", "path": "attributes.user_id", "op": "eq", "value": "u1"}},
+    {"not": {"predicate": {"scope": "trace", "path": "trace.has_error", "op": "eq", "value": true}}}
+  ]
+}
+```
+
+A node is one of:
+
+- `{"predicate": {...}}`
+- `{"and": [ ... ]}` with at least one child
+- `{"or": [ ... ]}` with at least one child
+- `{"not": {...}}`
+
+A predicate has `scope`, `path`, `op`, and optional `value`.
+
+Scopes: `span`, `root`, `any`, `all`, `trace`. The default is `any`.
+
+Operators:
+
+| Operator | Value | Meaning |
+|---|---|---|
+| `eq`, `ne` | scalar | Equality or inequality |
+| `gt`, `ge`, `lt`, `le` | scalar | Ordered comparison |
+| `in` | array of scalars | Any listed value |
+| `exists` | none | Path is present |
+| `contains_any` | array of scalars | Any element matches |
+| `contains_all` | array of scalars | Every element matches |
+| `text` | string | Case-insensitive token match |
+
+Span-scoped paths start with `attributes`, `input`, or `output`. Trace-scoped
+paths start with `trace`.
+
+The trace view exposes:
+
+| Path | Type |
+|---|---|
+| `trace.trace_id` | string |
+| `trace.span_count` | i64 |
+| `trace.status` | string |
+| `trace.error` | string or null |
+| `trace.error_count` | i64 |
+| `trace.has_error` | bool |
+| `trace.models` | string array |
+| `trace.span_types` | string array |
+| `trace.tool_calls` | i64 |
+| `trace.total_cost` | f64 |
+| `trace.total_tokens` | i64 |
+| `trace.duration_ms` | i64 |
+| `trace.max_latency_ms` | i64 |
+| `trace.max_score` | f64 or null |
+| `trace.min_score` | f64 or null |
+| `trace.attributes.*` | Root span attributes |
+
+A declared `trace.*` rollup adds its own field.
+
+### Table schema
+
+| Field | Type | Notes |
+|---|---|---|
+| `version` | u32 | Required in the body; the registry assigns the stored value |
+| `table` | string | Must match the path |
+| `primary_key` | string | Must name a string field |
+| `fields` | field array | At least one |
+
+A field is `{"name":"...","field_type":"...","required":true|false,"default":...}`.
+`default` is optional and applies when a record or an older pack omits the
+field.
+
+### Record filter
+
+```json
+{
+  "and": [
+    {"eq": {"field": "severity", "value": "high"}},
+    {"ge": {"field": "confidence", "value": 0.5}}
+  ]
+}
+```
+
+A node is `and`, `or`, `eq`, `gt`, `ge`, `lt`, or `le`. `and` and `or` take an
+array of nodes. A comparison takes `field` and `value`.
+
+### Aggregate request
+
+| Field | Type | Default |
+|---|---|---|
+| `group_by` | string array | empty |
+| `metrics` | metric array | `["count"]` |
+| `filter` | path filter | absent. Span aggregation only. |
+| `limit` | integer | 100 |
+
+A metric is `"count"` or an object such as `{"p95":{"field":"latency_ms"}}`.
+
+### Aggregate response
+
+| Field | Type |
+|---|---|
+| `rows` | array of objects |
+| `scanned_segments` | integer |
+| `pruned_segments` | integer |
+
+Each row holds one key per `group_by` field and one key per metric alias.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TRACELAKE_ADDR` | `127.0.0.1:8080` | Bind address |
+| `TRACELAKE_API_TOKEN` | unset | Admin bearer token |
+| `TRACELAKE_TENANT_TOKENS` | unset | Tenant-scoped tokens |
+| `TRACELAKE_READ_ONLY` | `false` | Open the hot store for reads |
+| `TRACELAKE_STORE` | `local` | `local`, `s3`, or `gcs` |
+| `TRACELAKE_DATA_DIR` | `./tracelake-data` | Local store root |
+| `TRACELAKE_BUCKET` | unset | S3 or GCS bucket |
+| `TRACELAKE_REGION` | provider default | S3 region |
+| `TRACELAKE_ENDPOINT` | unset | S3-compatible endpoint |
+| `TRACELAKE_PREFIX` | `tracelake` | Prefix for remote hot and segment paths |
+| `TRACELAKE_QUERY_TIMEOUT_MS` | `30000` | Read timeout |
+| `TRACELAKE_TENANT_CONCURRENCY` | `16` | Concurrent reads per tenant |
+| `TRACELAKE_TENANT_RATE` | `0` | Reads and ingest per second per tenant; `0` disables |
+| `TRACELAKE_COMPACT_INTERVAL_MS` | `30000` | Background compaction interval; `0` disables |
+| `TRACELAKE_COMPACT_MAX_SPANS` | `100000` | Spans per segment; `0` is unbounded |
+| `TRACELAKE_COMPACT_MAX_SEGMENTS` | `8` | Segments per pass; `0` is unbounded |
+| `TRACELAKE_SEGMENT_TIER` | `hot` | Tier on new segments: `hot`, `warm`, or `cold` |
+| `TRACELAKE_PACK_CACHE` | unset | Local cache for hot and warm pack blocks |
+
+S3 and GCS use the provider credential chain (`AWS_*` or `GOOGLE_*`). The server
+does not read access keys from its own settings.
 
 ## Example session
 
 ```bash
-curl -s localhost:8080/v1/spans -H 'content-type: application/json' \
+curl -sS localhost:8080/v1/spans -H 'content-type: application/json' \
   -d '{"spans":[{"tenant_id":"acme","namespace":"prod","trace_id":"t-1",
        "span_id":"s-1","parent_span_id":null,"span_type":"llm","name":"run",
        "start_time":"2026-10-01T12:00:00Z","end_time":null,"status":"ok",
        "input":null,"output":null,"tokens":null,"cost_usd":null,"model":null,
        "provider":null,"error":null}]}'
 
-curl -s localhost:8080/v1/traces/acme/prod/t-1 | jq '.spans | length'
+curl -sS localhost:8080/v1/traces/acme/prod/t-1 | jq '.spans | length'
+
+curl -sS localhost:8080/v1/traces/search -H 'content-type: application/json' \
+  -d '{"tenant_id":"acme","namespace":"prod","status":"error","limit":10}'
+
+curl -sS -X POST localhost:8080/v1/compact
 ```

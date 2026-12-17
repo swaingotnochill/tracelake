@@ -1,243 +1,391 @@
-# Custom table schemas
+# Schemas
 
-TraceLake stores spans as a fixed shape. Everything else, including eval results, is a
-user-defined table. A table has a typed schema, a primary key, and one schema object per
-tenant and namespace.
+TraceLake has two schema systems because it stores two kinds of data.
 
-## Declare a schema
+A **span path schema** is inferred from the JSON in `Span.attributes`. It makes
+custom fields filterable and projectable without declaring a full span shape. A
+**table schema** is declared for typed records: eval samples, findings, and
+other side data.
 
-```rust
-use tracelake_core::{FieldType, TableSchema};
+The split is deliberate. Trace data is messy and changes shape. Side data has a
+known shape and benefits from validation at the write boundary.
 
-let schema = TableSchema::builder("inspect_ai_samples")
-    .field("sample_id", FieldType::String)
-    .required_field("task", FieldType::String)
-    .field("score", FieldType::F64)
-    .field("completed_at", FieldType::Timestamp)
-    .primary_key("sample_id")
-    .build()?;
+## Span paths
+
+### Path grammar
+
+A path addresses one value inside a span's JSON:
+
+```text
+attributes.user_id
+attributes["user.id"]
+input.messages[].content
+input.messages[0].content
+output.usage.total_tokens
 ```
 
-`build` checks the shape once. `validate_shape` applies the same rules when a stored
-schema is loaded, so a hand-edited schema object is rejected before it reaches a query.
+- A bare key is `[A-Za-z_][A-Za-z0-9_-]*`.
+- `[]` and `[*]` both mean "any array element". The canonical form is `[]`.
+- A scalar comparison on a wildcard path means "any element matches".
+- `contains_any` and `contains_all` are explicit array operators.
+- The maximum path is 256 bytes and 16 segments.
+- Paths are case-sensitive. The parser canonicalises the text form.
 
-| Type | JSON value | Stored as |
-|------|------------|-----------|
-| `string` | string | length-prefixed UTF-8 |
-| `i64` | integer | 8 bytes, little endian |
+The roots are `attributes`, `input`, `output`, and `trace`. The first three read
+the span. `trace` reads the derived trace view.
+
+### Type inference
+
+Ingestion observes `Span.attributes` and records each path with a type.
+
+| JSON value | Inferred type |
+|---|---|
+| `null` | None. Null does not establish a type. |
+| Boolean | `bool` |
+| Integer in `i64` range | `i64` |
+| Integer above `i64::MAX` | `json` |
+| Other number | `f64` |
+| String | `string` |
+| Homogeneous array | `[]T` |
+| Mixed array | `json` |
+| Object | `json`, and its leaves are still extracted as their own paths |
+
+Every path is nullable.
+
+`i64` and `f64` widen to `f64`. Any other conflict becomes `json`. A string,
+number, or bool that changes to another family increments the conflict count
+and moves the type to `json`; older segments keep their own type.
+
+`timestamp` is never inferred. Declare it.
+
+### Type epochs
+
+A path has a current type and an epoch. A numeric widening bumps the epoch
+without a conflict. An incompatible change becomes `json` and increments the
+conflict count.
+
+A declared path pins its type. An incompatible observed value increments
+`conflicts` instead of changing the declared type. A numeric widening such as
+`i64` to `f64` is not counted as a conflict and leaves the declared type alone.
+A path declared `strict` is recorded as strict, but the current ingest path
+still accepts the span and records the conflict; it does not reject the write.
+
+Old segments keep the type they were written with. The manifest carries per-path
+bounds with the type they were computed from, so a query never compares bounds
+across a type change. A typed comparison on a segment whose path type cannot
+hold the value prunes the segment. A `json` or array path never prunes on a
+typed comparison.
+
+### What gets indexed
+
+Compaction writes a `.paths` file per segment. It holds, per path:
+
+- Presence for every document (span) where the path exists.
+- Typed scalar values for `bool`, `i64`, `f64`, `timestamp`, and `string`.
+- Presence only for `json`, array, and mixed paths.
+
+At most 512 paths are indexed per segment. Beyond that the index is marked
+truncated. A truncated index still prunes on the bounds of paths it did index.
+A missing path cannot prune a truncated index or a segment written before the
+index existed.
+
+The manifest carries per-path min and max bounds and two flags:
+`paths_indexed` and `paths_truncated`.
+
+### Declarations
+
+A declaration is optional. It pins a type, enables an index feature, or defines
+a trace rollup.
+
+```json
+{
+  "paths": {
+    "attributes.user_id": {
+      "field_type": "string",
+      "filterable": true,
+      "sortable": true,
+      "group_by": true,
+      "full_text_search": false,
+      "materialize": false,
+      "strict": true,
+      "max_indexed_bytes": 65536
+    }
+  }
+}
+```
+
+| Flag | Effect |
+|---|---|
+| `filterable` | Recorded in the schema. The current filter path does not enforce it. |
+| `sortable` | Recorded. There is no sort surface yet. |
+| `group_by` | Recorded. Aggregation checks that the column exists, not the flag. |
+| `full_text_search` | The path enters the segment Tantivy index |
+| `materialize` | The path becomes a Parquet column at compaction |
+| `strict` | Marks the path strict. A mismatch is recorded as a conflict; the write is not rejected today. |
+| `max_indexed_bytes` | Byte budget recorded for one indexed string value. The current index builder does not apply it. |
+
+A new path requires `field_type`. An existing path keeps its inferred flags
+unless the declaration changes them.
+
+`materialize` applies only to `attributes.*` paths with an ordered scalar type
+and no `[]`. The column is appended to `.columns` on the next compaction.
+
+`full_text_search` applies only to `attributes.*`. A namespace with a path
+schema indexes only the paths that set it. A namespace without a schema indexes
+every attribute, which preserves the pre-declaration behavior.
+
+### Trace view and rollups
+
+The trace view is computed at query time from the trace's spans. It exposes:
+
+```text
+trace.trace_id
+trace.span_count
+trace.status
+trace.error
+trace.error_count
+trace.has_error
+trace.models
+trace.span_types
+trace.tool_calls
+trace.total_cost
+trace.total_tokens
+trace.duration_ms
+trace.max_latency_ms
+trace.max_score
+trace.min_score
+trace.attributes.*
+```
+
+A declared `trace.*` path adds a computed field:
+
+```json
+{
+  "paths": {
+    "trace.max_score": {
+      "field_type": "f64",
+      "rollup": {"max": {"source": "attributes.score"}}
+    }
+  }
+}
+```
+
+`rollup` supports `root`, `max`, `min`, `sum`, and `count`. The source is a span
+path. `root` takes the value from the root span; the others fold across spans.
+
+The distinction matters. Without a rollup, `scope = any` answers "does any span
+match?" It does not answer "is the trace maximum below 0.5?" Use a rollup for
+the second question.
+
+### Query semantics
+
+A path filter is a tree of predicates. Each predicate has a scope, a path, an
+operator, and an optional value.
+
+| Scope | Meaning |
+|---|---|
+| `span` | The span itself. In trace search it behaves like `any`. |
+| `root` | The trace's root span |
+| `any` | At least one span matches |
+| `all` | Every span matches |
+| `trace` | A field on the derived trace view |
+
+Operators: `eq`, `ne`, `gt`, `ge`, `lt`, `le`, `in`, `exists`, `contains_any`,
+`contains_all`, and `text`.
+
+Evaluation order:
+
+1. Validate the tree before any read.
+2. Prune segments whose manifest bounds cannot match.
+3. Use the path index for a single span-scoped predicate, or the whole index for
+   a composite tree.
+4. Fall back to an exact pack scan for `root`, `all`, `trace`, negation,
+   `contains_*`, text on a non-indexed path, or a truncated index.
+5. Merge hot spans last and test the complete trace.
+
+A path filter selects whole traces. Structural filters then select which spans
+inside those traces matched. That is why a trace can match a filter and still
+report fewer matched spans than its total.
+
+`text` matches query tokens case-insensitively. A single-token `attributes.*`
+predicate can use the segment JSON text index when the path was declared
+`full_text_search: true`. Multi-token predicates and other roots scan exact
+values.
+
+Projection with `include_paths` returns deduplicated values per trace. A
+span-scoped path collects values from every span of the trace, not only the
+spans that matched the structural filters. A `trace.*` path returns the derived
+value once.
+
+## Tables
+
+### Shape
+
+A table has a name, a version, a string primary key, and typed fields.
+
+```json
+{
+  "version": 1,
+  "table": "findings",
+  "primary_key": "finding_id",
+  "fields": [
+    {"name": "finding_id", "field_type": "string", "required": true},
+    {"name": "severity", "field_type": "string", "required": true},
+    {"name": "confidence", "field_type": "f64", "required": false},
+    {"name": "source", "field_type": "string", "required": true, "default": "manual"}
+  ]
+}
+```
+
+| Type | JSON value | Stored in a pack |
+|---|---|---|
+| `string` | string | Length-prefixed UTF-8 |
+| `i64` | integer | 8 bytes, little-endian |
 | `f64` | number | 8 bytes, IEEE 754 bits |
 | `bool` | boolean | 1 byte |
-| `json` | any object, array, or scalar except null | length-prefixed JSON |
+| `json` | object, array, or scalar except null | Length-prefixed JSON |
 | `timestamp` | integer | 8 bytes, nanoseconds since the Unix epoch |
 
-The primary key must be a `string` field. Its value is the record's identity: the
-storage key suffix and the pack directory entry both come from it. A record carries no
-separate id field, so the two cannot disagree.
+The primary key must be a `string` field. Its value is the record's identity:
+the storage key suffix and the pack directory entry both come from it. A record
+carries no separate id field.
 
-## Register and evolve the schema
+### Validation
 
-```rust
-let registered = put_schema(&store, base_path, tenant_id, namespace, &schema).await?;
-```
+Records are validated at two write boundaries: `put_records` and
+`encode_record_pack`. Unknown fields, missing required fields, and wrong types
+are rejected before any write. Reads trust the schema.
 
-The registry owns the version. The first registration writes version 1, an identical
-shape is a no-op, and a compatible change writes the next version. Segments record their
-own field list, so older data keeps its meaning after the schema moves on.
+`validate_shape` runs on construction and again when a stored schema is loaded.
+A hand-edited schema object is rejected before it reaches a query.
+
+### Evolution
 
 | Change | Allowed | How old records read |
-|--------|---------|----------------------|
-| Add an optional field | yes | field absent |
-| Add a required field with a default | yes | the default |
-| Add a required field without a default | no | earlier records cannot satisfy it |
-| Drop a field | yes | field absent from the current schema |
-| Change a field's type | yes | rewritten segments convert old values to the new type |
-| Change the primary key | no | record identity would change |
+|---|---|---|
+| Add an optional field | yes | Field absent |
+| Add a required field with a default | yes | The default |
+| Add a required field without a default | no | Earlier records cannot satisfy it |
+| Drop a field | yes | Field absent from the current schema |
+| Change a field's type | yes | Segments are rewritten and values converted |
+| Change the primary key | no | Record identity would change |
 
-Adding a required field needs `required_field_with_default`:
+A type change is a migration, not a metadata edit. The registry reads every
+segment of the table under the new schema, converts each value, and stages the
+result before writing. A value that cannot convert stops the migration before
+any write, so a failed change leaves the table and schema untouched.
 
-```rust
-let schema = TableSchema::builder("inspect_ai_samples")
-    .field("sample_id", FieldType::String)
-    .required_field_with_default("grader", FieldType::String, json!("exact_match"))
-    .primary_key("sample_id")
-    .build()?;
-```
+Conversion rules:
 
-A type change is a migration, not a metadata edit. The registry rewrites every
-segment of the table under the new schema, converts each value, and replaces the
-manifest. Values convert when the change is unambiguous: text that parses as a
-number, numbers to text, booleans to 0 and 1, integral floats to integers, and
-anything to `json`. A value that cannot convert stops the migration before any
-write, so a failed change leaves the table and schema untouched.
+- Text that parses as a number becomes a number.
+- A number becomes text.
+- A boolean becomes 0 or 1.
+- An integral float becomes an integer.
+- Any scalar, object, or array becomes `json`.
+- An object or array cannot become a scalar.
 
 Until the next compaction, hot rows written under the old type are converted on
 read and again when a pack is written. Packs written before the change are
-converted on read by the same rules, so a reader is never served a value of the
-wrong type.
+converted on read by the same rules.
 
-## Write records
+A pack stores its own field names and types. A reader maps by name, skips fields
+the current schema dropped, and fills declared defaults for fields the pack
+predates. A field whose stored type differs from the declared type is reported
+only when that field is read.
 
-```rust
-let record = Record::new()
-    .set("sample_id", json!("17@1"))
-    .set("task", json!("gsm8k"))
-    .set("score", json!(0.75));
+### Query
 
-db.put_records(tenant_id, namespace, &schema, &[record]).await?;
+A record query has one filter tree, a projection, and a limit.
+
+```json
+{
+  "filter": {
+    "and": [
+      {"eq": {"field": "severity", "value": "high"}},
+      {"ge": {"field": "confidence", "value": 0.5}}
+    ]
+  },
+  "projection": ["severity", "confidence"],
+  "limit": 100
+}
 ```
 
-Validation happens at this boundary: unknown fields, missing required fields, and values
-of the wrong type are rejected before any write. Reads trust the schema.
+Filters are `and`, `or`, `eq`, `gt`, `ge`, `lt`, and `le`. A comparison matches
+only when the field is present and not null.
 
-## Query records
+The query validates fields and value types once, before any segment read. It
+then prunes each segment with the per-field bounds, decodes only the needed
+fields plus the primary key, merges hot records last, sorts by primary key, and
+truncates to the limit.
 
-```rust
-let query = RecordQuery {
-    filter: Some(RecordFilter::and(vec![
-        RecordFilter::eq("task", json!("gsm8k")),
-        RecordFilter::ge("score", json!(0.5)),
-    ])),
-    projection: vec!["task".into(), "score".into()],
-    limit: 100,
-};
+`scanned_segments` and `pruned_segments` report what the planner did. A point
+lookup checks each segment's bloom filter before reading a pack.
 
-let result = reader
-    .query_records(tenant_id, namespace, "inspect_ai_samples", &query)
-    .await?;
-```
+### Stats and pruning
 
-`and`, `or`, `eq`, `gt`, `ge`, `lt`, and `le` are the operators. A comparison matches only
-when the field is present and not null. A filter or projection that names an undeclared
-field, or uses a value of the wrong type, fails before any segment is read.
+Compaction writes per-field bounds into the table manifest:
 
-The result carries the projection plus the primary key, sorted by primary key, capped at
-`limit`. `scanned_segments` and `pruned_segments` report what the planner did.
+- `i64` bounds for `i64` and `timestamp`.
+- `f64` bounds for `f64`.
+- Byte bounds for `string`.
+- Up to 64 distinct values for low-cardinality string fields.
 
-`get_record(tenant, namespace, table, record_id)` is the point lookup. It checks each
-segment's bloom filter, then reads only the one pack that can hold the id, then prefers a
-hot copy if one exists.
+A field without bounds never prunes. A segment pruned by a filter cannot contain
+a matching record. A property test pins that law.
 
-## Storage layout
+### Storage
 
-```text
-SlateDB hot store
-  v1/r/t/{tenant}/ns/{namespace}/tb/{table}/r/{record_id}
-
-Object store
-  {base_path}/{tenant}/{namespace}/tables/{table}/schema.json
-  {base_path}/{tenant}/{namespace}/tables/{table}/manifest.json
-  {base_path}/{tenant}/{namespace}/tables/{table}/segment-000001.recordpack
-  {base_path}/{tenant}/{namespace}/tables/{table}/segment-000001.bloom
-  {base_path}/{tenant}/{namespace}/tables/{table}/segment-000001.stats
-```
-
-Record keys live under their own root, `v1/r/`, so a span scan and a record scan cannot
-read each other's values.
-
-A record pack is `[magic TRCREC01][field descriptors][record count u32][directory offset
-u64][record blocks][directory offsets][directory entries][crc32]`. Each descriptor holds
-a field name and its type. A record block is a presence bitmap over the pack's fields
-followed by the present values in that order. A reader maps fields by name, skips pack
-fields the current schema dropped, and fills declared defaults for fields the pack did
-not hold. A field whose stored type differs from the declared type is reported only when
-that field is read.
-
-The segment manifest stores per-field bounds with the type they were computed from, so a
-query never prunes on bounds from a different type.
-
-## Stats and pruning
-
-Compaction writes per-field bounds into the table manifest: `i64` bounds for `i64` and
-`timestamp` fields, `f64` bounds for `f64`, byte bounds for `string`, and up to 64
-distinct values for low-cardinality string fields. A query skips a segment when its
-bounds prove no record can match.
-
-The pruning law is checked by property tests: if a segment is pruned, no record it held
-matched the filter. A field without bounds never prunes.
-
-## Merge order
-
-Segments are read oldest first, then the hot store. On a primary-key collision the hot
-copy wins, then the newer segment. This holds while the hot store keeps the newest copy
-of every record, which it does today because compaction does not delete hot data.
-
-## HTTP API
-
-| Method | Path | Body |
-|--------|------|------|
-| `PUT` | `/v1/tables/{tenant}/{ns}/{table}/schema` | `TableSchema` |
-| `GET` | `/v1/tables/{tenant}/{ns}/{table}/schema` | none |
-| `POST` | `/v1/tables/{tenant}/{ns}/{table}/records` | `{ "records": [ { field: value } ] }` |
-| `GET` | `/v1/tables/{tenant}/{ns}/{table}/records/{record_id}` | none |
-| `POST` | `/v1/tables/{tenant}/{ns}/{table}/query` | `RecordQuery` |
-| `POST` | `/v1/evals` | `{ "tenant_id", "namespace", "log" }` |
-| `DELETE` | `/v1/tables/{tenant}/{ns}/{table}/records/{record_id}` | none |
-| `POST` | `/v1/compact` | none |
-
-`POST /v1/compact` compacts spans and records in one call and reports both segment lists.
+A table lives under `{segment_path}/{tenant}/{namespace}/tables/{table}/` with
+one `schema.json`, one `manifest.json`, and one set of segment files per
+compaction. The formats are in [storage.md](storage.md).
 
 ## inspect-ai eval logs
 
-`POST /v1/evals` registers the `inspect_ai_samples` schema, flattens the log, and writes
-one row per sample. The adapter accepts the inspect-ai JSON shape: `eval` with `eval_id`,
-`task`, `model`, `status`, and `samples` with `id`, `epoch`, `input`, `target`, `output`,
-`scores`, `metadata`, `model_usage`, `total_time`, `completed_at`, and `error`.
+`POST /v1/evals` registers `inspect_ai_samples` if needed, flattens an inspect-ai
+log, and writes one row per sample. The adapter is an ingest factory; storage
+and query contain no eval-specific code.
 
 | Column | Type | Source |
-|--------|------|--------|
+|---|---|---|
 | `sample_id` | string | `{id}@{epoch}` |
-| `eval_id`, `task`, `model` | string | eval header |
-| `epoch` | i64 | sample |
+| `eval_id`, `task`, `model` | string | Eval header |
+| `epoch` | i64 | Sample |
 | `status` | string | `error` when the sample has an error, else `success` |
-| `error` | string | sample error |
-| `scorer`, `score` | string, f64 | one scorer: the named one, or the first by name. inspect-ai pass, fail, and partial sentinels (`C`, `I`, `P`) map to 1.0, 0.0, and 0.5 |
-| `total_tokens` | i64 | sum of `model_usage.*.total_tokens` |
+| `error` | string | Sample error |
+| `scorer`, `score` | string, f64 | First scorer by name, or the named one |
+| `total_tokens` | i64 | Sum of `model_usage.*.total_tokens` |
 | `total_time_s` | f64 | `total_time` |
 | `completed_at` | timestamp | `completed_at` as nanoseconds |
 | `trace_id` | string | `metadata.trace_id` when present |
-| `input`, `target`, `output` | json | sample fields when present |
-| `scores` | json | full scorer map, including answers and explanations |
+| `input`, `target`, `output` | json | Sample fields when present |
+| `scores` | json | Full scorer map, including answers and explanations |
 
-The storage and query layers contain no eval-specific code. The adapter emits ordinary
-records for an ordinary table.
-
-## Measured cost
-
-Ten segments of 1000 records each, about 2.4 KB per record, in-memory object store, release
-build, on a machine with load average 14 on 8 cores. Median of 5 alternating runs:
-
-| Query | Median | Range |
-|-------|--------|-------|
-| all 17 fields, no filter | 208 ms | 194 to 210 ms |
-| 2 fields, no filter | 33 ms | 31 to 33 ms |
-| 2 fields, filter matching every segment | 32 ms | 30 to 35 ms |
-| 2 fields, filter pruning 9 of 10 segments | 2.7 ms | 2.6 to 3.0 ms |
-| point lookup (bloom over 10 segments, one pack read) | 0.67 ms | 0.60 to 1.00 ms |
-
-The limiter is JSON decoding and allocation, not object store I/O, because the store is in
-memory. Pruning removes whole pack reads, so it cuts both decoding and I/O. Projection
-skips the JSON parse of fields nobody asked for. With S3 as the store, add one GET per
-scanned pack and two per pruned segment (manifest and nothing else).
-
-## Text search
-
-Trace search accepts `text_query`. Compaction builds a Tantivy index over every span's
-name, input, output, and error and stores it as the segment's `.text` file. Text search
-runs the index per segment, then applies the structural filters, so a trace must match
-both.
-
-Spans still in the hot store are not indexed yet, so a text query builds a throwaway
-index over the hot spans for that request. It returns the same results, and it costs time
-proportional to the hot buffer. Compaction moves those spans into an indexed segment.
-
-Each indexed field is clipped at 256 KB (`MAX_INDEXED_TEXT_BYTES`). Prompts larger than
-that remain searchable in their first 256 KB.
+Inspect pass, fail, and partial sentinels (`C`, `I`, `P`) map to 1.0, 0.0, and
+0.5. A numeric string parses as a number.
 
 ## Limits
 
-- A field's type cannot change. Register a new table name and write the records again.
-- No joins, no aggregation, and no Parquet column files for records yet. Filtering is the
-  pushdown; aggregation belongs to the columnar step.
-- Every segment read decodes all requested fields of every record in the pack. Selection
-  pressure per pack is a later step.
-- Text search over the hot store rebuilds an index per query. It is correct, not cheap.
+| Limit | Value |
+|---|---|
+| Path length | 256 bytes |
+| Path segments | 16 |
+| Extracted paths per span | 1,024 |
+| Extraction depth | 16 |
+| Paths per namespace schema | 10,000 |
+| Indexed paths per segment | 512 |
+| Values per indexed path | 10,000 |
+| Decoded paths per index | 4,096 |
+| Default indexed string bytes | 64 KiB |
+| Maximum declared indexed string bytes | 1 MiB |
+| Array nesting in a declared type | 4 |
+| Field name | 128 bytes |
+| Distinct values in record stats | 64 |
+
+A limit that is reached truncates instead of failing the write. A table schema
+shape that fails validation is the exception: it returns an error.
+
+## Measured cost
+
+Record query cost and span aggregation cost depend on pruning and projection
+more than on the store. The measurements are in
+[benchmarks.md](benchmarks.md#record-and-schema-workloads).

@@ -475,7 +475,7 @@ fn apply_dataset(config: &mut CorpusConfig, name: &str) {
             config.spans_per_trace = 10;
             config.payload_bytes = 1_024;
         }
-        // docs/benchmark.md D1: 10K traces, 200K spans.
+        // docs/benchmarks.md D1: 10K traces, 200K spans.
         "d1" => {
             config.trace_count = 10_000;
             config.spans_per_trace = 20;
@@ -621,7 +621,7 @@ fn write_scorecard(
     }
     std::fs::write(&path, serde_json::to_vec_pretty(&scorecard)?)?;
 
-    println!("competitor reference (docs/benchmark.md):");
+    println!("competitor reference (docs/benchmarks.md):");
     println!("| Workload | TraceLake run | SmithDB | Brainstore |");
     println!("|---|---|---|---|");
     println!(

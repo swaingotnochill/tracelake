@@ -1,0 +1,70 @@
+# TraceLake documentation
+
+TraceLake is a database for LLM agent traces. It keeps recent spans in a hot
+store and compacts older spans into immutable segments in the configured store.
+A trace pack makes "give me this trace" a few range reads; separate column,
+text, and path files serve search and aggregation.
+
+The project is at version 0.1.0 and has no tagged release. Start with the
+architecture if you are evaluating it, the API if you are integrating, and the
+release page if you are deploying it.
+
+## Read in this order
+
+| Document | Mode | What it answers |
+|---|---|---|
+| [Architecture](architecture.md) | Explanation | How the system is put together and why |
+| [Storage layer](storage.md) | Reference | What is written, where, and in what format |
+| [Internals](internals.md) | Explanation and how-to | Algorithms, invariants, and where to change code |
+| [HTTP API](api.md) | Reference | Every endpoint, type, filter, and status code |
+| [Schemas](schemas.md) | Reference | Span path inference, declarations, rollups, and typed tables |
+| [Benchmarks](benchmarks.md) | Reference and explanation | The harness, measured runs, and what is not measured |
+| [Release](release.md) | How-to and reference | Versioning, deployment, security posture, and the release checklist |
+
+## Evidence
+
+| Document | What it records |
+|---|---|
+| [Verification](verification.md) | The PROVEN, PROPERTY, and INTEGRATION tiers, the coverage manifest, and the contributor protocol |
+| [Gap analysis](research/gap-analysis.md) | Where the system stands against SmithDB and Brainstore, dated 2026-10-31 |
+| [Path schema decision](research/adr-path-schema.md) | The decision trail for inferred span paths, dated 2026-11-15 |
+| [Custom schemas decision](research/adr-custom-schemas.md) | The decision trail for typed tables and eval storage, dated 2026-10-31 |
+| [Formal verification brief](research/formal-verification-brief.md) | Tool selection for the verification program |
+| [FV implementation report](research/fv-implementation-report.md) | First results from the verification program |
+
+The research documents are dated history. Where they disagree with the current
+code, the current code and the documents above win. For example, the custom
+schemas decision says a field type cannot change; the implementation now
+migrates segments when a type changes.
+
+## Run it
+
+```bash
+cargo run --release -p tracelake-server
+```
+
+The server listens on `127.0.0.1:8080` and writes to `./tracelake-data`. Ingest
+a span with the example in the [API guide](api.md#example-session), then fetch
+it back.
+
+Build, test, and benchmark:
+
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run --release -p tracelake-bench -- --dataset smoke
+cargo run --release -p schema-tour
+```
+
+## Documentation site
+
+The static site in `site/` is generated from the repository Markdown:
+
+```bash
+python3 site/build.py
+python3 -m http.server -d site 8080
+```
+
+Add a page by adding it to `PAGES` in `site/build.py`. Rebuild the site after a
+docs change so the HTML matches the Markdown.

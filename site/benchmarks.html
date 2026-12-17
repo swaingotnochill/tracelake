@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Benchmarks - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a class="active" href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="benchmarks">Benchmarks</h1>
+<p>Benchmarks are the product contract. A trace database is useful only if a full trace loads quickly, a filtered list returns the right rows, and text search finds the prompt. This document records the harness, the datasets, the measured runs, and the claims the numbers do and do not support.</p>
+<p>Three rules apply to every number here:</p>
+<ul><li>Correctness comes first. Each phase asserts a count derived from the corpus. A fast wrong answer is a failed run.</li><li>The dataset shape and store are disclosed next to the result. A number without them is not comparable.</li><li>Warm-cache and cold-cache runs are separate. "Cold" in the harness means a fresh hot store, not a cold object-store connection.</li></ul>
+<h2 id="competitor-reference">Competitor reference</h2>
+<p>These are vendor-published numbers, checked on 2026-06-03. They are not reproduced here. They set the workload shape, not a like-for-like score.</p>
+<table><thead><tr><th>Workload</th><th>SmithDB</th><th>Brainstore</th><th>Note</th></tr></thead><tbody><tr><td>Trace tree load</td><td>P50 92 ms / P99 595 ms</td><td>Not published in the same shape</td><td>Full trace inspection</td></tr><tr><td>Single run load</td><td>P50 71 ms / P99 358 ms</td><td>Span load 346 ms at 3.9M traces</td><td>One run or span payload</td></tr><tr><td>Runs filtering</td><td>P50 82 ms / P99 434 ms</td><td>Not published in the same shape</td><td>Status, model, metadata, feedback, tags, time</td></tr><tr><td>Trace ingestion</td><td>P50 630 ms / P99 1.47 s</td><td>Write latency 6,984 ms at 3.9M traces</td><td>Durable ACK and read-after-write measured separately</td></tr><tr><td>Full-text search</td><td>P50 400 ms / P99 870 ms</td><td>401 ms at 3.9M traces</td><td>Prompt, output, error, tool text</td></tr><tr><td>Threads filtering</td><td>P50 131 ms / P95 268 ms</td><td>Not published in the same shape</td><td>Multi-trace conversations</td></tr></tbody></table>
+<p>Sources:</p>
+<ul><li>https://www.langchain.com/blog/introducing-smithdb</li><li>https://www.braintrust.dev/blog/brainstore-benchmarks</li><li>https://www.braintrust.dev/blog/brainstore-architecture</li></ul>
+<h2 id="targets">Targets</h2>
+<p>These are the targets the design aims at, not results. A target becomes a result only when a run in the section below meets it with a disclosed dataset.</p>
+<table><thead><tr><th>Workload</th><th>Target</th></tr></thead><tbody><tr><td>Trace tree load, hot cache</td><td>P50 &lt; 75 ms / P99 &lt; 500 ms</td></tr><tr><td>Trace tree load, cold object store</td><td>P50 &lt; 150 ms / P99 &lt; 750 ms</td></tr><tr><td>Single span load</td><td>P50 &lt; 60 ms / P99 &lt; 300 ms</td></tr><tr><td>Runs filtering</td><td>P50 &lt; 65 ms / P99 &lt; 350 ms</td></tr><tr><td>Recent failed traces, limit 100</td><td>P50 &lt; 75 ms / P99 &lt; 400 ms</td></tr><tr><td>Full-text search, top 50</td><td>P50 &lt; 300 ms / P99 &lt; 750 ms</td></tr><tr><td>Threads filtering</td><td>P50 &lt; 100 ms / P95 &lt; 220 ms</td></tr><tr><td>Hydrate 100 matching traces</td><td>P50 &lt; 250 ms / P99 &lt; 1 s</td></tr><tr><td>p95 latency by model or tool</td><td>P50 &lt; 100 ms / P99 &lt; 500 ms</td></tr><tr><td>Cost or tokens by model</td><td>P50 &lt; 100 ms / P99 &lt; 500 ms</td></tr><tr><td>Fresh read-after-write visibility</td><td>Visible &lt; 1 s, no compaction wait</td></tr><tr><td>Trace ingest latency</td><td>P50 &lt; 500 ms / P99 &lt; 1.2 s</td></tr><tr><td>Sustained ingest</td><td>&gt; 100k spans/s, stretch &gt; 500k spans/s</td></tr><tr><td>Compaction</td><td>Keeps up with ingest with &lt; 15 min lag</td></tr></tbody></table>
+<p>The measured runs use an in-memory store and therefore do not test the cold object-store targets.</p>
+<h2 id="harness">Harness</h2>
+<p>Run the suite:</p>
+<pre><code class="language-bash">cargo run --release -p tracelake-bench -- --dataset smoke
+cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
+cargo run --release -p tracelake-bench -- --dataset smoke --store env</code></pre>
+<p>The default corpus, with no <code>--dataset</code> flag, is 2,000 traces x 10 spans x 2 KiB per payload field. A named preset replaces that shape.</p>
+<table><thead><tr><th>Flag</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--dataset smoke</code></td><td>200 traces, 10 spans, 1 KiB per payload field</td></tr><tr><td><code>--dataset d1</code></td><td>10,000 traces, 20 spans, 1 KiB</td></tr><tr><td><code>--dataset d2</code></td><td>3.9M traces, 20 spans, 10 KiB</td></tr><tr><td><code>--dataset d3</code></td><td>50M traces, 20 spans, 10 KiB</td></tr><tr><td><code>--traces N</code></td><td>Override the trace count</td></tr><tr><td><code>--spans N</code></td><td>Override spans per trace</td></tr><tr><td><code>--payload N</code></td><td>Override bytes per input and output field</td></tr><tr><td><code>--iterations N</code></td><td>Concurrent-search iterations. Default 20.</td></tr><tr><td><code>--concurrency N</code></td><td>Concurrent-search workers. Default 4.</td></tr><tr><td><code>--store memory</code></td><td>In-memory object store. This is the default.</td></tr><tr><td><code>--store env</code></td><td>Use <code>TRACELAKE_STORE</code> and its settings</td></tr><tr><td><code>--scorecard PATH</code></td><td>Machine-readable result. Default <code>target/tracelake-bench-scorecard.json</code>.</td></tr></tbody></table>
+<p>The generator uses one tenant (<code>tenant-bench</code>), one namespace (<code>default</code>), two models, and <code>user_id</code> values <code>user-0</code> through <code>user-49</code>. Every ninth trace has one error span with the text <code>tool timeout after 30s</code>. Input and output payloads repeat realistic sentences, so the text index has real terms to tokenize.</p>
+<p>The oracle is computed from the generated corpus before any query runs. It records:</p>
+<ul><li>Traces with an error span.</li><li>Traces with a span whose <code>attributes.user_id</code> is <code>user-1</code>.</li><li>Traces whose text contains <code>timeout</code>.</li><li>Model groups among the <code>user-1</code> traces.</li></ul>
+<p>Every single-shot search phase compares its result count to <code>min(oracle, limit)</code>. The concurrent phase reports latency only. The aggregate compares its group count exactly. A mismatch fails the run.</p>
+<p>Phases, in order:</p>
+<ol><li>Ingest the whole corpus in one batch.</li><li>Fetch 100 traces from the hot store.</li><li>Search <code>status=error</code> on the hot store.</li><li>Search <code>attributes.user_id=user-1</code> on the hot store.</li><li>Compact.</li><li>Fetch one trace from a fresh empty hot store.</li><li>Fetch 100 traces from that reader.</li><li>Search <code>status=error</code> on the compacted data.</li><li>Run concurrent searches.</li><li>Search the path filter on the compacted data.</li><li>Search <code>timeout</code> through the text index.</li><li>Aggregate spans grouped by model with the path filter.</li></ol>
+<p>"Cold" here means a reader with no hot data. In the default run the object store is still in memory, so the timings exclude network latency. A production S3 run adds one or more GETs per range, roughly 20 to 80 ms each on a cold connection.</p>
+<h2 id="measured-runs">Measured runs</h2>
+<h3 id="2026-11-21-current-build">2026-11-21, current build</h3>
+<p>Commit <code>31354dc</code> on <code>main</code>. Machine: Apple Silicon, macOS. Release build. In-memory object store. Other work was running on the machine, so absolute times are inflated; ratios hold.</p>
+<p>Smoke corpus, 200 traces x 10 spans, 1 KiB per payload field, about 5 MB serialized:</p>
+<pre><code class="language-text">ingest:                  94.7 ms    21,123 spans/s
+compact:                893.5 ms     2,238 spans/s, 1 segment
+fetch_cold_first:       192 us      10 spans
+fetch_hot:               56 us/trace
+fetch_cold_warm:         51 us/trace
+search_hot:              9.0 ms     23 traces
+search_cold:            10.4 ms     23 traces
+search_concurrent:      p50 11.1 ms, p95 15.1 ms, p99 16.1 ms
+path_search_hot:         8.8 ms     4 traces
+path_search_cold:      390 us       4 traces
+text_search_cold:       14.2 ms     23 traces
+aggregate_spans:        19.2 ms     1 group</code></pre>
+<p>Scaled D1 subset, 1,000 traces x 10 spans, 1 KiB per payload field, about 26 MB serialized:</p>
+<pre><code class="language-text">ingest:                 70.2 ms    142,442 spans/s
+compact:               921.0 ms     10,858 spans/s, 1 segment
+fetch_cold_first:      138.9 us     10 spans
+fetch_hot:              44 us/trace
+fetch_cold_warm:        54 us/trace
+search_hot:             38.5 ms     100 of 112 traces (limit 100)
+search_cold:            37.2 ms     100 of 112 traces
+search_concurrent:      p50 46.0 ms, p95 65.4 ms, p99 67.9 ms
+path_search_hot:        40.7 ms     20 traces
+path_search_cold:        1.3 ms     20 traces
+text_search_cold:       85.5 ms     100 of 112 traces
+aggregate_spans:         6.6 ms     1 group</code></pre>
+<p>What the numbers show:</p>
+<ul><li>A hot fetch is tens of microseconds. A compacted fetch is the same order, because it reads one trace block, not the whole pack. The first compacted fetch varies with cache state: the scorecard runs recorded 93 ms and 376 ms on a cold pack cache, while the warm-cache runs in these tables recorded a few hundred microseconds.</li><li>A path filter on compacted data is much cheaper than a structural search. The path index returns 20 candidate trace ids; only those traces are read.</li><li>The hot path filter is slower than the cold one. It scans the hot spans directly; there is no hot path index.</li><li>A structural search still reads the whole pack for each matching segment. Its cost follows segment size. The time filter and path index are what keep it bounded.</li><li>Text search over a 26 MB segment costs about 85 ms for 100 traces. The index is unpacked and opened per segment per query.</li></ul>
+<h3 id="2026-11-16-production-shaped-suite">2026-11-16, production-shaped suite</h3>
+<p>The harness gained named presets, an exact oracle, an external-store mode, and a scorecard. Scaled D1 subset, release build, in-memory store:</p>
+<pre><code class="language-text">dataset: 1,000 traces x 10 spans = 10,000 spans, 1 KiB per payload field, ~26 MB
+oracle: 112 failed traces, 20 user-1 traces, 112 text matches, 1 aggregate group
+ingest: 64 ms (155k spans/s)
+compact: 518 ms (19.3k spans/s)
+fetch_hot: 43 us/trace
+fetch_cold_warm: 68 us/trace
+search_cold (status=error): 43.4 ms, 100 of 112 traces
+search_concurrent (10 iterations, concurrency 4): p50 52.9 ms, p99 61.6 ms
+path_search_cold (attributes.user_id=user-1): 1.3 ms, 20 traces
+text_search_cold ("timeout"): 39.7 ms, 100 of 112 traces
+aggregate_spans (group by model, path-filtered): 7.0 ms, 1 group</code></pre>
+<p>The same smoke corpus ran against a local filesystem store through <code>--store env</code> and completed every phase. A MinIO run uses the same mode; a live MinIO run is not recorded here.</p>
+<h3 id="2026-11-15-path-filter-run">2026-11-15, path filter run</h3>
+<p>Small smoke run, same machine and in-memory store, release build:</p>
+<pre><code class="language-text">dataset: 200 traces x 10 spans = 2,000 spans, 1 KiB per payload field, ~5 MB
+ingest: 110 ms (18.1k spans/s)
+compact: 377 ms (5.3k spans/s)
+fetch_hot: 83 us/trace
+fetch_cold_warm: 74 us/trace
+search_cold (status=error): 9.8 ms, 23 traces
+search_concurrent (20 iterations, concurrency 4): p50 8.4 ms, p95 10.3 ms, p99 10.4 ms
+path_search_hot (attributes.user_id=user-1): 11.5 ms, 4 traces
+path_search_cold (attributes.user_id=user-1): 484 us, 4 traces
+text_search_cold ("timeout"): 10.9 ms, 23 traces
+aggregate_spans (group by model, path-filtered): 19.2 ms, 1 group</code></pre>
+<h3 id="2026-10-31-range-read-fix">2026-10-31, range-read fix</h3>
+<p>Before the fix, a cold fetch read and checksummed the entire segment pack. The cost was linear in pack size and independent of trace size:</p>
+<table><thead><tr><th>Corpus</th><th>Pack size</th><th>Cold fetch per trace</th></tr></thead><tbody><tr><td>100 traces</td><td>4 MB</td><td>1.15 ms</td></tr><tr><td>500 traces</td><td>23 MB</td><td>5.1 ms</td></tr><tr><td>1,000 traces</td><td>46 MB</td><td>9.9 ms</td></tr></tbody></table>
+<p>The fix added a per-block CRC to the pack directory and changed fetch to three range reads: header, directory, and the one block. After the fix:</p>
+<table><thead><tr><th>Corpus</th><th>Pack size</th><th>Cold fetch per trace</th></tr></thead><tbody><tr><td>100 traces</td><td>4 MB</td><td>160 us</td></tr><tr><td>1,000 traces</td><td>46 MB</td><td>135 us</td></tr></tbody></table>
+<p>That is about 60 times faster at 46 MB, and the cost now follows the trace. A unit test pins the corruption behavior: a bad block is reported even when the whole-pack footer has been restamped.</p>
+<h2 id="record-and-schema-workloads">Record and schema workloads</h2>
+<h3 id="schema-tour">Schema tour</h3>
+<p><code>cargo run --release -p schema-tour</code> exercises two span path schemas and two record table schemas in one process. Timings are the p50 and p95 of 15 iterations after compaction.</p>
+<table><thead><tr><th>Scenario</th><th>Phase</th><th>p50</th><th>p95</th><th>Oracle</th></tr></thead><tbody><tr><td>support-agent</td><td>span ingest</td><td>185 ms</td><td>185 ms</td><td>1,800 spans</td></tr><tr><td>coding-agent</td><td>record ingest</td><td>205 ms</td><td>205 ms</td><td>520 records</td></tr><tr><td>all</td><td>compact</td><td>809 ms</td><td>809 ms</td><td>2 span segments, 2 record segments</td></tr><tr><td>support-agent</td><td>search status=error</td><td>6.2 ms</td><td>12.0 ms</td><td>24 traces</td></tr><tr><td>support-agent</td><td>path filter + rollup projection</td><td>1.5 ms</td><td>1.6 ms</td><td>15 traces</td></tr><tr><td>support-agent</td><td>attribute text filter</td><td>5.4 ms</td><td>6.8 ms</td><td>64 traces</td></tr><tr><td>support-agent</td><td>aggregate by region</td><td>4.7 ms</td><td>5.6 ms</td><td>3 regions</td></tr><tr><td>coding-agent</td><td>repo filter + sum rollup</td><td>2.1 ms</td><td>9.2 ms</td><td>50 traces</td></tr><tr><td>coding-agent</td><td>declared text path</td><td>6.0 ms</td><td>11.4 ms</td><td>75 traces</td></tr><tr><td>coding-agent</td><td>aggregate lines by repo</td><td>3.7 ms</td><td>6.1 ms</td><td>3 repositories</td></tr><tr><td>rag-documents</td><td>typed range query</td><td>0.9 ms</td><td>3.2 ms</td><td>40 records</td></tr><tr><td>code-reviews</td><td>typed boolean query</td><td>0.2 ms</td><td>1.7 ms</td><td>80 records</td></tr><tr><td>rag-documents</td><td>aggregate by source</td><td>2.4 ms</td><td>3.5 ms</td><td>3 sources</td></tr></tbody></table>
+<p>The scorecard is <code>target/schema-tour-benchmark.json</code>. It records the declared paths, materialized columns, text paths, rollups, table fields, and every result row.</p>
+<h3 id="record-queries">Record queries</h3>
+<p>Ten segments of 1,000 records each, about 2.4 KB per record, in-memory object store, release build, machine under load. Median of five alternating runs:</p>
+<table><thead><tr><th>Query</th><th>Median</th><th>Range</th></tr></thead><tbody><tr><td>All 17 fields, no filter</td><td>208 ms</td><td>194 to 210 ms</td></tr><tr><td>2 fields, no filter</td><td>33 ms</td><td>31 to 33 ms</td></tr><tr><td>2 fields, filter matching every segment</td><td>32 ms</td><td>30 to 35 ms</td></tr><tr><td>2 fields, filter pruning 9 of 10 segments</td><td>2.7 ms</td><td>2.6 to 3.0 ms</td></tr><tr><td>Point lookup (bloom over 10 segments, one pack read)</td><td>0.67 ms</td><td>0.60 to 1.00 ms</td></tr></tbody></table>
+<p>The limiter is JSON decoding and allocation, not object-store I/O, because the store is in memory. Pruning removes whole pack reads, so it cuts both decoding and I/O. Projection skips the JSON parse of fields nobody asked for. With S3, add one GET per scanned pack.</p>
+<h2 id="what-is-not-measured">What is not measured</h2>
+<ul><li>Full D2 (3.9M traces) and D3 (50M traces). The presets exist; the runs need machines this project has not used.</li><li>A cold S3 or GCS run with network latency, request cost, and cache behavior. The S3 code path has been exercised against an S3-compatible emulator, not benchmarked at scale.</li><li>Threads filtering. The API has no thread field yet.</li><li>OTLP and SDK ingest.</li><li>Cache hit rate, object-store operation counts, CPU, memory, and storage amplification per file kind.</li><li>Compaction throughput at sustained ingest. The runs above compact a fixed corpus once.</li><li>Cross-process read-after-write freshness. The hot fetches run in the writing process; the read-only reader path is not measured.</li><li>Tail latency under mixed concurrent workloads. The concurrent phase runs one query shape.</li></ul>
+<p>An earlier benchmark plan listed W1 through W10 and D1 through D5. The harness implements the phases above, not that full plan. Treat the missing rows as open work, not as passing tests.</p>
+<h2 id="reporting-rules">Reporting rules</h2>
+<p>A published result includes:</p>
+<ul><li>The commit.</li><li>The dataset shape. The generator is deterministic and has no seed flag.</li><li>The store and whether it is memory, local disk, or remote.</li><li>The cache state and how it was cleared.</li><li>The oracle and whether it passed.</li><li>The unit. "100 traces" is not "100 traces per second."</li><li>The competitor number with its source and date.</li></ul>
+<p>Do not claim TraceLake beats SmithDB or Brainstore unless the workload shape matches, the dataset scale is disclosed, correctness passed, and warm and cold behavior are separated. The competitor table is reference, not a result.</p>
+<h2 id="reproduce">Reproduce</h2>
+<pre><code class="language-bash">cargo run --release -p tracelake-bench -- --dataset smoke
+cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
+cargo run --release -p tracelake-bench -- --dataset smoke --store env
+cargo run --release -p schema-tour</code></pre>
+<p>The output states the dataset shape, elapsed time, rate, a correctness count derived from the corpus, and the scorecard path. Keep the scorecard with any result you publish.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

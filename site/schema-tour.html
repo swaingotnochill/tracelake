@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schema tour - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a class="active" href="schema-tour.html">Schema tour</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="schema-tour">Schema tour</h1>
+<p>A standalone TraceLake walkthrough with three different schemas in one process:</p>
+<table><thead><tr><th>Namespace / table</th><th>Shape</th><th>What it demonstrates</th></tr></thead><tbody><tr><td><code>acme/support</code> spans</td><td><code>user_id</code>, <code>region</code>, <code>latency_ms</code>, <code>score</code>, <code>tool_output</code></td><td>typed path filters, materialized aggregation columns, a declared full-text path, and a <code>trace.max_latency</code> max rollup</td></tr><tr><td><code>acme/coding</code> spans</td><td><code>repo</code>, <code>language</code>, <code>file_path</code>, <code>lines_changed</code>, <code>quality</code>, <code>tests_passed</code></td><td>another span schema with a declared text path and a <code>trace.total_lines</code> sum rollup</td></tr><tr><td><code>acme/support/rag_documents</code></td><td><code>doc_id</code> PK, <code>source</code>, <code>tokens</code>, <code>relevance</code>, <code>grounded</code>, <code>citation</code></td><td>a typed record table with a range query and grouped aggregation</td></tr><tr><td><code>acme/coding/code_reviews</code></td><td><code>review_id</code> PK, <code>repo</code>, <code>score</code>, <code>approved</code>, <code>comments</code></td><td>a second record table with boolean equality</td></tr></tbody></table>
+<p>The program:</p>
+<ol><li>Infers span path schemas, declares flags and rollups, then writes spans.</li><li>Registers both table schemas and writes records.</li><li>Checks hot-read oracles before compaction.</li><li>Compacts spans and records.</li><li>Repeats every query against compacted data and compares its count to an oracle computed from the generated corpus.</li><li>Benchmarks each workload (15 iterations) and writes <code>target/schema-tour-benchmark.json</code>.</li></ol>
+<p>Run it:</p>
+<pre><code class="language-bash">cargo run --release -p schema-tour</code></pre>
+<p>Expected shape of the output:</p>
+<pre><code class="language-text">| Scenario | Phase | p50 | p95 | Oracle |
+|---|---|---|---|---|
+| support-agent | span ingest | ... | ... | 1800 spans |
+| support-agent | search status=error | ... | ... | 24 traces |
+| support-agent | path filter + rollup projection | ... | ... | 15 traces |
+| support-agent | attribute text filter | ... | ... | ... traces |
+| support-agent | aggregate by region | ... | ... | 3 regions |
+| coding-agent | repo filter + sum rollup | ... | ... | 50 traces |
+| coding-agent | declared text path | ... | ... | 75 traces |
+| coding-agent | aggregate lines by repo | ... | ... | 3 repositories |
+| rag-documents | typed range query | ... | ... | 40 records |
+| code-reviews | typed boolean query | ... | ... | 80 records |
+| rag-documents | aggregate by source | ... | ... | 3 sources |</code></pre>
+<p>Absolute timings depend on the machine; the point is that each row names its oracle and the scorecard records the schema that produced it.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

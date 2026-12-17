@@ -18,8 +18,9 @@ page by adding it to `PAGES` in `build.py`.
 Generated pages:
 
 - `index.html`
-- `overview.html`, `development.html`, `evals.html`
-- `api.html`, `schemas.html`
-- `architecture.html`
-- `alpha.html`, `performance.html`, `security.html`, `verification.html`, `benchmark.html`
-- `gap-analysis.html`, `adr.html`, `grounding.html`, `fv-brief.html`, `rocq.html`, `fv-report.html`
+- `overview.html`, `development.html`, `evals.html`, `schema-tour.html`
+- `api.html`, `schemas.html`, `storage.html`
+- `architecture.html`, `internals.html`
+- `benchmarks.html`, `release.html`, `verification.html`
+- `research.html`, `gap-analysis.html`, `adr.html`, `grounding.html`,
+  `adr-path-schema.html`, `fv-brief.html`, `rocq.html`, `fv-report.html`
