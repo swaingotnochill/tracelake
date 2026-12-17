@@ -7,8 +7,11 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { authStore } from "./lib/authStore";
 import { rememberInitialAddress } from "./lib/initialAddress";
 import { router } from "./router";
+import { applyTheme, getInitialTheme } from "./lib/theme";
+import "@fontsource-variable/geist";
 import "./styles.css";
 
+applyTheme(getInitialTheme());
 rememberInitialAddress();
 
 const queryClient = new QueryClient({

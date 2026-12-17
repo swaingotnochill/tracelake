@@ -10,6 +10,7 @@ import { useWindowSize } from "../lib/hooks";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { Sidebar } from "./Sidebar";
 import { Splitter } from "./Splitter";
+import { ThemeToggle } from "./ThemeToggle";
 import { TokenDialog } from "./TokenDialog";
 
 /** The frame every page lives in: top bar, sidebar, the page, and the token dialog. */
@@ -27,6 +28,7 @@ export function Shell() {
           <img src="/ui/favicon.svg" alt="" width={20} height={20} /> TraceLake
         </Link>
         <span className="spacer" />
+        <ThemeToggle />
         <span className="topbar-note" title="Dates and times on every page are shown in this time zone, the one this browser is set to" data-testid="time-zone">
           Times in {timeZone}
         </span>
