@@ -2,7 +2,7 @@
 //! `stats_may_overlap`). Lives as a child module of `search` because those
 //! helpers are private and unreachable from integration tests.
 
-use super::{TraceSearch, span_matches, stats_may_overlap};
+use super::{TraceSearch, span_matches, stats_may_overlap, worst_status};
 use chrono::DateTime;
 use proptest::prelude::*;
 use tracelake_core::{SegmentStats, Span, SpanStatus, SpanType};
@@ -83,6 +83,33 @@ proptest! {
                  [{query_start}, {query_end}]"
             );
         }
+    }
+
+    /// S-WORST: the worst status of a set of spans is `error` if any span
+    /// failed, else `timeout` if any timed out, else `ok`, whatever the
+    /// order of the spans; no spans at all is `ok`.
+    #[test]
+    fn worst_status_ranks_error_over_timeout_over_ok(
+        statuses in proptest::collection::vec(status(), 0..=8),
+        rotation in 0usize..8,
+    ) {
+        let spans: Vec<Span> = statuses
+            .iter()
+            .map(|status| make_span(0, status.clone(), None))
+            .collect();
+        let expected = if statuses.contains(&SpanStatus::Error) {
+            SpanStatus::Error
+        } else if statuses.contains(&SpanStatus::Timeout) {
+            SpanStatus::Timeout
+        } else {
+            SpanStatus::Ok
+        };
+
+        prop_assert_eq!(worst_status(&spans), expected.clone());
+
+        let mut rotated = spans.clone();
+        rotated.rotate_left(rotation % spans.len().max(1));
+        prop_assert_eq!(worst_status(&rotated), expected);
     }
 
     /// S-MATCH (unset): with every filter unset, any span matches.

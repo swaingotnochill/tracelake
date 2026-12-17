@@ -14,6 +14,14 @@ const RECORD_ROOT: &str = "v1/r/";
 /// First path segment of every tombstone key.
 const TOMBSTONE_ROOT: &str = "v1/d/";
 
+/// First path segment of every namespace statistics key.
+const NAMESPACE_STATS_ROOT: &str = "v1/n/";
+
+/// Key that marks a hot store whose namespace statistics cover every
+/// namespace. It sits under the statistics root but outside the `t/` subtree
+/// that holds the statistics, so no statistics prefix matches it.
+const NAMESPACE_STATS_MARKER: &str = "v1/n/complete";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Decoded components of a SlateDB span storage key.
 pub struct SpanKey {
@@ -347,6 +355,119 @@ pub fn trace_prefix(tenant_id: &str, namespace: &str, trace_id: &str) -> Result<
     Ok(format!("{SPAN_KEY_VERSION}/t/{tenant_id}/ns/{namespace}/tr/{trace_id}/sp/").into_bytes())
 }
 
+/// Roots under which a hot-store key names its tenant and namespace, each with
+/// the marker that precedes the tenant: span keys have none, record and
+/// tombstone keys have `t/`.
+const NAMESPACED_ROOTS: [(&str, &str); 3] =
+    [(SPAN_ROOT, ""), (RECORD_ROOT, "t/"), (TOMBSTONE_ROOT, "t/")];
+
+/// Byte that sorts immediately after the `/` delimiter. Appended to
+/// `.../ns/{namespace}` it gives a key past every key of that namespace and
+/// before the next namespace that could follow it.
+const AFTER_DELIMITER: u8 = b'/' + 1;
+
+/// Tenant and namespace that own one span, record, or tombstone key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyNamespace {
+    pub tenant_id: String,
+    pub namespace: String,
+    /// Smallest key under the same root that sorts after every key of this
+    /// namespace; seeking there skips the rest of the namespace.
+    pub next_namespace_key: Vec<u8>,
+}
+
+/// Returns the span, record, and tombstone key prefixes, limited to one tenant
+/// when one is given. Every hot-store key that belongs to a namespace starts
+/// with one of them.
+pub fn namespaced_key_prefixes(tenant_id: Option<&str>) -> Result<Vec<Vec<u8>>, KeyError> {
+    if let Some(tenant_id) = tenant_id {
+        validate_segment("tenant_id", tenant_id)?;
+    }
+
+    Ok(NAMESPACED_ROOTS
+        .iter()
+        .map(|(root, marker)| match tenant_id {
+            Some(tenant_id) => format!("{root}{marker}{tenant_id}/").into_bytes(),
+            None => format!("{root}{marker}").into_bytes(),
+        })
+        .collect())
+}
+
+/// Decodes the tenant and namespace of a span, record, or tombstone key
+/// without parsing the rest of it.
+pub fn decode_key_namespace(key: &[u8]) -> Result<KeyNamespace, KeyError> {
+    let text = std::str::from_utf8(key).map_err(|_| KeyError::InvalidUtf8)?;
+    let rest = NAMESPACED_ROOTS
+        .iter()
+        .find_map(|(root, marker)| text.strip_prefix(root)?.strip_prefix(marker))
+        .ok_or(KeyError::InvalidFormat)?;
+
+    let mut parts = rest.splitn(4, '/');
+    let (Some(tenant_id), Some("ns"), Some(namespace), Some(_)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(KeyError::InvalidFormat);
+    };
+    validate_segment("tenant_id", tenant_id)?;
+    validate_segment("namespace", namespace)?;
+
+    let namespace_end = text.len() - rest.len() + tenant_id.len() + "/ns/".len() + namespace.len();
+    let mut next_namespace_key = key[..namespace_end].to_vec();
+    next_namespace_key.push(AFTER_DELIMITER);
+
+    Ok(KeyNamespace {
+        tenant_id: tenant_id.to_string(),
+        namespace: namespace.to_string(),
+        next_namespace_key,
+    })
+}
+
+/// Storage key of one namespace's write statistics:
+/// `v1/n/t/{tenant}/ns/{namespace}`.
+pub fn encode_namespace_stats_key(tenant_id: &str, namespace: &str) -> Result<Vec<u8>, KeyError> {
+    validate_segment("tenant_id", tenant_id)?;
+    validate_segment("namespace", namespace)?;
+    Ok(format!("{NAMESPACE_STATS_ROOT}t/{tenant_id}/ns/{namespace}").into_bytes())
+}
+
+/// Decodes a namespace statistics key into its tenant and namespace.
+pub fn decode_namespace_stats_key(key: &[u8]) -> Result<(String, String), KeyError> {
+    let text = std::str::from_utf8(key).map_err(|_| KeyError::InvalidUtf8)?;
+    let rest = text
+        .strip_prefix(NAMESPACE_STATS_ROOT)
+        .and_then(|rest| rest.strip_prefix("t/"))
+        .ok_or(KeyError::InvalidFormat)?;
+
+    let mut parts = rest.split('/');
+    let (Some(tenant_id), Some("ns"), Some(namespace), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(KeyError::InvalidFormat);
+    };
+    validate_segment("tenant_id", tenant_id)?;
+    validate_segment("namespace", namespace)?;
+
+    Ok((tenant_id.to_string(), namespace.to_string()))
+}
+
+/// Returns the byte prefix of every namespace statistics key, limited to one
+/// tenant when one is given. It never matches the marker key.
+pub fn namespace_stats_prefix(tenant_id: Option<&str>) -> Result<Vec<u8>, KeyError> {
+    match tenant_id {
+        Some(tenant_id) => {
+            validate_segment("tenant_id", tenant_id)?;
+            Ok(format!("{NAMESPACE_STATS_ROOT}t/{tenant_id}/ns/").into_bytes())
+        }
+        None => Ok(format!("{NAMESPACE_STATS_ROOT}t/").into_bytes()),
+    }
+}
+
+/// Key whose presence says the namespace statistics cover every namespace in
+/// the hot store. It is not a statistics key and belongs to no namespace.
+pub fn namespace_stats_marker_key() -> &'static [u8] {
+    NAMESPACE_STATS_MARKER.as_bytes()
+}
+
 /// Builds the canonical storage key for a span.
 pub fn encode_span_storage_key(span: &Span) -> Result<Vec<u8>, KeyError> {
     encode_span_key(
@@ -542,6 +663,73 @@ mod tests {
         assert!(key.starts_with(&namespace_prefix("tenant-1", "default").unwrap()));
         assert!(key.starts_with(&trace_prefix("tenant-1", "default", "trace-1").unwrap()));
         assert!(!key.starts_with(&trace_prefix("tenant-1", "default", "trace-2").unwrap()));
+    }
+
+    #[test]
+    fn every_key_kind_decodes_its_namespace() {
+        let keys = [
+            encode_span_key("tenant-1", "prod", "trace-1", 42, "span-1").unwrap(),
+            encode_record_key("tenant-1", "prod", "runs", "r-1").unwrap(),
+            encode_trace_tombstone_key("tenant-1", "prod", "trace-1").unwrap(),
+            encode_record_tombstone_key("tenant-1", "prod", "runs", "r-1").unwrap(),
+        ];
+
+        for key in keys {
+            let owner = decode_key_namespace(&key).expect("key should decode");
+            assert_eq!(owner.tenant_id, "tenant-1");
+            assert_eq!(owner.namespace, "prod");
+            assert!(owner.next_namespace_key.as_slice() > key.as_slice());
+        }
+    }
+
+    #[test]
+    fn the_next_namespace_key_skips_only_its_own_namespace() {
+        let key = encode_span_key("t", "a", "trace-9", 9, "span-9").unwrap();
+        let next = decode_key_namespace(&key).unwrap().next_namespace_key;
+
+        let same = encode_span_key("t", "a", "zzz", i64::MAX, "zzz").unwrap();
+        assert!(same < next);
+        for later in ["a0", "aa", "b"] {
+            let other = encode_span_key("t", later, "trace-1", 0, "span-1").unwrap();
+            assert!(other >= next, "namespace {later} must not be skipped");
+        }
+        let other_tenant = encode_span_key("u", "a", "trace-1", 0, "span-1").unwrap();
+        assert!(other_tenant > next);
+    }
+
+    #[test]
+    fn namespaced_prefixes_cover_every_key_kind() {
+        let keys = [
+            encode_span_key("tenant-1", "prod", "trace-1", 42, "span-1").unwrap(),
+            encode_record_key("tenant-1", "prod", "runs", "r-1").unwrap(),
+            encode_trace_tombstone_key("tenant-1", "prod", "trace-1").unwrap(),
+        ];
+        let all = namespaced_key_prefixes(None).unwrap();
+        let own = namespaced_key_prefixes(Some("tenant-1")).unwrap();
+        let other = namespaced_key_prefixes(Some("tenant-10")).unwrap();
+
+        for key in keys {
+            assert!(all.iter().any(|prefix| key.starts_with(prefix)));
+            assert!(own.iter().any(|prefix| key.starts_with(prefix)));
+            assert!(!other.iter().any(|prefix| key.starts_with(prefix)));
+        }
+        assert!(namespaced_key_prefixes(Some("a/b")).is_err());
+    }
+
+    #[test]
+    fn keys_outside_the_namespaced_roots_are_rejected() {
+        assert_eq!(
+            decode_key_namespace(b"v2/t/tenant/ns/prod/tr/x"),
+            Err(KeyError::InvalidFormat)
+        );
+        assert_eq!(
+            decode_key_namespace(b"v1/t/tenant/ns/prod"),
+            Err(KeyError::InvalidFormat)
+        );
+        assert_eq!(
+            decode_key_namespace(b"v1/r/tenant/ns/prod/tb/x"),
+            Err(KeyError::InvalidFormat)
+        );
     }
 
     #[test]
@@ -742,6 +930,49 @@ mod tests {
         assert_eq!(
             decode_record_key(b"v1/r/t/tenant-1/ns/default/tb/samples"),
             Err(KeyError::InvalidFormat)
+        );
+    }
+
+    #[test]
+    fn namespace_stats_key_round_trips_and_rejects_other_shapes() {
+        let key = encode_namespace_stats_key("tenant-1", "default").expect("key should encode");
+
+        assert_eq!(key, b"v1/n/t/tenant-1/ns/default");
+        assert_eq!(
+            decode_namespace_stats_key(&key),
+            Ok(("tenant-1".to_string(), "default".to_string()))
+        );
+        assert_eq!(
+            encode_namespace_stats_key("tenant-1", "a/b"),
+            Err(KeyError::SegmentContainsDelimiter { field: "namespace" })
+        );
+        for other in [
+            &b"v1/n/t/tenant-1/ns/default/extra"[..],
+            b"v1/n/t/tenant-1/ns",
+            b"v1/t/tenant-1/ns/default",
+            namespace_stats_marker_key(),
+        ] {
+            assert_eq!(
+                decode_namespace_stats_key(other),
+                Err(KeyError::InvalidFormat)
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_stats_prefixes_scope_one_tenant_and_skip_the_marker() {
+        let all = namespace_stats_prefix(None).expect("prefix should build");
+        let one = namespace_stats_prefix(Some("tenant-1")).expect("prefix should build");
+        let own = encode_namespace_stats_key("tenant-1", "default").expect("key should encode");
+        let longer = encode_namespace_stats_key("tenant-10", "default").expect("key should encode");
+
+        assert!(own.starts_with(&all) && longer.starts_with(&all));
+        assert!(own.starts_with(&one));
+        assert!(!longer.starts_with(&one));
+        assert!(!namespace_stats_marker_key().starts_with(&all));
+        assert_eq!(
+            namespace_stats_prefix(Some("..")),
+            Err(KeyError::ReservedSegment { field: "tenant_id" })
         );
     }
 }

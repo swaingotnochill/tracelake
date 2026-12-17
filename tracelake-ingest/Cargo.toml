@@ -11,8 +11,14 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 slatedb = "0.13.1"
 thiserror = "2.0.18"
-tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "sync", "time"] }
 tracelake-core = { version = "0.1.0", path = "../tracelake-core" }
+
+[features]
+# Test hooks for the chaos tests (`TraceLakeDb::put_unreadable_span_for_test`).
+# Never enable it in a build that serves real data.
+failpoints = []
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.52.3", features = ["test-util"] }

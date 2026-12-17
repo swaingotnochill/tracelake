@@ -1,5 +1,6 @@
 use crate::crc::checksum;
 use crate::span::{Span, Trace};
+use serde::de::DeserializeOwned;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use thiserror::Error;
@@ -351,6 +352,19 @@ pub fn decode_trace_block(
     block_crc32: u32,
     block_framed: bool,
 ) -> Result<Vec<Span>, TracePackError> {
+    decode_trace_block_as(block, span_count, block_crc32, block_framed)
+}
+
+/// Decodes one trace block into any type that deserializes from a span's
+/// JSON, verifying the checksum first. A type that names only some of
+/// [`Span`]'s fields reads those and skips the rest without building them,
+/// which is what a caller that needs a few small fields of every span wants.
+pub fn decode_trace_block_as<T: DeserializeOwned>(
+    block: &[u8],
+    span_count: u32,
+    block_crc32: u32,
+    block_framed: bool,
+) -> Result<Vec<T>, TracePackError> {
     let found = checksum(block);
     if found != block_crc32 {
         return Err(TracePackError::BlockChecksumMismatch {
@@ -437,6 +451,15 @@ impl TracePack<'_> {
     /// Returns the spans for one trace, or `None` when the pack does not hold
     /// it. Spans come back in the order they were encoded.
     pub fn read_trace(&self, trace_id: &str) -> Result<Option<Vec<Span>>, TracePackError> {
+        self.read_trace_as(trace_id)
+    }
+
+    /// Like [`Self::read_trace`], but decodes each span into `T`; see
+    /// [`decode_trace_block_as`].
+    pub fn read_trace_as<T: DeserializeOwned>(
+        &self,
+        trace_id: &str,
+    ) -> Result<Option<Vec<T>>, TracePackError> {
         let Some(block) = find_trace_block(self.directory, &self.header, trace_id)? else {
             return Ok(None);
         };
@@ -458,7 +481,7 @@ impl TracePack<'_> {
                 total: self.bytes.len(),
             })?;
 
-        decode_trace_block(
+        decode_trace_block_as(
             bytes,
             block.span_count,
             block.block_crc32,

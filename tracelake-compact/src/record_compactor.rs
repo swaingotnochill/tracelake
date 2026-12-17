@@ -1,8 +1,10 @@
 use crate::bloom_writer::build_record_bloom;
-use crate::compactor::CompactError;
-use crate::manifest_writer::{publish_manifest, read_record_manifest};
+use crate::compactor::{CompactError, SetAside};
+use crate::failpoint;
+use crate::manifest_lock::LocalManifests;
+use crate::manifest_writer::{ManifestHold, publish_held, read_record_manifest};
 use crate::record_stats_writer::build_record_stats;
-use crate::schema_store::{put_schema, read_schema};
+use crate::schema_store::{put_schema_with, read_schema};
 use slatedb::object_store::{ObjectStore, path::Path};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -116,6 +118,7 @@ pub struct RecordCompactor {
     store: Arc<dyn ObjectStore>,
     base_path: String,
     owner: String,
+    local: Option<LocalManifests>,
 }
 
 impl RecordCompactor {
@@ -123,17 +126,58 @@ impl RecordCompactor {
         Self {
             store,
             base_path: base_path.into(),
-            owner: crate::owner_token(),
+            owner: crate::process_owner(),
+            local: None,
         }
     }
 
+    /// Tells the compactor that its store is a local filesystem rooted at
+    /// `local`'s directory; see [`crate::Compactor::with_local_manifests`].
+    /// The lock file of a table is in the table's directory.
+    pub fn with_local_manifests(mut self, local: LocalManifests) -> Self {
+        self.owner = local.owner().to_string();
+        self.local = Some(local);
+        self
+    }
+
+    /// Holds a table's manifest directory for one compaction step.
+    async fn hold(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        table: &str,
+    ) -> Result<ManifestHold, CompactError> {
+        ManifestHold::take(
+            self.local.as_ref(),
+            &self.base_path,
+            tenant_id,
+            namespace,
+            Some(table),
+        )
+        .await
+    }
+
+    /// Compacts every hot record above its table's watermark, applies
+    /// tombstones, and returns the segments written. A pass ends by
+    /// rewriting the segments of every stored table whose manifest still
+    /// lists deleted records and that the pass did not visit: the state a
+    /// crash leaves between the publish of the tombstones and the end of
+    /// the rewrite. That costs one listing per stored namespace and one
+    /// manifest read per stored table in every pass. A table in which that
+    /// sweep fails, or which another compactor's lock file refuses, is left
+    /// alone for the pass, as [`crate::Compactor::compact`] describes for
+    /// namespaces.
     pub async fn compact(&self, db: &TraceLakeDb) -> Result<Vec<SegmentEntry>, CompactError> {
+        if self.local.as_ref().is_some_and(LocalManifests::is_retired) {
+            return Err(CompactError::Retired);
+        }
         let tombstones = self.collect_tombstones(db).await?;
         let deleted = deleted_ids(&tombstones);
         let groups = collect_record_groups(db, &self.store, &self.base_path, &deleted).await?;
 
         let mut written = Vec::with_capacity(groups.len());
         let mut handled: HashSet<(String, String, String)> = HashSet::new();
+        let mut set_aside = SetAside::default();
 
         for (group, watermark) in &groups {
             let location = (
@@ -141,26 +185,87 @@ impl RecordCompactor {
                 group.namespace.clone(),
                 group.table.clone(),
             );
+            if set_aside.contains(&location) {
+                continue;
+            }
             let table_tombstones = tombstones
                 .get(&location)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            written.push(
-                self.compact_group(db, group, watermark, table_tombstones)
-                    .await?,
-            );
-            handled.insert(location);
+            match self
+                .compact_group(db, group, watermark, table_tombstones)
+                .await
+            {
+                Ok(entry) => {
+                    written.push(entry);
+                    handled.insert(location);
+                }
+                Err(error) => set_aside.unless_locked(location, error)?,
+            }
         }
 
         for (location, table_tombstones) in &tombstones {
-            if handled.contains(location) {
+            if handled.contains(location) || set_aside.contains(location) {
                 continue;
             }
-            self.persist_tombstones(db, location, table_tombstones)
-                .await?;
+            match self
+                .persist_tombstones(db, location, table_tombstones)
+                .await
+            {
+                Ok(()) => {
+                    handled.insert(location.clone());
+                }
+                Err(error) => set_aside.unless_locked(location.clone(), error)?,
+            }
         }
 
-        Ok(written)
+        for (tenant_id, namespace) in
+            crate::list_namespace_dirs(&self.store, &self.base_path, None).await?
+        {
+            let tables =
+                crate::list_table_dirs(&self.store, &self.base_path, &tenant_id, &namespace).await;
+            let tables = match tables {
+                Ok(tables) => tables,
+                Err(error) => {
+                    eprintln!(
+                        "compaction leaves the tables of {tenant_id}/{namespace} alone in this pass: {error}"
+                    );
+                    continue;
+                }
+            };
+            for table in tables {
+                let location = (tenant_id.clone(), namespace.clone(), table);
+                if handled.contains(&location) || set_aside.contains(&location) {
+                    continue;
+                }
+                if let Err(error) = self.finish_rewrite(db, &location).await {
+                    let label = format!("table {}/{}/{}", location.0, location.1, location.2);
+                    set_aside.after_sweep(location, &label, error);
+                }
+            }
+        }
+
+        set_aside.finish(written)
+    }
+
+    /// Rewrites the segments of a table whose manifest lists deleted records
+    /// and that this pass has not visited.
+    async fn finish_rewrite(
+        &self,
+        db: &TraceLakeDb,
+        location: &(String, String, String),
+    ) -> Result<(), CompactError> {
+        let (tenant_id, namespace, table) = location;
+        let deleted =
+            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
+                .await?
+                .is_some_and(|manifest| !manifest.deleted.is_empty());
+        if !deleted {
+            return Ok(());
+        }
+        let hold = self.hold(tenant_id, namespace, table).await?;
+        self.rewrite_segments(db, tenant_id, namespace, table, &hold)
+            .await
     }
 
     async fn collect_tombstones(&self, db: &TraceLakeDb) -> Result<TableTombstones, CompactError> {
@@ -191,6 +296,7 @@ impl RecordCompactor {
         tombstones: &[(Vec<u8>, Tombstone)],
     ) -> Result<(), CompactError> {
         let (tenant_id, namespace, table) = location;
+        let hold = self.hold(tenant_id, namespace, table).await?;
         let mut manifest =
             read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
                 .await?
@@ -198,10 +304,11 @@ impl RecordCompactor {
 
         manifest.apply_tombstones(&tombstone_values(tombstones));
         manifest.owner = self.owner.clone();
-        publish_manifest(&self.store, &self.base_path, &manifest).await?;
+        publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
 
+        failpoint::hit(failpoint::BEFORE_HOT_KEY_DELETE);
         db.delete_keys(&tombstone_keys(tombstones)).await?;
-        self.rewrite_segments(db, tenant_id, namespace, table)
+        self.rewrite_segments(db, tenant_id, namespace, table, &hold)
             .await?;
         Ok(())
     }
@@ -213,15 +320,30 @@ impl RecordCompactor {
         watermark: &str,
         tombstones: &[(Vec<u8>, Tombstone)],
     ) -> Result<SegmentEntry, CompactError> {
-        let schema = put_schema(
+        // The table's directory must be this compactor's before it writes
+        // anything there. The schema registered below is the one this pass
+        // read from the registry a moment ago, so normally nothing is
+        // written; if the registry changed in between, the schema file is.
+        // This first hold is only the check and is given back at once: a
+        // schema whose types changed migrates the table, which holds the
+        // same directory itself.
+        drop(
+            self.hold(&group.tenant_id, &group.namespace, &group.table)
+                .await?,
+        );
+        let schema = put_schema_with(
             &self.store,
             &self.base_path,
             &group.tenant_id,
             &group.namespace,
             &group.schema,
+            self.local.as_ref(),
         )
         .await?;
 
+        let hold = self
+            .hold(&group.tenant_id, &group.namespace, &group.table)
+            .await?;
         let mut manifest = crate::manifest_writer::read_record_manifest(
             &self.store,
             &self.base_path,
@@ -236,14 +358,14 @@ impl RecordCompactor {
 
         let segment_id = tracelake_core::segment_id(manifest.next_segment_number());
         let entry = self
-            .write_segment_files(group, &schema, &segment_id)
+            .write_segment_files(group, &schema, &segment_id, &hold)
             .await?;
 
         manifest.segments.push(entry.clone());
         manifest.watermark = Some(watermark.to_string());
         manifest.apply_tombstones(&tombstone_values(tombstones));
         manifest.owner = self.owner.clone();
-        publish_manifest(&self.store, &self.base_path, &manifest).await?;
+        publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
 
         let keys = group
             .records
@@ -263,10 +385,11 @@ impl RecordCompactor {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        failpoint::hit(failpoint::BEFORE_HOT_KEY_DELETE);
         db.delete_keys(&keys).await?;
         db.delete_keys(&tombstone_keys(tombstones)).await?;
 
-        self.rewrite_segments(db, &group.tenant_id, &group.namespace, &group.table)
+        self.rewrite_segments(db, &group.tenant_id, &group.namespace, &group.table, &hold)
             .await?;
 
         Ok(entry)
@@ -282,6 +405,15 @@ impl RecordCompactor {
         table: &str,
         new_schema: &TableSchema,
     ) -> Result<Vec<SegmentEntry>, CompactError> {
+        // Looked at without the hold first, so that a table with nothing
+        // compacted needs no lock file.
+        let empty = read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
+            .await?
+            .is_none_or(|manifest| manifest.segments.is_empty());
+        if empty {
+            return Ok(Vec::new());
+        }
+        let hold = self.hold(tenant_id, namespace, table).await?;
         let Some(mut manifest) =
             read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?
         else {
@@ -319,28 +451,32 @@ impl RecordCompactor {
                 records,
             };
             segments.push(
-                self.write_segment_files(&group, new_schema, &segment_id)
+                self.write_segment_files(&group, new_schema, &segment_id, &hold)
                     .await?,
             );
         }
 
         manifest.segments = segments;
         manifest.owner = self.owner.clone();
-        publish_manifest(&self.store, &self.base_path, &manifest).await?;
+        publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
         self.delete_files(&removed_files).await?;
 
         Ok(manifest.segments)
     }
 
-    /// Writes every file of one record segment and returns its manifest entry.
+    /// Writes every file of one record segment and returns its manifest
+    /// entry. On a local filesystem the files are under their staged names
+    /// until `hold` publishes a manifest that names them.
     async fn write_segment_files(
         &self,
         group: &RecordGroup,
         schema: &TableSchema,
         segment_id: &str,
+        hold: &ManifestHold,
     ) -> Result<SegmentEntry, CompactError> {
         let pack_file = self
             .put_file(
+                hold,
                 group,
                 segment_id,
                 SegmentFileKind::RecordPack,
@@ -349,6 +485,7 @@ impl RecordCompactor {
             .await?;
         let bloom_file = self
             .put_file(
+                hold,
                 group,
                 segment_id,
                 SegmentFileKind::Bloom,
@@ -359,6 +496,7 @@ impl RecordCompactor {
         let record_stats = build_record_stats(schema, &group.records)?;
         let stats_file = self
             .put_file(
+                hold,
                 group,
                 segment_id,
                 SegmentFileKind::Stats,
@@ -368,6 +506,7 @@ impl RecordCompactor {
 
         let columns_file = self
             .put_file(
+                hold,
                 group,
                 segment_id,
                 SegmentFileKind::Columns,
@@ -378,6 +517,7 @@ impl RecordCompactor {
             )
             .await?;
 
+        failpoint::hit(failpoint::AFTER_SEGMENT_CREATE);
         Ok(SegmentEntry {
             segment_id: segment_id.to_string(),
             trace_count: 0,
@@ -397,6 +537,7 @@ impl RecordCompactor {
         tenant_id: &str,
         namespace: &str,
         table: &str,
+        hold: &ManifestHold,
     ) -> Result<(), CompactError> {
         let Some(mut manifest) =
             read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?
@@ -454,7 +595,7 @@ impl RecordCompactor {
                 records: kept,
             };
             let replacement = self
-                .write_segment_files(&group, &schema, &segment_id)
+                .write_segment_files(&group, &schema, &segment_id, hold)
                 .await?;
             removed_files.extend(entry.files.iter().map(|file| file.path.clone()));
             segments.push(replacement);
@@ -481,7 +622,7 @@ impl RecordCompactor {
 
         manifest.segments = segments;
         manifest.owner = self.owner.clone();
-        publish_manifest(&self.store, &self.base_path, &manifest).await?;
+        publish_held(&self.store, &self.base_path, &manifest, hold).await?;
         self.delete_files(&removed_files).await?;
 
         Ok(())
@@ -540,6 +681,10 @@ impl RecordCompactor {
         Ok(tracelake_core::decode_record_pack(&bytes)?.scan(schema, &fields)?)
     }
 
+    /// Deletes the files of segments a rewrite or a migration has replaced.
+    /// No later manifest can name them again (a segment number is never
+    /// given out a second time), so this is safe even for a compactor that
+    /// lost the directory right after its publish.
     async fn delete_files(&self, paths: &[String]) -> Result<(), CompactError> {
         for path in paths {
             match self.store.delete(&Path::from(path.as_str())).await {
@@ -552,8 +697,11 @@ impl RecordCompactor {
         Ok(())
     }
 
+    /// Writes one segment file where `hold` says and returns its manifest
+    /// record, which carries the name the file has once it is published.
     async fn put_file(
         &self,
+        hold: &ManifestHold,
         group: &RecordGroup,
         segment_id: &str,
         kind: SegmentFileKind,
@@ -571,7 +719,7 @@ impl RecordCompactor {
         let size_bytes = bytes.len() as u64;
 
         self.store
-            .put(&Path::from(path.as_str()), bytes.into())
+            .put(&Path::from(hold.write_path(&path)), bytes.into())
             .await?;
 
         Ok(SegmentFile {
@@ -667,5 +815,292 @@ mod tests {
             .expect("second compaction should succeed");
         assert!(second.is_empty(), "nothing new to compact");
         assert_eq!(manifest.segments.len(), 1);
+    }
+
+    fn notes_schema() -> TableSchema {
+        TableSchema::builder("notes")
+            .field("id", FieldType::String)
+            .primary_key("id")
+            .build()
+            .expect("schema builds")
+    }
+
+    fn notes(ids: &[&str]) -> Vec<Record> {
+        ids.iter()
+            .map(|id| Record::new().set("id", json!(id)))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn record_tombstones_a_crash_left_in_a_manifest_are_applied_by_the_next_pass() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let schema = notes_schema();
+        crate::schema_store::put_schema(&store, BASE_PATH, "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let db = TraceLakeDb::open_in_memory("/record-crash-before-rewrite")
+            .await
+            .expect("db should open");
+        db.put_records("tenant-1", "default", &schema, &notes(&["gone", "kept"]))
+            .await
+            .expect("records should write");
+        let compactor = RecordCompactor::new(Arc::clone(&store), BASE_PATH);
+        compactor.compact(&db).await.expect("first compaction");
+        db.delete_record("tenant-1", "default", &schema, "gone")
+            .await
+            .expect("delete should succeed");
+
+        // The crash: the manifest lists the tombstone and the hot tombstone
+        // key is deleted; the segment still holds the record.
+        let tombstones = db.scan_all_tombstones().await.unwrap();
+        let mut manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        manifest.apply_tombstones(&tombstone_values(&tombstones));
+        crate::publish_manifest(&store, BASE_PATH, &manifest)
+            .await
+            .unwrap();
+        db.delete_keys(&tombstone_keys(&tombstones)).await.unwrap();
+        assert!(db.scan_all_tombstones().await.unwrap().is_empty());
+
+        let written = compactor.compact(&db).await.expect("recovering pass");
+        assert!(written.is_empty());
+        let manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manifest.deleted.is_empty());
+        assert_eq!(manifest.segments.len(), 1);
+        let records = compactor
+            .read_pack_records(&manifest.segments[0], &schema)
+            .await
+            .expect("pack should read");
+        assert_eq!(records, notes(&["kept"]));
+    }
+
+    #[tokio::test]
+    async fn of_two_record_compactors_in_one_local_directory_only_one_ever_publishes() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let store = || -> Arc<dyn ObjectStore> {
+            Arc::new(
+                slatedb::object_store::local::LocalFileSystem::new_with_prefix(root.path())
+                    .expect("local store should open"),
+            )
+        };
+        let compactor = |owner: &str| {
+            RecordCompactor::new(store(), "segments")
+                .with_local_manifests(LocalManifests::new(root.path(), owner))
+        };
+        let (first, second) = (compactor("compactor-a"), compactor("compactor-b"));
+        let schema = notes_schema();
+        crate::schema_store::put_schema(&store(), "segments", "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let first_db = TraceLakeDb::open_in_memory("/record-two-compactors-a")
+            .await
+            .expect("db should open");
+        let second_db = TraceLakeDb::open_in_memory("/record-two-compactors-b")
+            .await
+            .expect("db should open");
+        first_db
+            .put_records("tenant-1", "default", &schema, &notes(&["a-1"]))
+            .await
+            .expect("records should write");
+        second_db
+            .put_records("tenant-1", "default", &schema, &notes(&["b-1"]))
+            .await
+            .expect("records should write");
+
+        assert_eq!(
+            first.compact(&first_db).await.expect("a publishes").len(),
+            1
+        );
+        for _ in 0..3 {
+            let error = second
+                .compact(&second_db)
+                .await
+                .expect_err("b must be refused");
+            assert!(
+                matches!(error, CompactError::ManifestLocked { ref owner, .. } if owner == "compactor-a"),
+                "{error}"
+            );
+        }
+
+        let manifest = read_record_manifest(&store(), "segments", "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.owner, "compactor-a");
+        assert_eq!(manifest.segments.len(), 1);
+        let table = root.path().join("segments/tenant-1/default/tables/notes");
+        let lock = crate::manifest_lock::read_lock_file(&table)
+            .expect("lock file should read")
+            .expect("lock file should exist");
+        assert_eq!(lock.owner, "compactor-a");
+        assert_eq!(second_db.scan_all_records().await.unwrap().len(), 1);
+
+        // A migration is a publish too: the second owner's is refused.
+        let changed = TableSchema::builder("notes")
+            .field("id", FieldType::String)
+            .field("score", FieldType::F64)
+            .primary_key("id")
+            .build()
+            .expect("schema builds");
+        let error = second
+            .migrate("tenant-1", "default", "notes", &changed)
+            .await
+            .expect_err("b must be refused");
+        assert!(matches!(error, CompactError::ManifestLocked { .. }));
+        assert_eq!(
+            first
+                .migrate("tenant-1", "default", "notes", &changed)
+                .await
+                .expect("a migrates")
+                .len(),
+            1
+        );
+        assert_named_files_are_whole(root.path(), &store(), 1).await;
+    }
+
+    /// Checks a local table directory of "notes" against its manifest: it
+    /// names `segments` segments, every file it names has the size and
+    /// checksum it records, and no staged file is left.
+    async fn assert_named_files_are_whole(
+        root: &std::path::Path,
+        store: &Arc<dyn ObjectStore>,
+        segments: usize,
+    ) {
+        let manifest = read_record_manifest(store, "segments", "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.segments.len(), segments);
+        for file in manifest.segments.iter().flat_map(|entry| &entry.files) {
+            let stored = std::fs::read(root.join(&file.path)).expect("named file should read");
+            assert_eq!(stored.len() as u64, file.size_bytes, "{}", file.path);
+            assert_eq!(crc32fast::hash(&stored), file.crc32, "{}", file.path);
+        }
+        let table = root.join("segments/tenant-1/default/tables/notes");
+        for entry in std::fs::read_dir(table).expect("directory should list") {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".staged"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn on_a_local_store_record_segments_rewrites_and_migrations_name_whole_files() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            slatedb::object_store::local::LocalFileSystem::new_with_prefix(root.path())
+                .expect("local store should open"),
+        );
+        let compactor = RecordCompactor::new(Arc::clone(&store), "segments")
+            .with_local_manifests(LocalManifests::new(root.path(), "compactor-a"));
+        let schema = notes_schema();
+        crate::schema_store::put_schema(&store, "segments", "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let db = TraceLakeDb::open_in_memory("/record-local-staged")
+            .await
+            .expect("db should open");
+
+        // A segment.
+        db.put_records("tenant-1", "default", &schema, &notes(&["gone", "kept"]))
+            .await
+            .expect("records should write");
+        assert_eq!(compactor.compact(&db).await.expect("compaction").len(), 1);
+        assert_named_files_are_whole(root.path(), &store, 1).await;
+
+        // A rewrite: the segment is replaced by one without the deleted
+        // record.
+        db.delete_record("tenant-1", "default", &schema, "gone")
+            .await
+            .expect("delete should write");
+        compactor.compact(&db).await.expect("rewrite");
+        assert_named_files_are_whole(root.path(), &store, 1).await;
+        let manifest = read_record_manifest(&store, "segments", "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.segments[0].segment_id, "segment-000002");
+        assert!(manifest.deleted.is_empty());
+
+        // A migration: every segment is written again under the new types.
+        let changed = TableSchema::builder("notes")
+            .field("id", FieldType::String)
+            .field("score", FieldType::F64)
+            .primary_key("id")
+            .build()
+            .expect("schema builds");
+        let migrated = compactor
+            .migrate("tenant-1", "default", "notes", &changed)
+            .await
+            .expect("migration");
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].segment_id, "segment-000003");
+        assert_named_files_are_whole(root.path(), &store, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_record_segment_id_is_never_given_to_a_second_segment() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let schema = notes_schema();
+        crate::schema_store::put_schema(&store, BASE_PATH, "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let db = TraceLakeDb::open_in_memory("/record-segment-id-reuse")
+            .await
+            .expect("db should open");
+        let compactor = RecordCompactor::new(Arc::clone(&store), BASE_PATH);
+        let segment_ids = async || -> Vec<String> {
+            read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+                .await
+                .unwrap()
+                .unwrap()
+                .segments
+                .into_iter()
+                .map(|entry| entry.segment_id)
+                .collect()
+        };
+
+        db.put_records("tenant-1", "default", &schema, &notes(&["a"]))
+            .await
+            .unwrap();
+        compactor.compact(&db).await.expect("first pass");
+        assert_eq!(segment_ids().await, ["segment-000001"]);
+
+        // Deleting its only record removes the newest segment.
+        db.delete_record("tenant-1", "default", &schema, "a")
+            .await
+            .unwrap();
+        compactor.compact(&db).await.expect("rewrite");
+        assert!(segment_ids().await.is_empty());
+
+        db.put_records("tenant-1", "default", &schema, &notes(&["b", "c"]))
+            .await
+            .unwrap();
+        compactor.compact(&db).await.expect("second segment");
+        assert_eq!(segment_ids().await, ["segment-000002"]);
+
+        // Deleting one record replaces the newest segment.
+        db.delete_record("tenant-1", "default", &schema, "b")
+            .await
+            .unwrap();
+        compactor.compact(&db).await.expect("rewrite");
+        assert_eq!(segment_ids().await, ["segment-000003"]);
+
+        // A migration replaces every segment.
+        let changed = TableSchema::builder("notes")
+            .field("id", FieldType::String)
+            .field("score", FieldType::F64)
+            .primary_key("id")
+            .build()
+            .expect("schema builds");
+        compactor
+            .migrate("tenant-1", "default", "notes", &changed)
+            .await
+            .expect("migration");
+        assert_eq!(segment_ids().await, ["segment-000004"]);
     }
 }

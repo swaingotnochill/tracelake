@@ -19,14 +19,32 @@ pub struct SegmentManifest {
     /// Identity of the compactor that produced this generation.
     #[serde(default)]
     pub owner: String,
-    /// Last storage key compacted for this namespace or table. A later
-    /// compaction only reads keys above it, so records are not copied twice.
+    /// Last storage key compacted for this table. A later record compaction
+    /// only reads keys above it, so records are not copied twice. Span
+    /// compaction does not use it: it compacts every hot span and relies on
+    /// [`Self::hot_deletes_pending`] instead, and it clears a value that an
+    /// older version left in a trace manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watermark: Option<String>,
+    /// Trace segments whose spans may still have hot copies. Span compaction
+    /// adds a segment's id in the publish that adds the segment, deletes the
+    /// hot keys that went into it, then removes the id. A compaction that
+    /// finds an id here, after a crash in between, finishes that deletion
+    /// before it reads the hot store, so the spans are not compacted twice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_deletes_pending: Vec<String>,
     /// Deleted trace or record ids. A tombstone kept here masks copies that
     /// still live in older segments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted: Vec<Tombstone>,
+    /// Highest segment number that any published generation of this manifest
+    /// has named. A number belongs to one segment for good: readers cache a
+    /// segment's files by their paths, so a new segment must never get the
+    /// paths of one that a rewrite removed. Every publish raises it with
+    /// [`Self::record_segment_numbers`]. Zero in a manifest written before
+    /// the field existed.
+    #[serde(default)]
+    pub highest_segment_number: u32,
     /// Every published segment, oldest first.
     pub segments: Vec<SegmentEntry>,
 }
@@ -91,6 +109,8 @@ pub enum SegmentFileKind {
     Columns,
     Paths,
     PathDirectory,
+    /// Per-trace search summary ([`crate::trace_summary::SummaryTable`]).
+    Summary,
 }
 
 impl SegmentFileKind {
@@ -105,6 +125,7 @@ impl SegmentFileKind {
             SegmentFileKind::Columns => "columns",
             SegmentFileKind::Paths => "paths",
             SegmentFileKind::PathDirectory => "pathdir",
+            SegmentFileKind::Summary => "summary",
         }
     }
 }
@@ -149,6 +170,52 @@ pub struct SegmentStats {
     /// attribute was indexed; `Some(paths)` means only those paths were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_paths: Option<Vec<String>>,
+    /// Earliest trace start over the trace parts in this segment (a part's
+    /// start is the min start_time of its spans here). Equals
+    /// `start_time_min`. `None` in manifests written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_start_min: Option<DateTime<Utc>>,
+    /// Latest trace start over the trace parts in this segment. Tighter than
+    /// `start_time_max`, but a span re-sent with a later start_time in a newer
+    /// layer can move a merged trace's start past it; `start_time_min..=
+    /// start_time_max` always bounds every span start in the segment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_start_max: Option<DateTime<Utc>>,
+    /// Sorted distinct span models, or `None` when unknown (older
+    /// manifest) or above [`MAX_PRUNING_SET_VALUES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<String>>,
+    /// Sorted distinct span statuses ("error", "ok", "timeout"). Span-level,
+    /// not per-trace worst: a trace's status is some span's status, and that
+    /// span's layer holds it even when newer layers override other spans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statuses: Option<Vec<String>>,
+    /// Sorted distinct span type strings ("llm", …, "custom:<name>").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_types: Option<Vec<String>>,
+    /// Sorted distinct span tags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    /// Sorted distinct score names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_names: Option<Vec<String>>,
+}
+
+/// Most values one pruning set keeps. A segment with more distinct values
+/// stores `None` ("unknown, cannot prune").
+pub const MAX_PRUNING_SET_VALUES: usize = 256;
+
+/// Whether a segment whose pruning set is `set` may hold a span with one of
+/// `wanted`. An unknown set (`None`) never prunes.
+pub fn set_may_contain_any(set: Option<&[String]>, wanted: &[&str]) -> bool {
+    match set {
+        None => true,
+        Some(values) => wanted.iter().any(|value| {
+            values
+                .binary_search_by(|probe| probe.as_str().cmp(value))
+                .is_ok()
+        }),
+    }
 }
 
 fn is_false(value: &bool) -> bool {
@@ -173,8 +240,33 @@ impl SegmentStats {
         !self.paths_indexed || self.paths_truncated
     }
 
-    /// Whether a segment can contain the path at all.
+    /// Whether the segment may hold a span that starts inside
+    /// `[start, end]` (inclusive; `None` is unbounded). Uses the span start
+    /// range, which bounds every trace start a merge can produce from this
+    /// segment's spans; an unknown range never prunes.
+    pub fn span_start_may_overlap(
+        &self,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+    ) -> bool {
+        let after_end = matches!((self.start_time_min, end), (Some(min), Some(end)) if min > end);
+        let before_start =
+            matches!((self.start_time_max, start), (Some(max), Some(start)) if max < start);
+        !(after_end || before_start)
+    }
+
+    /// Whether a segment can contain the path at all. A path whose leaves
+    /// were recorded under longer paths (`path.key`, `path[]`) holds an
+    /// object or an array of objects, so it exists too.
     pub fn path_may_exist(&self, path: &str) -> bool {
+        let nested = self
+            .paths
+            .range::<str, _>((std::ops::Bound::Excluded(path), std::ops::Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(path))
+            .any(|(key, _)| key[path.len()..].starts_with(['.', '[']));
+        if nested {
+            return true;
+        }
         if let Some(stats) = self.paths.get(path) {
             return stats.present > 0;
         }
@@ -272,7 +364,9 @@ impl SegmentManifest {
             generation: 0,
             owner: String::new(),
             watermark: None,
+            hot_deletes_pending: Vec::new(),
             deleted: Vec::new(),
+            highest_segment_number: 0,
             segments: Vec::new(),
         }
     }
@@ -288,15 +382,32 @@ impl SegmentManifest {
         }
     }
 
-    /// Next free segment number: the highest existing suffix plus one.
+    /// Next free segment number: one above the highest suffix the manifest
+    /// names now or has named in any published generation.
     pub fn next_segment_number(&self) -> u32 {
+        self.highest_segment_number
+            .max(self.highest_listed_number())
+            + 1
+    }
+
+    /// Raises [`Self::highest_segment_number`] to cover every segment the
+    /// manifest names now. Every publish calls it on the manifest it
+    /// writes, so the number of a segment that a later generation drops is
+    /// never given out again.
+    pub fn record_segment_numbers(&mut self) {
+        self.highest_segment_number = self
+            .highest_segment_number
+            .max(self.highest_listed_number());
+    }
+
+    /// The highest numeric suffix among the listed segment ids, or zero.
+    fn highest_listed_number(&self) -> u32 {
         self.segments
             .iter()
             .filter_map(|entry| entry.segment_id.rsplit('-').next())
             .filter_map(|suffix| suffix.parse::<u32>().ok())
             .max()
             .unwrap_or(0)
-            + 1
     }
 }
 
@@ -349,6 +460,7 @@ mod tests {
                 paths_indexed: false,
                 paths_truncated: false,
                 text_paths: None,
+                ..SegmentStats::default()
             },
             record_stats: None,
         }
@@ -462,6 +574,7 @@ mod tests {
             paths_indexed: false,
             paths_truncated: false,
             text_paths: None,
+            ..SegmentStats::default()
         };
 
         let value = serde_json::to_value(&stats).expect("stats should encode");
@@ -469,6 +582,79 @@ mod tests {
 
         let decoded: SegmentStats = serde_json::from_value(value).expect("stats should decode");
         assert_eq!(decoded, stats);
+    }
+
+    #[test]
+    fn a_path_with_leaves_recorded_below_it_may_exist() {
+        let leaf = PathStats {
+            field_type: PathType::I64,
+            present: 3,
+            min: None,
+            max: None,
+        };
+        let mut stats = SegmentStats {
+            paths_indexed: true,
+            ..SegmentStats::default()
+        };
+        stats
+            .paths
+            .insert("attributes.meta.a".to_string(), leaf.clone());
+        stats.paths.insert("attributes.items[].b".to_string(), leaf);
+        assert!(stats.path_may_exist("attributes.meta"));
+        assert!(stats.path_may_exist("attributes.meta.a"));
+        assert!(stats.path_may_exist("attributes.items"));
+        assert!(!stats.path_may_exist("attributes.me"));
+        assert!(!stats.path_may_exist("attributes.other"));
+    }
+
+    #[test]
+    fn stats_without_pruning_sets_read_as_unknown() {
+        let old = serde_json::json!({ "trace_count": 1, "span_count": 2 });
+        let stats: SegmentStats = serde_json::from_value(old).expect("old stats should decode");
+        assert_eq!(stats.models, None);
+        assert_eq!(stats.statuses, None);
+        assert_eq!(stats.trace_start_max, None);
+        assert!(set_may_contain_any(stats.models.as_deref(), &["gpt-4o"]));
+        assert!(stats.span_start_may_overlap(None, None));
+    }
+
+    #[test]
+    fn pruning_sets_round_trip_and_prune() {
+        let stats = SegmentStats {
+            models: Some(vec!["a".to_string(), "c".to_string()]),
+            statuses: Some(vec!["ok".to_string()]),
+            ..SegmentStats::default()
+        };
+        let value = serde_json::to_value(&stats).expect("stats should encode");
+        assert!(value.get("tags").is_none());
+        let decoded: SegmentStats = serde_json::from_value(value).expect("stats should decode");
+        assert_eq!(decoded, stats);
+
+        assert!(set_may_contain_any(decoded.models.as_deref(), &["b", "c"]));
+        assert!(!set_may_contain_any(decoded.models.as_deref(), &["b"]));
+        assert!(!set_may_contain_any(
+            decoded.statuses.as_deref(),
+            &["error"]
+        ));
+        assert!(!set_may_contain_any(Some(&[]), &["x"]));
+    }
+
+    #[test]
+    fn span_start_range_prunes_only_disjoint_windows() {
+        let time = |text: &str| {
+            DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let stats = SegmentStats {
+            start_time_min: Some(time("2026-06-16T10:00:00Z")),
+            start_time_max: Some(time("2026-06-16T11:00:00Z")),
+            ..SegmentStats::default()
+        };
+        assert!(stats.span_start_may_overlap(Some(time("2026-06-16T11:00:00Z")), None));
+        assert!(stats.span_start_may_overlap(None, Some(time("2026-06-16T10:00:00Z"))));
+        assert!(!stats.span_start_may_overlap(Some(time("2026-06-16T11:00:01Z")), None));
+        assert!(!stats.span_start_may_overlap(None, Some(time("2026-06-16T09:59:59Z"))));
     }
 
     #[test]
@@ -481,5 +667,30 @@ mod tests {
 
         assert_eq!(manifest.next_segment_number(), 8);
         assert_eq!(segment_id(manifest.next_segment_number()), "segment-000008");
+    }
+
+    #[test]
+    fn a_recorded_segment_number_is_not_given_out_again() {
+        let mut manifest = SegmentManifest::new("tenant-1", "default");
+        manifest.segments.push(example_entry("segment-000001"));
+        manifest.segments.push(example_entry("segment-000002"));
+        manifest.record_segment_numbers();
+        assert_eq!(manifest.highest_segment_number, 2);
+
+        // A rewrite removes the newest segment, then every segment.
+        manifest.segments.pop();
+        assert_eq!(manifest.next_segment_number(), 3);
+        manifest.segments.clear();
+        manifest.record_segment_numbers();
+        assert_eq!(manifest.highest_segment_number, 2);
+        assert_eq!(manifest.next_segment_number(), 3);
+
+        // A manifest written before the field existed reads as zero and
+        // numbers from its listed segments.
+        let legacy: SegmentManifest =
+            serde_json::from_str(r#"{"version":1,"tenant_id":"t","namespace":"n","segments":[]}"#)
+                .expect("legacy manifest should decode");
+        assert_eq!(legacy.highest_segment_number, 0);
+        assert_eq!(legacy.next_segment_number(), 1);
     }
 }

@@ -1,12 +1,15 @@
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path as FsPath;
-use tantivy::collector::DocSetCollector;
-use tantivy::query::QueryParser;
-use tantivy::schema::{OwnedValue, STORED, STRING, Schema, TEXT, Value as TantivyValue};
-use tantivy::{Index, IndexWriter, TantivyDocument};
+use tantivy::collector::{Collector, DocSetCollector, SegmentCollector};
+use tantivy::columnar::Column;
+use tantivy::query::{Query, QueryParser};
+use tantivy::schema::{FAST, OwnedValue, STORED, STRING, Schema, TEXT, Value as TantivyValue};
+use tantivy::{
+    DocId, Index, IndexWriter, Score, Searcher, SegmentOrdinal, SegmentReader, TantivyDocument,
+};
 use tempfile::TempDir;
 use thiserror::Error;
 use tracelake_core::Trace;
@@ -18,6 +21,20 @@ const MAGIC: [u8; 8] = *b"TRCTEXT1";
 /// megabytes, and an unbounded field makes the index larger than the data it
 /// describes.
 pub const MAX_INDEXED_TEXT_BYTES: usize = 256 * 1024;
+
+/// Longest text query handed to the parser, in bytes.
+pub const MAX_TEXT_QUERY_BYTES: usize = 1024;
+
+/// Deepest nesting of parentheses handed to the parser. Its time grows
+/// exponentially with the depth: directly nested groups take about twice as
+/// long per level, milliseconds at this depth and seconds a dozen levels on.
+pub const MAX_TEXT_QUERY_DEPTH: usize = 8;
+
+/// Most opening parentheses in one text query, wherever they stand. The
+/// depth is counted the way the parser reads quotes and escapes; this bound
+/// holds even if that reading were wrong, since no nesting can be deeper
+/// than the number of parentheses.
+pub const MAX_TEXT_QUERY_GROUPS: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum TextIndexError {
@@ -36,13 +53,30 @@ pub enum TextIndexError {
     #[error("text query is invalid: {0}")]
     Query(#[from] tantivy::query::QueryParserError),
 
+    #[error("text query is over a limit: {0}")]
+    QueryLimit(String),
+
     #[error("text index file name is not valid utf-8")]
     InvalidName,
 }
 
+/// Fast field holding each document's trace ordinal: the trace's position,
+/// in order of first appearance, among the traces the index was built from.
+/// For a segment this is the trace ordinal of its summary and path index.
+pub const TRACE_ORD_FIELD: &str = "trace_ord";
+
+/// Fast field holding each document's span ordinal: the span's position in
+/// the traces' spans flattened in order. For a segment this is the span
+/// ordinal of its summary and the document id of its path index. Tantivy's
+/// own document ids do not follow it (the writer indexes on several threads
+/// and merges segments), so a hit is mapped through this field.
+pub const SPAN_ORD_FIELD: &str = "span_ord";
+
 struct TextSchema {
     trace_id: tantivy::schema::Field,
     span_id: tantivy::schema::Field,
+    trace_ord: tantivy::schema::Field,
+    span_ord: tantivy::schema::Field,
     name: tantivy::schema::Field,
     input: tantivy::schema::Field,
     output: tantivy::schema::Field,
@@ -60,10 +94,17 @@ fn text_schema() -> TextSchema {
     let output = builder.add_text_field("output", TEXT);
     let error = builder.add_text_field("error", TEXT);
     let attributes = builder.add_json_field("attributes", TEXT);
+    // The ordinal fields come last: queries address fields by their position
+    // in this schema, and indexes written before these fields existed must
+    // keep the same positions for the fields they have.
+    let trace_ord = builder.add_u64_field(TRACE_ORD_FIELD, FAST);
+    let span_ord = builder.add_u64_field(SPAN_ORD_FIELD, FAST);
 
     TextSchema {
         trace_id,
         span_id,
+        trace_ord,
+        span_ord,
         name,
         input,
         output,
@@ -105,39 +146,23 @@ pub fn build_cached_text_index_with_paths(
     let index = Index::create_in_dir(dir.path(), fields.schema.clone())?;
     let mut writer: IndexWriter = index.writer(50_000_000)?;
 
+    let mut trace_ords: HashMap<&str, u64> = HashMap::new();
+    let mut span_ord: u64 = 0;
     for trace in traces {
+        let next_trace_ord = trace_ords.len() as u64;
+        let trace_ord = *trace_ords
+            .entry(trace.trace_id.as_str())
+            .or_insert(next_trace_ord);
         for span in &trace.spans {
-            let mut document = TantivyDocument::default();
-            document.add_text(fields.trace_id, trace.trace_id.clone());
-            document.add_text(fields.span_id, span.span_id.clone());
-            document.add_text(fields.name, clip(&span.name));
-            document.add_text(
-                fields.input,
-                span.input.as_ref().map(json_text).unwrap_or_default(),
-            );
-            document.add_text(
-                fields.output,
-                span.output.as_ref().map(json_text).unwrap_or_default(),
-            );
-            document.add_text(
-                fields.error,
-                span.error
-                    .clone()
-                    .map(|error| clip(&error))
-                    .unwrap_or_default(),
-            );
-            let attributes = match paths {
-                Some(paths) => retain_attribute_paths(&span.attributes, paths),
-                None => span.attributes.clone(),
-            };
-            if let Value::Object(map) = &attributes {
-                let object: BTreeMap<String, OwnedValue> = map
-                    .iter()
-                    .map(|(key, value)| (key.clone(), OwnedValue::from(value.clone())))
-                    .collect();
-                document.add_object(fields.attributes, object);
-            }
-            writer.add_document(document)?;
+            let ordinals = (trace_ord, span_ord);
+            writer.add_document(span_document(
+                &fields,
+                &trace.trace_id,
+                ordinals,
+                span,
+                paths,
+            ))?;
+            span_ord += 1;
         }
     }
 
@@ -145,6 +170,74 @@ pub fn build_cached_text_index_with_paths(
     writer.wait_merging_threads()?;
 
     Ok(CachedTextIndex { _dir: dir, index })
+}
+
+/// An empty in-memory text index with the segment index schema, for an
+/// index that is kept up to date trace by trace (the hot store's). Its
+/// documents carry no meaningful ordinals; search it with
+/// [`search_span_ids`].
+pub fn create_ram_text_index() -> Index {
+    Index::create_in_ram(text_schema().schema)
+}
+
+/// Replaces one trace's documents in an index made by
+/// [`create_ram_text_index`]: the trace's previous documents are deleted
+/// and one document per span in `spans` is added. Nothing is visible until
+/// the writer commits. Every attribute is indexed.
+pub fn replace_trace_documents(
+    writer: &IndexWriter,
+    trace_id: &str,
+    spans: &[&tracelake_core::Span],
+) -> Result<(), TextIndexError> {
+    let fields = text_schema();
+    writer.delete_term(tantivy::Term::from_field_text(fields.trace_id, trace_id));
+    for span in spans {
+        writer.add_document(span_document(&fields, trace_id, (0, 0), span, None))?;
+    }
+    Ok(())
+}
+
+/// One span's text document, with its (trace, span) ordinals.
+fn span_document(
+    fields: &TextSchema,
+    trace_id: &str,
+    (trace_ord, span_ord): (u64, u64),
+    span: &tracelake_core::Span,
+    paths: Option<&BTreeSet<String>>,
+) -> TantivyDocument {
+    let mut document = TantivyDocument::default();
+    document.add_text(fields.trace_id, trace_id);
+    document.add_text(fields.span_id, span.span_id.clone());
+    document.add_u64(fields.trace_ord, trace_ord);
+    document.add_u64(fields.span_ord, span_ord);
+    document.add_text(fields.name, clip(&span.name));
+    document.add_text(
+        fields.input,
+        span.input.as_ref().map(json_text).unwrap_or_default(),
+    );
+    document.add_text(
+        fields.output,
+        span.output.as_ref().map(json_text).unwrap_or_default(),
+    );
+    document.add_text(
+        fields.error,
+        span.error
+            .clone()
+            .map(|error| clip(&error))
+            .unwrap_or_default(),
+    );
+    let attributes = match paths {
+        Some(paths) => retain_attribute_paths(&span.attributes, paths),
+        None => span.attributes.clone(),
+    };
+    if let Value::Object(map) = &attributes {
+        let object: BTreeMap<String, OwnedValue> = map
+            .iter()
+            .map(|(key, value)| (key.clone(), OwnedValue::from(value.clone())))
+            .collect();
+        document.add_object(fields.attributes, object);
+    }
+    document
 }
 
 /// Keeps only the branches of an attribute object that end in a declared
@@ -199,14 +292,11 @@ pub fn search_index(
     text_query: &str,
     limit: usize,
 ) -> Result<Vec<String>, TextIndexError> {
+    check_text_query_limits(text_query)?;
     let fields = text_schema();
     let reader = index.reader()?;
     let searcher = reader.searcher();
-    let parser = QueryParser::for_index(
-        index,
-        vec![fields.name, fields.input, fields.output, fields.error],
-    );
-    let query = parser.parse_query(text_query)?;
+    let query = text_query_parser(index, &fields).parse_query(text_query)?;
     // Collect documents rather than a top-N document list: one trace can
     // match on several spans, so a document limit would return fewer than
     // `limit` traces.
@@ -231,6 +321,226 @@ pub fn search_index(
     }
 
     Ok(trace_ids)
+}
+
+/// One text hit as ordinals: (trace ordinal, span ordinal). See
+/// [`TRACE_ORD_FIELD`] and [`SPAN_ORD_FIELD`].
+pub type TextHit = (u32, u32);
+
+/// Unpacks a serialized segment index into `dir` and opens it there. The
+/// caller owns `dir` and must keep it until the index is dropped; the
+/// opened index can be cached and searched any number of times.
+pub fn open_text_index(bytes: &[u8], dir: &FsPath) -> Result<Index, TextIndexError> {
+    unpack_container(bytes, dir)?;
+    Ok(Index::open_in_dir(dir)?)
+}
+
+/// Whether an index carries the ordinal fast fields. Indexes written before
+/// they existed do not; search those with [`search_index`] and map the
+/// stored trace ids instead.
+pub fn has_ordinals(index: &Index) -> bool {
+    let schema = index.schema();
+    schema.get_field(TRACE_ORD_FIELD).is_ok() && schema.get_field(SPAN_ORD_FIELD).is_ok()
+}
+
+/// Parses a text query for one index, after the query limits. Without
+/// `path`, bare terms search span name, input, output and error (the same
+/// parser as [`search_index`]); with `path` (e.g. `attributes.tool_output`)
+/// the query searches that attribute path only, like [`search_path_index`].
+/// Parse once per index and reuse the query with [`search_ordinals`] or
+/// [`search_span_ids`].
+pub fn parse_text_query(
+    index: &Index,
+    text_query: &str,
+    path: Option<&str>,
+) -> Result<Box<dyn Query>, TextIndexError> {
+    let fields = text_schema();
+    match path {
+        None => {
+            check_text_query_limits(text_query)?;
+            Ok(text_query_parser(index, &fields).parse_query(text_query)?)
+        }
+        Some(path) => {
+            let path_query = format!("{path}:{text_query}");
+            check_text_query_limits(&path_query)?;
+            let parser = QueryParser::for_index(index, vec![fields.attributes]);
+            Ok(parser.parse_query(&path_query)?)
+        }
+    }
+}
+
+/// Every document matching `query` as a [`TextHit`], in no particular
+/// order, read from the two ordinal fast fields without loading a stored
+/// document. `Ok(None)` when the searcher's index predates the ordinal
+/// fields; use [`search_span_ids`] then.
+pub fn search_ordinals(
+    searcher: &Searcher,
+    query: &dyn Query,
+) -> Result<Option<Vec<TextHit>>, TextIndexError> {
+    if !has_ordinals(searcher.index()) {
+        return Ok(None);
+    }
+    Ok(Some(searcher.search(query, &OrdinalCollector)?))
+}
+
+/// (trace_id, span_id) of every document matching `query`, read from the
+/// stored fields. Works on every index, old or new, but loads one stored
+/// document per hit.
+pub fn search_span_ids(
+    searcher: &Searcher,
+    query: &dyn Query,
+) -> Result<Vec<(String, String)>, TextIndexError> {
+    let fields = text_schema();
+    let docs = searcher.search(query, &DocSetCollector)?;
+    let mut hits = Vec::with_capacity(docs.len());
+    for address in docs {
+        let document: TantivyDocument = searcher.doc(address)?;
+        let text = |field| {
+            document
+                .get_first(field)
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+        };
+        if let (Some(trace_id), Some(span_id)) = (text(fields.trace_id), text(fields.span_id)) {
+            hits.push((trace_id, span_id));
+        }
+    }
+    Ok(hits)
+}
+
+/// Collects (trace ordinal, span ordinal) for every matching document.
+struct OrdinalCollector;
+
+/// Per-segment part of [`OrdinalCollector`].
+struct OrdinalSegmentCollector {
+    trace_ord: Column<u64>,
+    span_ord: Column<u64>,
+    hits: Vec<TextHit>,
+}
+
+impl Collector for OrdinalCollector {
+    type Fruit = Vec<TextHit>;
+    type Child = OrdinalSegmentCollector;
+
+    fn for_segment(
+        &self,
+        _segment_local_id: SegmentOrdinal,
+        segment: &SegmentReader,
+    ) -> tantivy::Result<Self::Child> {
+        let fast_fields = segment.fast_fields();
+        Ok(OrdinalSegmentCollector {
+            trace_ord: fast_fields.u64(TRACE_ORD_FIELD)?,
+            span_ord: fast_fields.u64(SPAN_ORD_FIELD)?,
+            hits: Vec::new(),
+        })
+    }
+
+    fn requires_scoring(&self) -> bool {
+        false
+    }
+
+    fn merge_fruits(&self, segment_fruits: Vec<Vec<TextHit>>) -> tantivy::Result<Vec<TextHit>> {
+        Ok(segment_fruits.into_iter().flatten().collect())
+    }
+}
+
+impl SegmentCollector for OrdinalSegmentCollector {
+    type Fruit = Vec<TextHit>;
+
+    fn collect(&mut self, doc: DocId, _score: Score) {
+        let trace = self
+            .trace_ord
+            .first(doc)
+            .and_then(|ord| u32::try_from(ord).ok());
+        let span = self
+            .span_ord
+            .first(doc)
+            .and_then(|ord| u32::try_from(ord).ok());
+        if let (Some(trace), Some(span)) = (trace, span) {
+            self.hits.push((trace, span));
+        }
+    }
+
+    fn harvest(self) -> Vec<TextHit> {
+        self.hits
+    }
+}
+
+/// The parser every text query goes through: Tantivy's query syntax, with a
+/// bare term searched in span name, input, output, and error.
+fn text_query_parser(index: &Index, fields: &TextSchema) -> QueryParser {
+    QueryParser::for_index(
+        index,
+        vec![fields.name, fields.input, fields.output, fields.error],
+    )
+}
+
+/// Refuses a text query that is too long or too deeply nested before the
+/// parser sees it, with [`TextIndexError::QueryLimit`]. The parser backtracks
+/// on nested groups, so without these bounds a short query could keep a
+/// thread busy for minutes.
+pub fn check_text_query_limits(text_query: &str) -> Result<(), TextIndexError> {
+    if text_query.len() > MAX_TEXT_QUERY_BYTES {
+        return Err(TextIndexError::QueryLimit(format!(
+            "{} bytes, the limit is {MAX_TEXT_QUERY_BYTES}",
+            text_query.len()
+        )));
+    }
+    let groups = text_query.matches('(').count();
+    if groups > MAX_TEXT_QUERY_GROUPS {
+        return Err(TextIndexError::QueryLimit(format!(
+            "{groups} opening parentheses, the limit is {MAX_TEXT_QUERY_GROUPS}"
+        )));
+    }
+    let depth = parenthesis_depth(text_query);
+    if depth > MAX_TEXT_QUERY_DEPTH {
+        return Err(TextIndexError::QueryLimit(format!(
+            "parentheses nested {depth} deep, the limit is {MAX_TEXT_QUERY_DEPTH}"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Deepest nesting of parentheses in a text query, read as the parser reads
+/// it: a backslash makes the next character literal, and a parenthesis
+/// inside a quoted phrase is text.
+fn parenthesis_depth(text_query: &str) -> usize {
+    let mut depth = 0usize;
+    let mut deepest = 0usize;
+    let mut quote: Option<char> = None;
+    let mut characters = text_query.chars();
+
+    while let Some(character) = characters.next() {
+        match (character, quote) {
+            ('\\', _) => {
+                characters.next();
+            }
+            ('"' | '\'', None) => quote = Some(character),
+            (_, Some(open)) if character == open => quote = None,
+            ('(', None) => {
+                depth += 1;
+                deepest = deepest.max(depth);
+            }
+            (')', None) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    deepest
+}
+
+/// Checks that a text query parses, against the text schema alone and without
+/// reading any index. A query that passes here parses the same way against
+/// every hot and segment index, so a caller can reject a malformed query
+/// once, before it touches data. A syntax problem comes back as
+/// [`TextIndexError::Query`].
+pub fn validate_text_query(text_query: &str) -> Result<(), TextIndexError> {
+    check_text_query_limits(text_query)?;
+    let fields = text_schema();
+    let index = Index::create_in_ram(fields.schema.clone());
+    text_query_parser(&index, &fields).parse_query(text_query)?;
+    Ok(())
 }
 
 /// Runs one text query against a serialized index and returns matching
@@ -260,7 +570,9 @@ pub fn search_path_index(
     let reader = index.reader()?;
     let searcher = reader.searcher();
     let parser = QueryParser::for_index(index, vec![fields.attributes]);
-    let query = parser.parse_query(&format!("{path}:{text_query}"))?;
+    let path_query = format!("{path}:{text_query}");
+    check_text_query_limits(&path_query)?;
+    let query = parser.parse_query(&path_query)?;
     let docs = searcher.search(&query, &DocSetCollector)?;
 
     let mut seen = HashSet::new();
@@ -508,6 +820,82 @@ mod tests {
     }
 
     #[test]
+    fn hits_map_to_trace_and_span_ordinals() {
+        let mut tooled = span("b", "s3", "", "", None);
+        tooled.attributes = json!({ "tool_output": "refund issued" });
+        let traces = vec![
+            trace("b", vec![span("b", "s1", "refund please", "", None)]),
+            trace("a", vec![span("a", "s1", "hello", "refund done", None)]),
+            trace(
+                "b",
+                vec![span("b", "s2", "", "", Some("refund failed")), tooled],
+            ),
+        ];
+        let bytes = build_text_index(&traces).expect("index builds");
+        let dir = TempDir::new().expect("temp dir");
+        let index = open_text_index(&bytes, dir.path()).expect("index opens");
+        assert!(has_ordinals(&index));
+        let searcher = index.reader().expect("reader").searcher();
+
+        let query = parse_text_query(&index, "refund", None).expect("query parses");
+        let mut hits = search_ordinals(&searcher, query.as_ref())
+            .expect("search")
+            .expect("ordinals");
+        hits.sort();
+        // "b" is trace 0 wherever it appears; span ordinals follow the
+        // flattened order b/s1, a/s1, b/s2, b/s3.
+        assert_eq!(hits, vec![(0, 0), (0, 2), (1, 1)]);
+
+        let query = parse_text_query(&index, "issued", Some("attributes.tool_output"))
+            .expect("path query parses");
+        assert_eq!(
+            search_ordinals(&searcher, query.as_ref()).expect("search"),
+            Some(vec![(0, 3)])
+        );
+        assert_eq!(
+            search_span_ids(&searcher, query.as_ref()).expect("search"),
+            vec![("b".to_string(), "s3".to_string())]
+        );
+        assert!(parse_text_query(&index, &"(".repeat(40), None).is_err());
+    }
+
+    #[test]
+    fn an_index_without_ordinal_fields_falls_back_to_stored_ids() {
+        let mut builder = Schema::builder();
+        let trace_id = builder.add_text_field("trace_id", STRING | STORED);
+        let span_id = builder.add_text_field("span_id", STRING | STORED);
+        let name = builder.add_text_field("name", TEXT);
+        builder.add_text_field("input", TEXT);
+        builder.add_text_field("output", TEXT);
+        builder.add_text_field("error", TEXT);
+        builder.add_json_field("attributes", TEXT);
+        let index = Index::create_in_ram(builder.build());
+        let mut writer: IndexWriter = index.writer(15_000_000).expect("writer");
+        let mut document = TantivyDocument::default();
+        document.add_text(trace_id, "old-trace");
+        document.add_text(span_id, "old-span");
+        document.add_text(name, "legacy completion");
+        writer.add_document(document).expect("add");
+        writer.commit().expect("commit");
+
+        assert!(!has_ordinals(&index));
+        let searcher = index.reader().expect("reader").searcher();
+        let query = parse_text_query(&index, "legacy", None).expect("query parses");
+        assert_eq!(
+            search_ordinals(&searcher, query.as_ref()).expect("search"),
+            None
+        );
+        assert_eq!(
+            search_span_ids(&searcher, query.as_ref()).expect("search"),
+            vec![("old-trace".to_string(), "old-span".to_string())]
+        );
+        assert_eq!(
+            search_index(&index, "legacy", 10).expect("old search"),
+            vec!["old-trace".to_string()]
+        );
+    }
+
+    #[test]
     fn a_json_attribute_path_is_searchable() {
         let mut attributed = span("trace-attr", "s1", "", "", None);
         attributed.attributes = json!({
@@ -590,6 +978,177 @@ mod tests {
 
         assert_eq!(hits, vec!["trace-many".to_string()]);
         assert_eq!(search_text_index(&bytes, "refund", 1).unwrap().len(), 1);
+    }
+
+    /// Queries the parser refuses: an apostrophe, an unknown field, unbalanced
+    /// quotes and brackets, a dangling operator, and only-negative terms.
+    const INVALID_TEXT_QUERIES: [&str; 10] = [
+        "it's",
+        "apply-patch: upstream",
+        "\"refund",
+        "(refund",
+        "refund AND",
+        "foo:",
+        "[1]",
+        "---",
+        "NOT refund",
+        "nosuch:refund",
+    ];
+
+    /// Queries the parser accepts, special characters included.
+    const VALID_TEXT_QUERIES: [&str; 12] = [
+        "refund",
+        "refund policy",
+        "refund AND policy",
+        "+refund -policy",
+        "\"refund policy\"",
+        "(refund OR invoice) AND policy",
+        "input:refund",
+        "apply-patch",
+        "foo\\:bar",
+        "\\-\\-\\-",
+        "",
+        "*",
+    ];
+
+    #[test]
+    fn parenthesis_depth_follows_quotes_and_escapes() {
+        for (query, depth) in [
+            ("refund", 0),
+            ("(refund)", 1),
+            ("(a OR (b AND (c)))", 3),
+            ("(a) (b) (c)", 1),
+            ("((((((((a))))))))", 8),
+            ("((((a", 4),
+            // Quoted and escaped parentheses are text, not groups.
+            ("\"((((a))))\"", 0),
+            ("'((((a))))'", 0),
+            ("\\(\\(\\(a", 0),
+            ("(\"(\" (b))", 2),
+            ("(a \\\\(b))", 2),
+        ] {
+            assert_eq!(parenthesis_depth(query), depth, "{query:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_query_over_a_limit_is_refused_before_it_is_parsed() {
+        let nested = |depth: usize| format!("{}refund{}", "(".repeat(depth), ")".repeat(depth));
+        let index = build_cached_text_index(&[trace(
+            "trace-1",
+            vec![span("trace-1", "span-a", "refund policy", "ok", None)],
+        )])
+        .expect("index should build");
+
+        // At each limit a query is still parsed and searched.
+        let longest = format!("refund {}", "a".repeat(MAX_TEXT_QUERY_BYTES - 7));
+        let flat_groups = "(refund) ".repeat(MAX_TEXT_QUERY_GROUPS);
+        for query in [nested(MAX_TEXT_QUERY_DEPTH), longest, flat_groups] {
+            validate_text_query(&query).expect("a query at the limit should parse");
+            assert_eq!(
+                search_index(index.index(), &query, usize::MAX).expect("search"),
+                ["trace-1"],
+                "{query:?}"
+            );
+        }
+
+        // One step over, every entry point refuses without parsing: a query
+        // nested this deep would otherwise not come back in minutes.
+        let too_long = "a".repeat(MAX_TEXT_QUERY_BYTES + 1);
+        let too_many_groups = "(refund) ".repeat(MAX_TEXT_QUERY_GROUPS + 1);
+        let hidden_closes = "(\\) ".repeat(MAX_TEXT_QUERY_GROUPS + 1);
+        for query in [
+            nested(MAX_TEXT_QUERY_DEPTH + 1),
+            nested(64),
+            "(".repeat(64),
+            too_long,
+            too_many_groups,
+            hidden_closes,
+        ] {
+            assert!(
+                matches!(
+                    check_text_query_limits(&query),
+                    Err(TextIndexError::QueryLimit(_))
+                ),
+                "{query:?}"
+            );
+            assert!(matches!(
+                validate_text_query(&query),
+                Err(TextIndexError::QueryLimit(_))
+            ));
+            assert!(matches!(
+                search_index(index.index(), &query, usize::MAX),
+                Err(TextIndexError::QueryLimit(_))
+            ));
+            assert!(matches!(
+                search_path_index(index.index(), "attributes.note", &query),
+                Err(TextIndexError::QueryLimit(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn validation_agrees_with_a_search_over_a_real_index() {
+        let index = build_cached_text_index(&[trace(
+            "trace-1",
+            vec![span(
+                "trace-1",
+                "span-a",
+                "refund policy for apply-patch",
+                "ok",
+                None,
+            )],
+        )])
+        .expect("index should build");
+
+        for query in INVALID_TEXT_QUERIES {
+            assert!(
+                matches!(validate_text_query(query), Err(TextIndexError::Query(_))),
+                "{query:?} should be refused"
+            );
+            assert!(
+                matches!(
+                    search_index(index.index(), query, usize::MAX),
+                    Err(TextIndexError::Query(_))
+                ),
+                "{query:?} should fail the same way in a search"
+            );
+        }
+        for query in VALID_TEXT_QUERIES {
+            validate_text_query(query).expect("query should parse");
+            search_index(index.index(), query, usize::MAX).expect("query should search");
+        }
+    }
+
+    #[test]
+    fn bare_words_are_or_ed_phrases_need_order_and_long_tokens_are_dropped() {
+        let long_word = "a".repeat(40);
+        let index = build_cached_text_index(&[
+            trace(
+                "trace-1",
+                vec![span("trace-1", "span-a", "quick brown fox", "ok", None)],
+            ),
+            trace(
+                "trace-2",
+                vec![span("trace-2", "span-a", &long_word, "brown", None)],
+            ),
+        ])
+        .expect("index should build");
+        let find = |query: &str| {
+            let mut found = search_index(index.index(), query, usize::MAX).expect("search");
+            found.sort();
+            found
+        };
+
+        assert_eq!(find("quick brown"), ["trace-1", "trace-2"]);
+        assert_eq!(find("quick AND brown"), ["trace-1"]);
+        assert_eq!(find("\"quick brown\""), ["trace-1"]);
+        assert!(find("\"brown quick\"").is_empty());
+        assert_eq!(find("QUICK"), ["trace-1"]);
+        // A token of 40 bytes or more is neither indexed nor searched.
+        assert!(find(&long_word).is_empty());
+        assert!(find("\\-\\-\\-").is_empty());
+        assert!(find("").is_empty());
     }
 
     #[test]

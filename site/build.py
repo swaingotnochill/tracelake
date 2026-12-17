@@ -25,12 +25,16 @@ PAGES = [
     ("AGENTS.md", "development.html", "Development guide", "Guides"),
     ("examples/inspect-ai-evals/README.md", "evals.html", "inspect-ai evals", "Guides"),
     ("examples/schema-tour/README.md", "schema-tour.html", "Schema tour", "Guides"),
+    ("tracelake-gen/README.md", "tracelake-gen.html", "Synthetic traces", "Guides"),
     ("docs/api.md", "api.html", "HTTP API", "Reference"),
+    ("docs/otlp.md", "otlp.html", "OTLP ingest", "Reference"),
     ("docs/schemas.md", "schemas.html", "Schemas", "Reference"),
     ("docs/storage.md", "storage.html", "Storage layer", "Reference"),
+    ("docs/durability.md", "durability.html", "Durability", "Architecture"),
     ("docs/architecture.md", "architecture.html", "Architecture", "Architecture"),
     ("docs/internals.md", "internals.html", "Internals", "Architecture"),
     ("docs/benchmarks.md", "benchmarks.html", "Benchmarks", "Operations"),
+    ("docs/chaos.md", "chaos.html", "Chaos tests", "Operations"),
     ("docs/release.md", "release.html", "Release", "Operations"),
     ("docs/verification.md", "verification.html", "Verification", "Operations"),
     ("docs/research/README.md", "research.html", "Research notes", "Research"),
@@ -301,9 +305,12 @@ tables, eval logs, search, and aggregation come from one engine.</p>
 <a class="card" href="architecture.html"><strong>Architecture</strong><span>Components, write and read paths, and the decisions behind them.</span></a>
 <a class="card" href="storage.html"><strong>Storage layer</strong><span>Keys, segment files, formats, manifests, and compatibility.</span></a>
 <a class="card" href="api.html"><strong>HTTP API</strong><span>Every endpoint, type, filter, limit, and status code.</span></a>
+<a class="card" href="otlp.html"><strong>OTLP ingest</strong><span>OpenTelemetry export, mappings, and partial success.</span></a>
 <a class="card" href="schemas.html"><strong>Schemas</strong><span>Span path inference, rollups, typed tables, and evals.</span></a>
 <a class="card" href="internals.html"><strong>Internals</strong><span>Algorithms, invariants, verification tiers, and debugging.</span></a>
 <a class="card" href="benchmarks.html"><strong>Benchmarks</strong><span>Harness, measured runs, and what is not measured.</span></a>
+<a class="card" href="durability.html"><strong>Durability</strong><span>Publishing, locks, crash recovery, and orphan cleanup.</span></a>
+<a class="card" href="chaos.html"><strong>Chaos tests</strong><span>Kill -9 harness, failpoints, invariants, and reports.</span></a>
 <a class="card" href="release.html"><strong>Release</strong><span>Versioning, deployment, security posture, and the checklist.</span></a>
 <a class="card" href="evals.html"><strong>inspect-ai evals</strong><span>A real eval run through ingest and query.</span></a>
 </div>
@@ -314,17 +321,19 @@ cargo run --release -p tracelake-bench
 cargo run -p tracelake-server --example inspect_ai_demo</code></pre>
 <p>The server writes to <code>./tracelake-data</code> by default. Set
 <code>TRACELAKE_STORE</code> to <code>s3</code> or <code>gcs</code> for object
-storage. Authentication is optional: set <code>TRACELAKE_API_TOKEN</code> or
-<code>TRACELAKE_TENANT_TOKENS</code> before exposing the port beyond a trusted
-network.</p>
+storage. Build the viewer with <code>cd tracelake-ui &amp;&amp; npm install &amp;&amp; npm run build</code>
+and open <code>/ui</code>; export OpenTelemetry traces to
+<code>/otlp/v1/traces</code>. Authentication is optional: set
+<code>TRACELAKE_API_TOKEN</code> or <code>TRACELAKE_TENANT_TOKENS</code> before
+exposing the port beyond a trusted network.</p>
 <h2>Where the project stands</h2>
 <p>Version 0.1.0, alpha, no tagged release. Ingest, trace fetch, structural and
 full-text search, path filters, Parquet aggregation, typed tables with
 evolution, inspect-ai eval ingest, deletes, retention, background compaction,
-fenced manifests, read-only serving, optional auth, and local or remote object
-storage are implemented. Known gaps and release criteria are in
-<a href="release.html">Release</a>. The dated comparison with SmithDB and
-Brainstore is in <a href="gap-analysis.html">Gap analysis</a>.</p>
+fenced manifests, crash-safe publishing, OTLP ingest, the web viewer, optional
+auth, and local or remote object storage are implemented. Known gaps and release
+criteria are in <a href="release.html">Release</a>. The dated comparison with
+SmithDB and Brainstore is in <a href="gap-analysis.html">Gap analysis</a>.</p>
 </article>
 <footer>
 <p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>

@@ -15,6 +15,8 @@ TraceLake is at version 0.1.0 and has no tagged release. Treat it as alpha.
 - **Search** prompts, outputs, tool errors, and custom attributes.
 - **Aggregate** latency, cost, tokens, and scores over Parquet columns.
 - **Store side data** in typed tables, including inspect-ai eval samples.
+- **Explore** traces in the bundled web viewer at `/ui`.
+- **Receive** OpenTelemetry traces over OTLP/HTTP, protobuf or JSON.
 
 One process owns the hot store and serves the JSON API; read-only processes can
 serve reads beside it. With a remote store, object storage is the source of
@@ -76,10 +78,30 @@ curl -sS -X POST http://127.0.0.1:8080/v1/compact
 Search:
 
 ```bash
-curl -sS http://127.0.0.1:8080/v1/traces/search \
+curl -sS -X POST http://127.0.0.1:8080/v1/traces/search \
   -H 'content-type: application/json' \
-  -d '{"tenant_id":"acme","namespace":"prod","model":"gpt-4o","limit":10}'
+  -d '{"tenant_id":"acme","namespace":"prod","limit":10}'
 ```
+
+Build and open the web viewer:
+
+```bash
+cd tracelake-ui && npm install && npm run build
+```
+
+The server serves the viewer at `http://127.0.0.1:8080/ui` from
+`tracelake-ui/dist` or `TRACELAKE_UI_DIR`. For synthetic test corpora, see
+[tracelake-gen](tracelake-gen/README.md).
+
+Export traces from any OpenTelemetry SDK or collector:
+
+```bash
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:8080/otlp/v1/traces
+export OTEL_RESOURCE_ATTRIBUTES=tracelake.tenant=acme,tracelake.namespace=prod
+```
+
+The attribute mapping, tenant rules, partial success, and rate limits are in
+[docs/otlp.md](docs/otlp.md).
 
 The server binds to loopback by default. Authentication is optional:
 `TRACELAKE_API_TOKEN` sets an admin bearer token, and `TRACELAKE_TENANT_TOKENS`
@@ -107,9 +129,12 @@ the provider chain. The full configuration table is in the
 | [Storage layer](docs/storage.md) | Keys, files, formats, manifests, and compatibility |
 | [Internals](docs/internals.md) | Algorithms, invariants, verification tiers, and debugging |
 | [HTTP API](docs/api.md) | Every endpoint, type, filter, and status code |
+| [OTLP ingest](docs/otlp.md) | OTLP/HTTP export, attribute mapping, partial success, and limits |
 | [Schemas](docs/schemas.md) | Span path inference, declarations, rollups, and typed tables |
+| [Durability](docs/durability.md) | Publishing, locks, and recovery after a crash |
 | [Benchmarks](docs/benchmarks.md) | Harness, datasets, measured runs, and reporting rules |
 | [Release](docs/release.md) | Versioning, deployment, security posture, and the checklist |
+| [Chaos tests](docs/chaos.md) | Crash harness, failpoints, invariants, and reports |
 
 The evidence trail is separate: [verification.md](docs/verification.md) records
 the proof and property coverage, and [docs/research](docs/research/README.md)
@@ -139,8 +164,11 @@ tracelake/
   tracelake-ingest/             # SlateDB hot store, deletes, inspect-ai adapter
   tracelake-compact/            # compaction, segments, Parquet, Tantivy, schemas
   tracelake-query/              # fetch, search, path filters, aggregation
-  tracelake-server/             # HTTP API, auth, limits, store selection
+  tracelake-server/             # HTTP API, OTLP ingest, UI serving, auth, limits
   tracelake-bench/              # synthetic corpus, phases, oracles, scorecard
+  tracelake-gen/                # deterministic synthetic traces as POST /v1/spans batches
+  tracelake-chaos/              # kill -9 crash tests, failpoints, restart verification
+  tracelake-ui/                 # React/TypeScript viewer served at /ui
   examples/schema-tour/         # end-to-end example with two span and two table schemas
   examples/inspect-ai-evals/    # a real inspect-ai log through ingest and query
 ```
@@ -176,13 +204,22 @@ and their caveats are in [docs/benchmarks.md](docs/benchmarks.md).
 Implemented: ingest, trace fetch, structural and full-text search, path
 filters, trace rollups, Parquet aggregation, typed tables with schema evolution,
 inspect-ai eval ingest, deletes, retention, background compaction, fenced
-manifests, read-only serving, optional auth, and local, S3, or GCS storage.
+manifests, crash-safe manifest locking and orphan cleanup, read-only serving,
+optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, and the web viewer.
 
-Known gaps: retention only scans hot data; late keys below the compaction
-watermark stay hot; one writer per local directory; GCS is configuration-tested
-only; structural search and filtered aggregation read whole packs; no OTLP, SDK,
-threads, vector search, SQL, or multi-region replication. The full list and the
-release criteria are in [docs/release.md](docs/release.md).
+Known gaps: GCS is configuration-tested only; some filtered aggregation paths
+read whole packs; no multi-region replication or vector search. The full list
+and release criteria are in [docs/release.md](docs/release.md).
+
+Chaos tests:
+
+```bash
+cargo run -p tracelake-chaos -- --runs 1000 --seed 42
+```
+
+The harness kills a real server with `kill -9` at seeded moments and named
+crash points, restarts it, and verifies that acknowledged spans are never
+lost, duplicated, or resurrected. See [docs/chaos.md](docs/chaos.md).
 
 ## License
 

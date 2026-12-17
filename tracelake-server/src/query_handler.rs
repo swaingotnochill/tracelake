@@ -3,24 +3,17 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tracelake_core::{NamespaceSchema, PathDeclaration, Trace};
-use tracelake_query::{AggregateRequest, AggregateResult, QueryError, TraceSearch, TraceSummary};
+use tracelake_ingest::IngestError;
+use tracelake_query::trace_search::{NamespaceValues, SearchRequest, SearchResponse, SpanPayload};
+use tracelake_query::{AggregateRequest, AggregateResult, QueryError};
 
 use crate::limits::LimitError;
 
 use crate::AppState;
 use crate::ingest_handler::ErrorBody;
-
-/// Body of `POST /v1/traces/search`: routing ids plus the filters.
-#[derive(Debug, Deserialize)]
-pub struct SearchBody {
-    pub tenant_id: String,
-    pub namespace: String,
-    #[serde(flatten)]
-    pub search: TraceSearch,
-}
 
 /// Fetches one full trace: hot spans merged with compacted segments.
 pub async fn get_trace(
@@ -48,24 +41,51 @@ pub async fn get_trace(
     }
 }
 
-/// Searches traces by span status, model, and time range.
+/// Searches traces: filters, sort, and one keyset page. The body is parsed
+/// here rather than by an extractor so that every malformed body, including
+/// an unknown field, is a 400 with the parser's message.
 pub async fn post_search(
     State(state): State<AppState>,
-    Json(body): Json<SearchBody>,
-) -> Result<(StatusCode, Json<Vec<TraceSummary>>), (StatusCode, Json<ErrorBody>)> {
-    let summaries = state
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<SearchResponse>), (StatusCode, Json<ErrorBody>)> {
+    let request = SearchRequest::from_json(&body).map_err(|error| query_error_response(&error))?;
+    let tenant_id = request.tenant_id.clone();
+    let response = state
+        .limits
+        .run(&tenant_id, state.reader.search_page(request))
+        .await
+        .map_err(limit_response)?
+        .map_err(|error| query_error_response(&error))?;
+
+    Ok((StatusCode::OK, Json(response)))
+}
+
+/// Returns one span's full input and output.
+pub async fn get_span_payload(
+    State(state): State<AppState>,
+    Path((tenant_id, namespace, trace_id, span_id)): Path<(String, String, String, String)>,
+) -> Result<(StatusCode, Json<SpanPayload>), (StatusCode, Json<ErrorBody>)> {
+    let payload = state
         .limits
         .run(
-            &body.tenant_id,
+            &tenant_id,
             state
                 .reader
-                .search_traces(&body.tenant_id, &body.namespace, &body.search),
+                .get_span_payload(&tenant_id, &namespace, &trace_id, &span_id),
         )
         .await
         .map_err(limit_response)?
         .map_err(|error| query_error_response(&error))?;
 
-    Ok((StatusCode::OK, Json(summaries)))
+    match payload {
+        Some(payload) => Ok((StatusCode::OK, Json(payload))),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(ErrorBody {
+                error: format!("span {span_id} of trace {trace_id} not found"),
+            }),
+        )),
+    }
 }
 
 /// Body of `POST /v1/spans/aggregate`: routing ids plus the aggregate request.
@@ -146,31 +166,60 @@ pub async fn put_path_schema(
     Ok((StatusCode::OK, Json(schema)))
 }
 
-/// Reads the inferred path schema for one namespace.
+/// Body of `GET /v1/namespaces/{tenant}/{namespace}/schema`: the inferred
+/// path schema plus the values the search filters can pick from.
+#[derive(Debug, Serialize)]
+pub struct SchemaResponse {
+    #[serde(flatten)]
+    pub schema: NamespaceSchema,
+    #[serde(flatten)]
+    pub values: NamespaceValues,
+}
+
+/// Reads the inferred path schema for one namespace, with its models, tags,
+/// span types and score names. A namespace with spans but no attribute
+/// paths has an empty `paths`; only a namespace with no data is a 404.
 pub async fn get_path_schema(
     State(state): State<AppState>,
     Path((tenant_id, namespace)): Path<(String, String)>,
-) -> Result<(StatusCode, Json<NamespaceSchema>), (StatusCode, Json<ErrorBody>)> {
+) -> Result<(StatusCode, Json<SchemaResponse>), (StatusCode, Json<ErrorBody>)> {
     validate_namespace(&tenant_id, &namespace)?;
 
-    match state.schemas.read_schema(&tenant_id, &namespace).await {
-        Ok(Some(schema)) => Ok((StatusCode::OK, Json(schema))),
-        Ok(None) => Err((
-            StatusCode::NOT_FOUND,
-            Json(ErrorBody {
-                error: format!("no path schema for {tenant_id}/{namespace}"),
-            }),
-        )),
-        Err(error) => {
+    let schema = state
+        .schemas
+        .read_schema(&tenant_id, &namespace)
+        .await
+        .map_err(|error| {
             eprintln!("internal error: {error}");
-            Err((
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorBody {
                     error: "internal error".to_string(),
                 }),
-            ))
+            )
+        })?;
+    let values = state
+        .limits
+        .run(
+            &tenant_id,
+            state.reader.namespace_values(&tenant_id, &namespace),
+        )
+        .await
+        .map_err(limit_response)?
+        .map_err(|error| query_error_response(&error))?;
+    let schema = match schema {
+        Some(schema) => schema,
+        None if values.has_spans => NamespaceSchema::new(&tenant_id, &namespace, "spans"),
+        None => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(ErrorBody {
+                    error: format!("no data in {tenant_id}/{namespace}"),
+                }),
+            ));
         }
-    }
+    };
+    Ok((StatusCode::OK, Json(SchemaResponse { schema, values })))
 }
 
 fn validate_namespace(
@@ -217,8 +266,12 @@ pub(crate) fn limit_response(error: LimitError) -> (StatusCode, Json<ErrorBody>)
 /// errors, storage failures are server errors.
 fn query_error_response(error: &QueryError) -> (StatusCode, Json<ErrorBody>) {
     let status = match error {
-        QueryError::Key(_) | QueryError::Aggregate { .. } | QueryError::Record(_) => {
-            StatusCode::BAD_REQUEST
+        QueryError::Key(_)
+        | QueryError::Aggregate { .. }
+        | QueryError::Record(_)
+        | QueryError::InvalidQuery { .. } => StatusCode::BAD_REQUEST,
+        QueryError::Hot(IngestError::Starting) | QueryError::Overtaken { .. } => {
+            StatusCode::SERVICE_UNAVAILABLE
         }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -239,4 +292,16 @@ fn query_error_response(error: &QueryError) -> (StatusCode, Json<ErrorBody>) {
             error: error.to_string(),
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_compaction_kept_overtaking_answers_503_and_says_to_try_again() {
+        let (status, body) = query_error_response(&QueryError::Overtaken { attempts: 5 });
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.0.error.contains("try again"), "{}", body.0.error);
+    }
 }

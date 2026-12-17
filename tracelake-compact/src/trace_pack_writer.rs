@@ -1,4 +1,5 @@
 use crate::compactor::CompactError;
+use serde::de::DeserializeOwned;
 use slatedb::object_store::{ObjectStore, path::Path};
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
@@ -6,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracelake_core::{
-    SegmentTier, Span, TRACE_PACK_HEADER_LEN, TracePackError, decode_trace_block,
+    SegmentTier, Span, TRACE_PACK_HEADER_LEN, TracePackError, decode_trace_block_as,
     decode_trace_pack_header, find_trace_block,
 };
 
@@ -56,6 +57,18 @@ impl TracePackWriter {
         trace_id: &str,
         tier: SegmentTier,
     ) -> Result<Option<Vec<Span>>, CompactError> {
+        self.read_trace_tiered_as(pack_path, trace_id, tier).await
+    }
+
+    /// Like [`Self::read_trace_tiered`], but decodes each span into `T`, so a
+    /// caller that needs a few fields does not build the rest; see
+    /// [`tracelake_core::decode_trace_block_as`].
+    pub async fn read_trace_tiered_as<T: DeserializeOwned>(
+        &self,
+        pack_path: &str,
+        trace_id: &str,
+        tier: SegmentTier,
+    ) -> Result<Option<Vec<T>>, CompactError> {
         let path = Path::from(pack_path);
         let size = self.store.head(&path).await?.size;
 
@@ -132,7 +145,7 @@ impl TracePackWriter {
             bytes
         };
 
-        Ok(Some(decode_trace_block(
+        Ok(Some(decode_trace_block_as(
             &bytes,
             block.span_count,
             block.block_crc32,

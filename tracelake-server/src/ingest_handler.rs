@@ -3,6 +3,8 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
+use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 use tracelake_core::Span;
@@ -91,14 +93,38 @@ pub struct RetentionBody {
     pub before: chrono::DateTime<chrono::Utc>,
 }
 
-/// Deletes every trace that ends before a cutoff.
+/// Deletes every trace whose latest span, hot or compacted, starts before a
+/// cutoff.
 pub async fn post_retention(
     State(state): State<AppState>,
     Json(body): Json<RetentionBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
+    if state.db.is_read_only() {
+        return Err(ingest_error_response(&IngestError::ReadOnly));
+    }
+    // Held from the read of the segments to the write in the hot store. A
+    // compaction pass in between could move a trace's newest span out of the
+    // hot store after the segments were read, and the trace would look
+    // expired. The hot store checks for that itself and would refuse the
+    // delete; holding the gate means it never has to.
+    let _guard = state.compact_lock.lock().await;
+    let compacted = tracelake_compact::compacted_traces(
+        &state.store,
+        &state.base_path,
+        &state.db,
+        &body.tenant_id,
+        &body.namespace,
+    )
+    .await
+    .map_err(|error| match error {
+        tracelake_compact::CompactError::Key(error) => {
+            ingest_error_response(&IngestError::Key(error))
+        }
+        error => error_response(&error),
+    })?;
     let deleted_traces = state
         .db
-        .delete_traces_before(&body.tenant_id, &body.namespace, body.before)
+        .delete_traces_before(&body.tenant_id, &body.namespace, body.before, &compacted)
         .await
         .map_err(|error| ingest_error_response(&error))?;
 
@@ -110,34 +136,38 @@ pub async fn post_retention(
 
 /// Compacts the hot store into segments on the segment store. Runs one
 /// compaction per (tenant, namespace) present in the hot store.
-pub async fn post_compact(
-    State(state): State<AppState>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
+pub async fn post_compact(State(state): State<AppState>) -> Response {
     if state.db.is_read_only() {
-        return Err((
+        return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody {
                 error: "database is read-only".to_string(),
             }),
-        ));
+        )
+            .into_response();
     }
-    let (segments, record_segments) = state
-        .compact_once()
-        .await
-        .map_err(|error| error_response(&error))?;
-
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "segments": segments, "record_segments": record_segments })),
-    ))
+    // The pass runs in a task of its own: the server drops this handler when
+    // the client disconnects, and a pass must not stop half way for that.
+    let pass = tokio::spawn(async move { state.compact_once().await });
+    match pass.await {
+        Ok(Ok((segments, record_segments))) => (
+            StatusCode::OK,
+            Json(json!({ "segments": segments, "record_segments": record_segments })),
+        )
+            .into_response(),
+        Ok(Err(error)) => compact_error_response(&error),
+        Err(error) => error_response(&error).into_response(),
+    }
 }
 
 /// Maps ingest failures to status codes: invalid spans are client errors,
 /// everything else is a server failure.
 fn ingest_error_response(error: &IngestError) -> (StatusCode, Json<ErrorBody>) {
     let status = match error {
-        IngestError::Key(_) => StatusCode::BAD_REQUEST,
-        IngestError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
+        IngestError::Key(_) | IngestError::Summary(_) => StatusCode::BAD_REQUEST,
+        IngestError::ReadOnly | IngestError::Starting | IngestError::SegmentsChanged => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
@@ -147,6 +177,38 @@ fn ingest_error_response(error: &IngestError) -> (StatusCode, Json<ErrorBody>) {
             error: error.to_string(),
         }),
     )
+}
+
+/// Maps a compaction failure: 503 while the hot store is still loading after a
+/// restart; 503 with a `Retry-After` header while another compactor holds a
+/// manifest's lock file, which after a kill lasts until the killed server's
+/// lease runs out; otherwise a 500.
+pub(crate) fn compact_error_response(error: &tracelake_compact::CompactError) -> Response {
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: error.to_string(),
+            }),
+        )
+    };
+    match error {
+        tracelake_compact::CompactError::Scan(IngestError::Starting) => {
+            unavailable().into_response()
+        }
+        tracelake_compact::CompactError::ManifestLocked { remaining_ms, .. } => (
+            [(RETRY_AFTER, retry_after_seconds(*remaining_ms).to_string())],
+            unavailable(),
+        )
+            .into_response(),
+        _ => error_response(error).into_response(),
+    }
+}
+
+/// Whole seconds to wait for a lease with `remaining_ms` left, rounded up
+/// and at least one.
+pub(crate) fn retry_after_seconds(remaining_ms: u64) -> u64 {
+    remaining_ms.div_ceil(1_000).max(1)
 }
 
 /// Maps any other failure to a 500. The detail goes to stderr, not the client,

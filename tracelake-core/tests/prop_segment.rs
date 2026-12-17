@@ -81,6 +81,7 @@ fn stats() -> impl Strategy<Value = SegmentStats> {
                     paths_indexed: false,
                     paths_truncated: false,
                     text_paths: None,
+                    ..SegmentStats::default()
                 }
             },
         )
@@ -194,11 +195,23 @@ fn manifest() -> impl Strategy<Value = SegmentManifest> {
         small_string(),
         prop::option::of(small_string()),
         prop::option::of(small_string()),
+        prop::collection::vec(small_string(), 0..=2),
         prop::collection::vec(tombstone(), 0..=3),
+        0u32..=20,
         prop::collection::vec(entry(), 0..=4),
     )
         .prop_map(
-            |(version, tenant_id, namespace, table, watermark, deleted, segments)| {
+            |(
+                version,
+                tenant_id,
+                namespace,
+                table,
+                watermark,
+                hot_deletes_pending,
+                deleted,
+                highest_segment_number,
+                segments,
+            )| {
                 SegmentManifest {
                     version,
                     tenant_id,
@@ -207,7 +220,9 @@ fn manifest() -> impl Strategy<Value = SegmentManifest> {
                     generation: 0,
                     owner: String::new(),
                     watermark,
+                    hot_deletes_pending,
                     deleted,
+                    highest_segment_number,
                     segments,
                 }
             },
@@ -271,6 +286,49 @@ proptest! {
             });
         }
         prop_assert_eq!(m.next_segment_number(), expected);
+    }
+
+    /// M-ONCE: a segment number is given out once. Each step is one
+    /// published generation: it drops some of the segments the last one
+    /// named (a rewrite after deletes can drop the newest, or all), adds
+    /// segments numbered by next_segment_number, and records its numbers as
+    /// a publish does. No number is ever given to two segments, and the
+    /// next number is above every number named so far.
+    #[test]
+    fn a_segment_number_is_given_out_once(
+        steps in prop::collection::vec(
+            (prop::collection::vec(any::<prop::sample::Index>(), 0..=4), 0usize..=3),
+            1..=12,
+        ),
+    ) {
+        let mut m = SegmentManifest::new("tenant-1", "default");
+        let mut given = std::collections::BTreeSet::new();
+
+        for (dropped, added) in steps {
+            for index in dropped {
+                if !m.segments.is_empty() {
+                    m.segments.remove(index.index(m.segments.len()));
+                }
+            }
+            for _ in 0..added {
+                let number = m.next_segment_number();
+                prop_assert!(given.insert(number), "number {} was given out twice", number);
+                m.segments.push(SegmentEntry {
+                    segment_id: segment_id(number),
+                    trace_count: 1,
+                    span_count: 1,
+                    tier: Default::default(),
+                    files: Vec::new(),
+                    stats: SegmentStats::default(),
+                    record_stats: None,
+                });
+            }
+            m.record_segment_numbers();
+
+            let highest = given.last().copied().unwrap_or(0);
+            prop_assert_eq!(m.highest_segment_number, highest);
+            prop_assert_eq!(m.next_segment_number(), highest + 1);
+        }
     }
 }
 

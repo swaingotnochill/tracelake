@@ -11,16 +11,16 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use tracelake_compact::{
     TextIndexError, build_cached_text_index, group_spans, search_index, search_path_text_index,
-    search_text_index,
+    search_text_index, validate_text_query,
 };
 use tracelake_core::{
-    NamespaceSchema, SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus, Trace,
-    decode_trace_pack, namespace_prefix,
+    BloomFilter, NamespaceSchema, SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus,
+    SpanType, Trace, TracePack, TracePackError, decode_trace_pack, namespace_prefix,
 };
 
 use crate::path_filter::PathFilter;
 use crate::path_index::PathLookup;
-use crate::trace_fetch::{HotTextState, QueryError, TraceLakeReader, tombstone_ids};
+use crate::trace_fetch::{HotTextState, QueryError, TraceLakeReader, deleted_ids};
 
 /// How many delta indexes may accumulate before a full hot rebuild.
 const MAX_HOT_DELTAS: usize = 8;
@@ -29,6 +29,100 @@ const MAX_DELTA_SPANS: usize = 10_000;
 
 /// Default result cap when the caller does not set one.
 pub const DEFAULT_SEARCH_LIMIT: usize = 100;
+
+/// Cap handed to the text indexes: none. Every trace the text query matches
+/// is collected, and [`TraceSearch::limit`] is applied after the final sort,
+/// so a text search returns its most recent matches.
+const ALL_TEXT_HITS: usize = usize::MAX;
+
+/// Most threads one search uses to decode a pack. Trace blocks decode
+/// independently, so the work splits cleanly; the cap keeps one search from
+/// taking every core.
+const MAX_DECODE_THREADS: usize = 4;
+
+/// Fewest traces worth a thread of their own. Below this a pack is decoded on
+/// the calling thread. Tests use a small value so that their small packs
+/// take the threaded path too.
+const MIN_TRACES_PER_DECODE_THREAD: usize = if cfg!(test) { 4 } else { 256 };
+
+/// Spans kept for a search: trace id, then span id, to the span and the layer
+/// it came from. Segments are layers in manifest order, oldest first, and
+/// the hot store is the last layer; a later layer's copy of a span wins.
+type TraceSpans = HashMap<String, HashMap<String, (usize, Span)>>;
+
+/// Layer of the hot store: above every segment.
+const HOT_LAYER: usize = usize::MAX;
+
+/// A segment a search did not read in full, with its layer and the traces
+/// that were read from it (none when the segment was pruned).
+type PartlyReadSegment<'a> = (usize, &'a SegmentEntry, HashSet<String>);
+
+/// Keeps a span unless a copy from a later layer is already kept.
+fn insert_span(kept: &mut TraceSpans, layer: usize, span: Span) {
+    let spans = kept.entry(span.trace_id.clone()).or_default();
+    if spans
+        .get(&span.span_id)
+        .is_none_or(|(existing, _)| *existing <= layer)
+    {
+        spans.insert(span.span_id.clone(), (layer, span));
+    }
+}
+
+/// How a search reads a segment pack that no path index narrowed down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackRead {
+    /// Only what the search needs: the traces its text query hit (every trace
+    /// without one), and only the summary fields of each span when the search
+    /// has no path filter and no projection.
+    Needed,
+    /// Every field of every span of every trace, and the hot store scanned
+    /// whatever its statistics say. This is the reference the differential
+    /// tests compare [`PackRead::Needed`] against.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Everything,
+}
+
+/// The span fields a trace summary is built from when a search has no path
+/// filter and no projection. Deserializing a stored span into this skips its
+/// attributes, input, and output without building them.
+#[derive(Debug, Deserialize)]
+struct SpanHead {
+    trace_id: String,
+    span_id: String,
+    start_time: DateTime<Utc>,
+    status: SpanStatus,
+    model: Option<String>,
+    error: Option<String>,
+}
+
+impl SpanHead {
+    /// An ordinary span that carries these fields and no payload, so the
+    /// merge and summary code treats it like any other span.
+    fn into_span(self) -> Span {
+        Span {
+            tenant_id: String::new(),
+            namespace: String::new(),
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: None,
+            span_type: SpanType::System,
+            name: String::new(),
+            start_time: self.start_time,
+            end_time: None,
+            status: self.status,
+            attributes: Value::Null,
+            input: None,
+            output: None,
+            tokens: None,
+            cost_usd: None,
+            model: self.model,
+            provider: None,
+            error: self.error,
+            tags: Vec::new(),
+            scores: Vec::new(),
+        }
+    }
+}
 
 /// Trace search filters. A span matches when it satisfies every filter that
 /// is set; a trace matches when at least one of its spans matches.
@@ -97,35 +191,121 @@ pub struct TraceSummary {
     pub models: Vec<String>,
     /// First error message among matching spans, in span order.
     pub error: Option<String>,
+    /// Worst status over every span of the trace, matching or not: `error`
+    /// if any span failed, else `timeout` if any timed out, else `ok`.
+    pub status: SpanStatus,
     /// Requested path projection, deduplicated across the trace's spans.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub paths: BTreeMap<String, Vec<Value>>,
 }
 
+/// What one attempt of a search took from the hot store and, after it, from
+/// the manifest.
+struct Taken {
+    /// The hot store's write counter from before the hot spans were read.
+    hot_version: u64,
+    hot_spans: Vec<Span>,
+    /// Trace ids deleted in the hot store or listed as deleted by the
+    /// manifest.
+    deleted: HashSet<String>,
+    manifest: Option<tracelake_core::SegmentManifest>,
+}
+
 impl TraceLakeReader {
     /// Searches traces by span status, model, and time range.
     ///
-    /// Segments whose stats cannot overlap the time filter are skipped
-    /// without reading their packs. Remaining packs are read in full and
-    /// their spans merged with the hot store — on a span_id conflict the hot
-    /// span wins and newer segments override older ones, mirroring
-    /// [`TraceLakeReader::get_trace`]. Results are ordered by latest matching
-    /// span time, most recent first, and truncated to [`TraceSearch::limit`].
+    /// Segments whose stats cannot overlap the time filter are skipped when
+    /// looking for matches. A remaining pack is read once: only the traces a
+    /// text query hit, and only the fields a summary needs unless a path
+    /// filter or projection asks for more. The traces that end up listed are
+    /// then looked up in the skipped segments, so that each summary's span
+    /// count and status cover the whole trace. Its spans are merged with the
+    /// hot store — on a span_id conflict the hot span wins and newer segments
+    /// override older ones, mirroring [`TraceLakeReader::get_trace`]. Results
+    /// are ordered by latest matching span time, most recent first, and
+    /// truncated to [`TraceSearch::limit`].
     pub async fn search_traces(
         &self,
         tenant_id: &str,
         namespace: &str,
         search: &TraceSearch,
     ) -> Result<Vec<TraceSummary>, QueryError> {
+        self.search_traces_reading(tenant_id, namespace, search, PackRead::Needed)
+            .await
+    }
+
+    async fn search_traces_reading(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        search: &TraceSearch,
+        read: PackRead,
+    ) -> Result<Vec<TraceSummary>, QueryError> {
         namespace_prefix(tenant_id, namespace)?;
         if let Some(filter) = &search.filter {
             filter.validate()?;
         }
         crate::path_filter::validate_projection(&search.include_paths)?;
+        if let Some(text_query) = &search.text_query {
+            check_text_query(text_query)?;
+        }
 
-        let manifest =
-            tracelake_compact::read_manifest(&self.store, &self.base_path, tenant_id, namespace)
+        self.read_beside_compaction(
+            || async move {
+                // Read before the hot store. The hot text index built from
+                // that read is cached under this version, so it must not be
+                // newer than the read: a write that lands while this search
+                // runs has to make the next search see a changed version and
+                // rebuild.
+                let hot_version = self.db.write_version();
+                // Scanning a namespace's hot keys is slow right after
+                // compaction, when the scan steps over the deleted copies;
+                // the statistics can prove there is nothing to find.
+                let (hot_spans, hot_deleted) = if read == PackRead::Everything
+                    || self.db.may_hold_hot_spans(tenant_id, namespace).await?
+                {
+                    self.hot_spans(tenant_id, namespace).await?
+                } else {
+                    (Vec::new(), self.hot_tombstones(tenant_id, namespace).await?)
+                };
+                let manifest = tracelake_compact::read_manifest(
+                    &self.store,
+                    &self.base_path,
+                    tenant_id,
+                    namespace,
+                )
                 .await?;
+                Ok(Taken {
+                    hot_version,
+                    hot_spans,
+                    deleted: deleted_ids(hot_deleted, manifest.as_ref()),
+                    manifest,
+                })
+            },
+            |taken| async move {
+                self.search_traces_taken(tenant_id, namespace, search, read, taken)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Answers a search from the hot spans and the manifest one attempt
+    /// took.
+    async fn search_traces_taken(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        search: &TraceSearch,
+        read: PackRead,
+        taken: Taken,
+    ) -> Result<Vec<TraceSummary>, QueryError> {
+        let Taken {
+            hot_version,
+            hot_spans,
+            deleted,
+            manifest,
+        } = taken;
         let path_schema = tracelake_compact::read_path_schema(
             &self.store,
             &self.base_path,
@@ -134,21 +314,23 @@ impl TraceLakeReader {
             "spans",
         )
         .await?;
-        let hot_spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
         let path_text = search
             .filter
             .as_ref()
             .and_then(crate::path_filter::indexed_text_filter);
-        let deleted = tombstone_ids(
-            manifest.as_ref(),
-            self.db.scan_trace_tombstones(tenant_id, namespace).await?,
-        );
         let text_hits = self
-            .text_hits(tenant_id, namespace, manifest.as_ref(), &hot_spans, search)
+            .text_hits(
+                tenant_id,
+                namespace,
+                manifest.as_ref(),
+                (&hot_spans, hot_version),
+                search,
+            )
             .await?;
 
-        let mut by_trace: HashMap<String, HashMap<String, Span>> = HashMap::new();
-        let mut keep = |span: Span| {
+        let mut by_trace = TraceSpans::new();
+        let mut partly_read: Vec<PartlyReadSegment<'_>> = Vec::new();
+        let mut keep = |layer: usize, span: Span| {
             if deleted.contains(&span.trace_id) {
                 return;
             }
@@ -157,83 +339,90 @@ impl TraceLakeReader {
             {
                 return;
             }
-            by_trace
-                .entry(span.trace_id.clone())
-                .or_default()
-                .insert(span.span_id.clone(), span);
+            insert_span(&mut by_trace, layer, span);
         };
 
-        if let Some(manifest) = manifest {
-            for entry in &manifest.segments {
-                if !segment_may_match(entry, search) {
-                    continue;
-                }
+        let segments = manifest
+            .as_ref()
+            .map_or(&[][..], |manifest| &manifest.segments);
+        for (layer, entry) in segments.iter().enumerate() {
+            if !segment_may_match(entry, search) {
+                partly_read.push((layer, entry, HashSet::new()));
+                continue;
+            }
 
-                if let Some((path, text_query)) = path_text
-                    && let Some(trace_ids) = self
-                        .search_segment_path_text(entry, path, text_query)
-                        .await?
-                {
-                    if trace_ids.is_empty() {
-                        continue;
-                    }
-                    for trace_id in trace_ids {
-                        if let Some(spans) = self.read_segment_trace(entry, &trace_id).await? {
-                            for span in spans {
-                                keep(span);
-                            }
+            if let Some((path, text_query)) = path_text
+                && let Some(trace_ids) = self
+                    .search_segment_path_text(entry, path, text_query)
+                    .await?
+            {
+                for trace_id in &trace_ids {
+                    if let Some(spans) = self.read_segment_trace(entry, trace_id).await? {
+                        for span in spans {
+                            keep(layer, span);
                         }
                     }
-                    continue;
                 }
+                partly_read.push((layer, entry, trace_ids));
+                continue;
+            }
 
-                if let Some(filter) = &search.filter {
-                    match self.lookup_path(entry, filter).await? {
-                        PathLookup::Found(slice) => {
-                            for trace_id in slice.trace_ids {
-                                if let Some(spans) =
-                                    self.read_segment_trace(entry, &trace_id).await?
-                                {
-                                    for span in spans {
-                                        keep(span);
-                                    }
+            if let Some(filter) = &search.filter {
+                match self.lookup_path(entry, filter).await? {
+                    PathLookup::Found(slice) => {
+                        for trace_id in &slice.trace_ids {
+                            if let Some(spans) = self.read_segment_trace(entry, trace_id).await? {
+                                for span in spans {
+                                    keep(layer, span);
                                 }
                             }
-                            continue;
                         }
-                        PathLookup::Absent => continue,
-                        PathLookup::Unsupported => {}
-                    }
-                }
-
-                if let Some(filter) = &search.filter
-                    && let Some(index) = self.read_path_index(entry).await?
-                    && let Some(trace_ids) = filter.matching_trace_ids(&index)
-                {
-                    if trace_ids.is_empty() {
+                        partly_read.push((layer, entry, slice.trace_ids.into_iter().collect()));
                         continue;
                     }
-                    for trace_id in trace_ids {
-                        if let Some(spans) = self.read_segment_trace(entry, &trace_id).await? {
-                            for span in spans {
-                                keep(span);
-                            }
+                    PathLookup::Absent => {
+                        partly_read.push((layer, entry, HashSet::new()));
+                        continue;
+                    }
+                    PathLookup::Unsupported => {}
+                }
+            }
+
+            if let Some(filter) = &search.filter
+                && let Some(index) = self.read_path_index(entry).await?
+                && let Some(trace_ids) = filter.matching_trace_ids(&index)
+            {
+                for trace_id in &trace_ids {
+                    if let Some(spans) = self.read_segment_trace(entry, trace_id).await? {
+                        for span in spans {
+                            keep(layer, span);
                         }
                     }
-                    continue;
                 }
+                partly_read.push((layer, entry, trace_ids.into_iter().collect()));
+                continue;
+            }
 
-                for spans in self.read_segment_traces(entry).await? {
-                    for span in spans {
-                        keep(span);
-                    }
+            // Read in full, or every trace the text query hit, which covers
+            // every trace the search can list.
+            let spans = match read {
+                PackRead::Needed => {
+                    self.read_segment_spans(entry, text_hits.as_ref(), search)
+                        .await?
                 }
+                PackRead::Everything => {
+                    let traces = self.read_segment_traces(entry).await?;
+                    traces.into_iter().flatten().collect()
+                }
+            };
+            for span in spans {
+                keep(layer, span);
             }
         }
 
         // Hot spans are inserted last so they override compacted copies.
         for span in hot_spans {
-            keep(span);
+            keep(HOT_LAYER, span);
         }
 
         let mut summaries: Vec<TraceSummary> = by_trace
@@ -249,18 +438,104 @@ impl TraceLakeReader {
                 .then_with(|| a.trace_id.cmp(&b.trace_id))
         });
         summaries.truncate(search.limit);
+        self.complete_listed_traces(&partly_read, &mut by_trace, &mut summaries)
+            .await?;
 
         Ok(summaries)
     }
 
-    /// Trace ids matched by the text query, over compacted segments and the
-    /// hot store. `None` when the query has no text term.
+    /// Gives every listed trace the span count and status of the whole trace.
+    ///
+    /// The filters decide which traces are listed and which of their spans
+    /// matched, and a segment the filters rule out is not read for that. But
+    /// a listed trace can have spans in such a segment, pruned by time or
+    /// narrowed by a path index, and its count and status must not depend on
+    /// where its spans are stored. So the listed traces, at most
+    /// [`TraceSearch::limit`] of them, are looked up in every segment that
+    /// was not read in full: the bloom filter rules most of them out, and the
+    /// pack is read only for the rest. Nothing is read when every segment
+    /// was read in full.
+    async fn complete_listed_traces(
+        &self,
+        partly_read: &[PartlyReadSegment<'_>],
+        kept: &mut TraceSpans,
+        summaries: &mut [TraceSummary],
+    ) -> Result<(), QueryError> {
+        if partly_read.is_empty() || summaries.is_empty() {
+            return Ok(());
+        }
+
+        for (layer, entry, read) in partly_read {
+            let unseen: Vec<String> = summaries
+                .iter()
+                .map(|summary| &summary.trace_id)
+                .filter(|trace_id| !read.contains(*trace_id))
+                .cloned()
+                .collect();
+            let candidates = self.traces_segment_may_hold(entry, unseen).await?;
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let bytes = self.fetch_segment_pack(entry).await?;
+            let pack = decode_trace_pack(&bytes)?;
+            for span in decode_pack_traces(pack, &candidates, false)? {
+                insert_span(kept, *layer, span);
+            }
+        }
+
+        for summary in summaries {
+            if let Some(spans) = kept.get(&summary.trace_id) {
+                summary.span_count = spans.len() as u64;
+                summary.status = worst_status(spans.values().map(|(_, span)| span));
+            }
+        }
+        Ok(())
+    }
+
+    /// The trace ids a segment's bloom filter cannot rule out; all of them
+    /// when the segment has no bloom file.
+    async fn traces_segment_may_hold(
+        &self,
+        entry: &SegmentEntry,
+        trace_ids: Vec<String>,
+    ) -> Result<Vec<String>, QueryError> {
+        let bloom_file = entry
+            .files
+            .iter()
+            .find(|file| file.kind == SegmentFileKind::Bloom);
+        let Some(bloom_file) = bloom_file.filter(|_| !trace_ids.is_empty()) else {
+            return Ok(trace_ids);
+        };
+
+        let bytes = self
+            .store
+            .get(&Path::from(bloom_file.path.as_str()))
+            .await?
+            .bytes()
+            .await?;
+        let bloom = BloomFilter::decode(&bytes)?;
+
+        Ok(trace_ids
+            .into_iter()
+            .filter(|trace_id| bloom.contains(trace_id.as_bytes()))
+            .collect())
+    }
+
+    /// Trace ids matched by the text query, over every compacted segment and
+    /// the hot store. `None` when the query has no text term. `hot` is the
+    /// hot scan and the write version read before it was taken.
+    ///
+    /// No segment is skipped here, not even one the time filter rules out:
+    /// the text selects traces, and the span that mentions it need not be
+    /// the span that satisfies the other filters, so it can sit in a segment
+    /// that holds no structural match.
     async fn text_hits(
         &self,
         tenant_id: &str,
         namespace: &str,
         manifest: Option<&tracelake_core::SegmentManifest>,
-        hot_spans: &[Span],
+        hot: (&[Span], u64),
         search: &TraceSearch,
     ) -> Result<Option<HashSet<String>>, QueryError> {
         let Some(text_query) = &search.text_query else {
@@ -270,18 +545,15 @@ impl TraceLakeReader {
         let mut hits = HashSet::new();
         if let Some(manifest) = manifest {
             for entry in &manifest.segments {
-                if !segment_may_match(entry, search) {
-                    continue;
-                }
                 hits.extend(
-                    self.search_segment_text(entry, text_query, search.limit)
+                    self.search_segment_text(entry, text_query, ALL_TEXT_HITS)
                         .await?,
                 );
             }
         }
 
         hits.extend(
-            self.hot_text_hits(tenant_id, namespace, hot_spans, text_query, search.limit)
+            self.hot_text_hits(tenant_id, namespace, hot, text_query, ALL_TEXT_HITS)
                 .await?,
         );
 
@@ -317,8 +589,11 @@ impl TraceLakeReader {
         match search_path_text_index(&bytes, path, text_query) {
             Ok(trace_ids) => Ok(Some(trace_ids.into_iter().collect())),
             // An older segment index has no JSON attribute field; the exact
-            // span scan is still correct.
-            Err(TextIndexError::Query(_)) | Err(TextIndexError::Tantivy(_)) => Ok(None),
+            // span scan is still correct. It is also what answers a text the
+            // parser is not given because it is over a limit.
+            Err(TextIndexError::Query(_))
+            | Err(TextIndexError::QueryLimit(_))
+            | Err(TextIndexError::Tantivy(_)) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -350,12 +625,36 @@ impl TraceLakeReader {
             .collect())
     }
 
-    /// Reads every trace of one segment pack. The pack is fetched and
-    /// validated once, then each directory entry is decoded.
-    pub(crate) async fn read_segment_traces(
+    /// Reads one segment pack for a search. With text hits only those traces
+    /// are decoded, otherwise every trace. Spans are decoded in full when the
+    /// search has a path filter or a projection, which read payloads, and as
+    /// [`SpanHead`] otherwise. Spans of one trace keep their stored order.
+    async fn read_segment_spans(
         &self,
         entry: &SegmentEntry,
-    ) -> Result<Vec<Vec<Span>>, QueryError> {
+        text_hits: Option<&HashSet<String>>,
+        search: &TraceSearch,
+    ) -> Result<Vec<Span>, QueryError> {
+        if text_hits.is_some_and(HashSet::is_empty) {
+            return Ok(Vec::new());
+        }
+
+        let bytes = self.fetch_segment_pack(entry).await?;
+        let pack = decode_trace_pack(&bytes)?;
+        let trace_ids: Vec<String> = match text_hits {
+            Some(hits) => hits.iter().cloned().collect(),
+            None => pack.trace_ids()?,
+        };
+        let needs_payloads = search.filter.is_some() || !search.include_paths.is_empty();
+
+        Ok(decode_pack_traces(pack, &trace_ids, needs_payloads)?)
+    }
+
+    /// Fetches the whole trace pack of one segment.
+    async fn fetch_segment_pack(
+        &self,
+        entry: &SegmentEntry,
+    ) -> Result<slatedb::bytes::Bytes, QueryError> {
         let pack_file = entry
             .files
             .iter()
@@ -365,13 +664,21 @@ impl TraceLakeReader {
                 kind: SegmentFileKind::TracePack.extension(),
             })?;
 
-        let bytes = self
+        Ok(self
             .store
             .get(&Path::from(pack_file.path.as_str()))
             .await?
             .bytes()
-            .await?;
+            .await?)
+    }
 
+    /// Reads every trace of one segment pack. The pack is fetched and
+    /// validated once, then each directory entry is decoded.
+    pub(crate) async fn read_segment_traces(
+        &self,
+        entry: &SegmentEntry,
+    ) -> Result<Vec<Vec<Span>>, QueryError> {
+        let bytes = self.fetch_segment_pack(entry).await?;
         let pack = decode_trace_pack(&bytes)?;
         let mut traces = Vec::with_capacity(pack.trace_count());
         for trace_id in pack.trace_ids()? {
@@ -389,7 +696,7 @@ impl TraceLakeReader {
         &self,
         tenant_id: &str,
         namespace: &str,
-        hot_spans: &[Span],
+        (hot_spans, version): (&[Span], u64),
         text_query: &str,
         limit: usize,
     ) -> Result<HashSet<String>, QueryError> {
@@ -408,8 +715,9 @@ impl TraceLakeReader {
                 .collect());
         }
 
+        // `version` was read before `hot_spans` were scanned, so an index
+        // built from them is never filed under a newer version than its data.
         let key = (tenant_id.to_string(), namespace.to_string());
-        let version = self.db.write_version();
         let state = match self.hot_text.state(&key) {
             Some(state) => state,
             None => {
@@ -479,6 +787,76 @@ impl TraceLakeReader {
         }
         Ok(hits)
     }
+}
+
+/// Rejects a text query that is over a size limit or that the parser cannot
+/// read before any data is touched, so the answer is the same whether the
+/// namespace is hot, compacted, or empty. The caller's mistake is reported as an invalid query, not as a
+/// text index failure.
+fn check_text_query(text_query: &str) -> Result<(), QueryError> {
+    match validate_text_query(text_query) {
+        Ok(()) => Ok(()),
+        Err(TextIndexError::Query(error)) => Err(QueryError::InvalidQuery {
+            reason: format!("invalid text_query: {error}"),
+        }),
+        Err(TextIndexError::QueryLimit(reason)) => Err(QueryError::InvalidQuery {
+            reason: format!("invalid text_query: {reason}"),
+        }),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Decodes the named traces of a pack, in order, on up to
+/// [`MAX_DECODE_THREADS`] threads. Ids the pack does not hold are skipped.
+fn decode_pack_traces(
+    pack: TracePack<'_>,
+    trace_ids: &[String],
+    needs_payloads: bool,
+) -> Result<Vec<Span>, TracePackError> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(MAX_DECODE_THREADS)
+        .min(trace_ids.len() / MIN_TRACES_PER_DECODE_THREAD);
+    if threads <= 1 {
+        return decode_traces(pack, trace_ids, needs_payloads);
+    }
+
+    let per_thread = trace_ids.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = trace_ids
+            .chunks(per_thread)
+            .map(|ids| scope.spawn(move || decode_traces(pack, ids, needs_payloads)))
+            .collect();
+
+        let mut spans = Vec::new();
+        for worker in workers {
+            let decoded = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            spans.extend(decoded?);
+        }
+        Ok(spans)
+    })
+}
+
+/// Decodes the named traces of a pack on the calling thread: full spans when
+/// the search reads payloads, [`SpanHead`] otherwise.
+fn decode_traces(
+    pack: TracePack<'_>,
+    trace_ids: &[String],
+    needs_payloads: bool,
+) -> Result<Vec<Span>, TracePackError> {
+    let mut spans = Vec::new();
+    for trace_id in trace_ids {
+        if needs_payloads {
+            spans.extend(pack.read_trace(trace_id)?.unwrap_or_default());
+        } else {
+            let heads: Vec<SpanHead> = pack.read_trace_as(trace_id)?.unwrap_or_default();
+            spans.extend(heads.into_iter().map(SpanHead::into_span));
+        }
+    }
+
+    Ok(spans)
 }
 
 fn full_hot_state(hot_spans: &[Span], version: u64) -> Result<HotTextState, QueryError> {
@@ -578,11 +956,12 @@ fn span_matches(span: &Span, search: &TraceSearch) -> bool {
 /// span matches the search.
 fn summarize_trace(
     trace_id: &str,
-    spans: &HashMap<String, Span>,
+    spans: &HashMap<String, (usize, Span)>,
     search: &TraceSearch,
     schema: Option<&NamespaceSchema>,
 ) -> Option<TraceSummary> {
-    let mut all: Vec<&Span> = spans.values().collect();
+    let mut all: Vec<&Span> = spans.values().map(|(_, span)| span).collect();
+    let status = worst_status(all.iter().copied());
     all.sort_by(|a, b| {
         a.start_time
             .cmp(&b.start_time)
@@ -630,9 +1009,27 @@ fn summarize_trace(
         last_match_time: matched[matched.len() - 1].start_time,
         models,
         error: matched.iter().find_map(|span| span.error.clone()),
+        status,
         paths,
     })
 }
+
+/// The most severe status among spans: an error outranks a timeout, which
+/// outranks ok. No spans at all is ok.
+fn worst_status<'a>(spans: impl IntoIterator<Item = &'a Span>) -> SpanStatus {
+    let mut worst = SpanStatus::Ok;
+    for span in spans {
+        match span.status {
+            SpanStatus::Error => return SpanStatus::Error,
+            SpanStatus::Timeout => worst = SpanStatus::Timeout,
+            SpanStatus::Ok => {}
+        }
+    }
+    worst
+}
+
+#[cfg(test)]
+mod differential;
 
 #[cfg(test)]
 mod verification;
@@ -1293,6 +1690,128 @@ mod tests {
             2,
             "a write invalidates the cached index"
         );
+    }
+
+    /// The text query selects traces, the structural filters select spans:
+    /// a trace is listed when some span matches the structural filters and
+    /// some span, not necessarily the same one, matches the text.
+    #[tokio::test]
+    async fn text_matches_a_trace_through_any_span_and_matched_spans_ignore_it() {
+        let mut failed_quietly = make_span("trace-split", "span-failed", 1);
+        failed_quietly.status = SpanStatus::Error;
+        let mut mentions_refund = make_span("trace-split", "span-text", 2);
+        mentions_refund.output = Some(json!({ "text": "refund issued" }));
+
+        let mut failed_refund = make_span("trace-same", "span-a", 3);
+        failed_refund.status = SpanStatus::Error;
+        failed_refund.output = Some(json!({ "text": "refund failed" }));
+        let mut failed_other = make_span("trace-same", "span-b", 4);
+        failed_other.status = SpanStatus::Error;
+
+        let mut refund_without_error = make_span("trace-text-only", "span-a", 5);
+        refund_without_error.output = Some(json!({ "text": "refund issued" }));
+        let mut error_without_refund = make_span("trace-error-only", "span-a", 6);
+        error_without_refund.status = SpanStatus::Error;
+
+        let spans = [
+            failed_quietly,
+            mentions_refund,
+            failed_refund,
+            failed_other,
+            refund_without_error,
+            error_without_refund,
+        ];
+        let query = TraceSearch {
+            text_query: Some("refund".to_string()),
+            status: Some(SpanStatus::Error),
+            ..TraceSearch::default()
+        };
+
+        let hot = reader_with_hot(&spans).await;
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        compact_spans(&store, &spans).await;
+        let compacted = TraceLakeReader::new(
+            TraceLakeDb::open_in_memory("/search-text-scope")
+                .await
+                .expect("db should open"),
+            store,
+            BASE_PATH,
+        );
+
+        for reader in [&hot, &compacted] {
+            let mut found: Vec<(String, u64)> = reader
+                .search_traces("tenantid-1", "default", &query)
+                .await
+                .expect("search should succeed")
+                .into_iter()
+                .map(|summary| (summary.trace_id, summary.matched_spans))
+                .collect();
+            found.sort();
+
+            assert_eq!(
+                found,
+                [
+                    // Both error spans count, though only one mentions refund.
+                    ("trace-same".to_string(), 2),
+                    // The error span and the refund span are different spans.
+                    ("trace-split".to_string(), 1),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_during_a_text_search_is_seen_by_the_next_one() {
+        let mut first = make_span("trace-old", "span-a", 1);
+        first.output = Some(json!({ "text": "alpha answer" }));
+        let reader = reader_with_hot(&[first]).await;
+
+        // A search in flight has read the write version and scanned the hot
+        // store...
+        let version = reader.db.write_version();
+        let scanned = reader
+            .db
+            .get_namespace_spans("tenantid-1", "default")
+            .await
+            .expect("hot scan");
+
+        // ...when a write is acknowledged...
+        let mut fresh = make_span("trace-new", "span-a", 2);
+        fresh.output = Some(json!({ "text": "reprotokenx appears" }));
+        reader
+            .db
+            .put_spans(std::slice::from_ref(&fresh))
+            .await
+            .expect("fresh span writes");
+
+        // ...and only then reaches the hot text index, which it builds and
+        // caches from its older scan.
+        let hits = reader
+            .hot_text_hits(
+                "tenantid-1",
+                "default",
+                (&scanned, version),
+                "alpha",
+                usize::MAX,
+            )
+            .await
+            .expect("hot text search");
+        assert_eq!(hits, HashSet::from(["trace-old".to_string()]));
+
+        // That index lacks the new span and must not pass for current.
+        let found = reader
+            .search_traces(
+                "tenantid-1",
+                "default",
+                &TraceSearch {
+                    text_query: Some("reprotokenx".to_string()),
+                    ..TraceSearch::default()
+                },
+            )
+            .await
+            .expect("text search");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].trace_id, "trace-new");
     }
 
     #[tokio::test]

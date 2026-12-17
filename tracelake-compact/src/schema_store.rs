@@ -1,4 +1,5 @@
 use crate::compactor::CompactError;
+use crate::manifest_lock::LocalManifests;
 use slatedb::object_store::{ObjectStore, path::Path};
 use std::sync::Arc;
 use tracelake_core::TableSchema;
@@ -48,6 +49,21 @@ pub async fn put_schema(
     namespace: &str,
     schema: &TableSchema,
 ) -> Result<TableSchema, CompactError> {
+    put_schema_with(store, base_path, tenant_id, namespace, schema, None).await
+}
+
+/// [`put_schema`] for a store that may be a local filesystem: a change of
+/// field types rewrites the table's segments and publishes its manifest,
+/// which on a local filesystem goes through the table's lock file, like
+/// every publish (see [`crate::Compactor::with_local_manifests`]).
+pub async fn put_schema_with(
+    store: &Arc<dyn ObjectStore>,
+    base_path: &str,
+    tenant_id: &str,
+    namespace: &str,
+    schema: &TableSchema,
+    local: Option<&LocalManifests>,
+) -> Result<TableSchema, CompactError> {
     schema.validate_shape()?;
     crate::validate_location(tenant_id, namespace, Some(&schema.table))?;
 
@@ -67,12 +83,16 @@ pub async fn put_schema(
             next.version = existing.version + 1;
 
             if !existing.type_changes(schema).is_empty() {
-                crate::record_compactor::RecordCompactor::new(
+                let mut compactor = crate::record_compactor::RecordCompactor::new(
                     Arc::clone(store),
                     base_path.to_string(),
-                )
-                .migrate(tenant_id, namespace, &next.table, &next)
-                .await?;
+                );
+                if let Some(local) = local {
+                    compactor = compactor.with_local_manifests(local.clone());
+                }
+                compactor
+                    .migrate(tenant_id, namespace, &next.table, &next)
+                    .await?;
             }
 
             next

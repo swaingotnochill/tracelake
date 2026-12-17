@@ -706,7 +706,10 @@ where
         return Ok(());
     }
 
-    let wildcard = path.with_wildcard()?;
+    // At the longest path the containers inside are not walked, as for an
+    // object key that would make the path too long; the array itself still
+    // records its scalars.
+    let wildcard = path.with_wildcard().ok();
     let mut scalar_count = 0;
     let mut saw_container = false;
 
@@ -717,7 +720,10 @@ where
         match item {
             Value::Object(_) | Value::Array(_) => {
                 saw_container = true;
-                walk(&wildcard, item, depth + 1, state, visit)?;
+                match &wildcard {
+                    Some(wildcard) => walk(wildcard, item, depth + 1, state, visit)?,
+                    None => state.truncated = true,
+                }
             }
             _ => scalar_count += 1,
         }

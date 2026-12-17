@@ -1,0 +1,82 @@
+[
+  {
+    "part": "random",
+    "seed": "0xa3e075326b7fb413",
+    "failpoint": null,
+    "found": "after deletes emptied the newest segment, the next segment reused its number and search kept serving the removed segment's traces (deleted traces listed, live ones missing) until a restart",
+    "fixed_by": "289ca08",
+    "plan": "0x580896936c35459b"
+  },
+  {
+    "part": "random",
+    "seed": "0x541b9bcd40f142f6",
+    "failpoint": null,
+    "found": "after deletes emptied the newest segment, the next segment reused its number and search kept serving the removed segment's traces (deleted traces listed, live ones missing) until a restart",
+    "fixed_by": "289ca08",
+    "plan": "0xce2fff0808761c6c"
+  },
+  {
+    "part": "random",
+    "seed": "0x13301fd835d5a62e",
+    "failpoint": null,
+    "found": "a write whose client gave up mid-request was stored in the hot store but left out of the server's in-memory view, so fetch, search and aggregation showed its spans only after the next restart",
+    "fixed_by": "9ed1693",
+    "plan": "0x0cdf16aa6db42138"
+  },
+  {
+    "part": "random",
+    "seed": "0x9a3f6c3c303e1b10",
+    "failpoint": null,
+    "found": "aggregation by status counted the old version of spans whose update had been acknowledged (14 spans with status error where 17 were stored)",
+    "fixed_by": "fb6dac9",
+    "plan": "0x329269d57fb0541c"
+  },
+  {
+    "part": "random",
+    "seed": "0x9501b2cd16b96ad8",
+    "failpoint": null,
+    "found": "aggregation by status counted the old version of an updated span; before the harness's updates changed the status, the same seed showed a just-deleted trace listed by search while a compaction pass ran",
+    "fixed_by": "fb6dac9",
+    "plan": "0xf89163d7f0c1651f"
+  },
+  {
+    "part": "random",
+    "seed": "0x7510434eda574933",
+    "failpoint": null,
+    "found": "beside a background compaction pass an aggregation was answered 500 for a segment file that had just been replaced, a fetch missed acknowledged spans for a moment, and aggregation by status counted old versions of updated spans",
+    "fixed_by": "fb6dac9",
+    "plan": "0x06982d56ed65e173"
+  },
+  {
+    "part": "random",
+    "seed": "0x326460d9d86b518f",
+    "failpoint": null,
+    "found": "beside a background compaction pass a fetch answered 404 for a live trace for a moment, and aggregation by status counted old versions of updated spans",
+    "fixed_by": "fb6dac9",
+    "plan": "0x9531b324198bc1a3"
+  },
+  {
+    "part": "random",
+    "seed": "0xef3014e2bc002360",
+    "failpoint": null,
+    "found": "beside a background compaction pass an aggregation was answered 500, a fetch returned the old version of updated spans and missed others for a moment, and aggregation by status counted old versions",
+    "fixed_by": "fb6dac9",
+    "plan": "0x709e2a363b4edcd8"
+  },
+  {
+    "part": "compactors",
+    "seed": "0x749f22aaa305627b",
+    "failpoint": null,
+    "found": "a compactor that had been stopped for longer than its lease woke up and wrote segment files over the ones its successor had published, so a published segment no longer matched its manifest",
+    "fixed_by": "238c05a",
+    "plan": "lease 150 ms, publisher stopped for longer than its lease and woken"
+  },
+  {
+    "part": "compactors",
+    "seed": "0xda52acba2c2b2213",
+    "failpoint": null,
+    "found": "a compactor that had been stopped for longer than its lease woke up and wrote segment files over the ones its successor had published, so a published segment no longer matched its manifest",
+    "fixed_by": "238c05a",
+    "plan": "lease 300 ms, publisher stopped for longer than its lease and woken"
+  }
+]

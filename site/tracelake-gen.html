@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Synthetic traces - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+<li><a class="active" href="tracelake-gen.html">Synthetic traces</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="otlp.html">OTLP ingest</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="tracelake-gen">tracelake-gen</h1>
+<p>Deterministic synthetic traces for tests, benchmarks, and UI demos. No real logs or model outputs are involved: text comes from small word lists, and numbers from a seeded random stream.</p>
+<p>The output is a directory of JSON files, each a ready-made body for <code>POST /v1/spans</code>, a <code>spans.jsonl</code> file with every span on its own line (the expected answer for tests), and a <code>manifest.json</code> that records the settings, the totals, and the twin groups. <strong>The same seed and flags always give the same bytes.</strong></p>
+<h2 id="quick-start">Quick start</h2>
+<pre><code class="language-bash">cd ~/tracelake
+cargo run -p tracelake-gen -- --out /tmp/traces --traces 200 --twins 5</code></pre>
+<p>Send the batches to a running server (see the main README for starting it):</p>
+<pre><code class="language-bash">for f in /tmp/traces/batch-*.json; do
+  curl -sS http://127.0.0.1:8080/v1/spans -H 'content-type: application/json' -d @"$f"; echo
+done</code></pre>
+<p>Every span uses tenant <code>acme</code> and namespace <code>synthetic</code> unless <code>--tenant</code> and <code>--namespace</code> say otherwise, so a trace is fetched with <code>GET /v1/traces/acme/synthetic/&amp;lt;trace_id&amp;gt;</code>. Trace ids look like <code>gen42-0000007</code> (seed, then trace number); twin traces are <code>gen42-twin00003-ok</code>, <code>gen42-twin00003-fail</code>, and <code>gen42-twin00003-retry</code>.</p>
+<p>If you used <code>--late-rate</code>, post the late files only after compacting (see "Late delivery" below).</p>
+<p>Trace ids depend only on the seed and the trace number, so two corpora made with the same seed but different flags share ids and would merge on the server. Give each corpus its own <code>--namespace</code> (or seed).</p>
+<p>For large corpora use <code>cargo run --release -p tracelake-gen -- ...</code>. On this desktop a release build wrote 100,000 traces (1.1 million spans, about 1 GB) in 23 seconds; a debug build manages about 700 traces a second.</p>
+<p><code>cargo run -p tracelake-gen -- --help</code> lists every flag with its default.</p>
+<h2 id="shapes-shape-support-coding-rag-mixed">Shapes (<code>--shape support|coding|rag|mixed</code>)</h2>
+<p><code>mixed</code> (the default) picks one of the three for each trace.</p>
+<p><strong>support</strong> — an agent answering a customer:</p>
+<pre><code>support-agent (agent)
+  route-intent (llm)              classifies the message into one of five intents
+  kb-search (retriever)           help-center articles
+  handle-request (chain)          1..branching tool calls, each:
+    select-tool (llm)
+    lookup-order / issue-refund / reset-password / ... (tool)
+    or, sometimes, a specialist sub-agent (plan-subtask, then its own tool calls)
+  draft-reply (llm)
+  quality-eval (eval)             helpfulness, correctness scores (--eval-rate)</code></pre>
+<p>A tool call becomes a specialist sub-agent 25% of the time at the first level, and half as often at each level below, and never once a trace has 2,000 spans, so deep and wide settings stay a manageable size (depth 12 with branching 16 gives about a hundred spans per trace on average; the largest seen in 240,000 such traces had about 900).</p>
+<p><strong>coding</strong> — plan, then edit and test in a loop:</p>
+<pre><code>coding-agent (agent)
+  plan (llm)
+  read-files (tool)
+  attempt-1 (chain)
+    edit (llm) + apply-patch (tool)   once per file, 1..branching files
+    run-tests (tool)                  may fail its tests: status error, "3 of 120 tests failed"
+    debug-agent (agent)               sometimes, after failing tests: analyze-failure, grep-codebase
+  attempt-2 ...                       another attempt after failing tests, up to --max-retries more
+  summarize (llm)
+  review (eval)                       diff_quality, tests_passed scores</code></pre>
+<p>Failing tests are part of the normal loop, so a successful coding trace can contain <code>run-tests</code> spans with status <code>error</code>. If the tests still fail on the last attempt, the trace fails: that attempt's chain and the root get status <code>error</code>, and the root's error is "tests still failing after 3 attempts".</p>
+<p><strong>rag</strong> — a retrieval pipeline:</p>
+<pre><code>rag-pipeline (chain)
+  embed-query (llm, text-embedding-3-small)
+  retrieve (chain)
+    vector-search (retriever)         1..branching indexes searched in parallel
+    rerank (retriever, rerank-v3.5)
+  generate-answer (llm)
+  groundedness-eval (eval)            groundedness, relevance scores</code></pre>
+<p>Every root span carries <code>user_id</code>, <code>session_id</code>, <code>region</code>, <code>app_version</code>, and <code>experiment.variant</code> attributes, plus shape-specific ones (<code>customer.tier</code>, <code>channel</code>; <code>repo</code>, <code>language</code>, <code>branch</code>; <code>corpus</code>, <code>index_version</code>). About 30% of roots get a <code>user_feedback</code> score of 0 or 1. Every span is tagged <code>synthetic</code> and its shape name.</p>
+<h2 id="knobs">Knobs</h2>
+<table><thead><tr><th>Flag</th><th>Default</th><th>Meaning</th></tr></thead><tbody><tr><td><code>--seed N</code></td><td>42</td><td>the random seed</td></tr><tr><td><code>--traces N</code></td><td>100</td><td>regular traces (twins come on top)</td></tr><tr><td><code>--max-depth N</code></td><td>4</td><td>deepest tree, root = 1 (2..12). Wrapper spans and sub-agents appear only when they fit; at 2 every step hangs directly off the root</td></tr><tr><td><code>--branching N</code></td><td>3</td><td>largest fan-out (1..16): tool calls per request, files per attempt, indexes searched</td></tr><tr><td><code>--payload-bytes N</code></td><td>512</td><td>base text size N, at most 4194304; see the table below for what each step gets</td></tr><tr><td><code>--error-rate P</code></td><td>0.01</td><td>chance that a step fails with an error; the trace stops there and its root span gets status <code>error</code>. Error rate plus timeout rate must not exceed 1, so <code>--error-rate 1</code> needs <code>--timeout-rate 0</code></td></tr><tr><td><code>--timeout-rate P</code></td><td>0.01</td><td>chance that a step times out (30 s for tools, 60 s for LLM calls); retried up to <code>--max-retries</code> times, then the trace stops</td></tr><tr><td><code>--slow-tool-rate P</code></td><td>0.05</td><td>chance that a tool call succeeds but takes 10 to 30 times longer</td></tr><tr><td><code>--max-retries N</code></td><td>2</td><td>retries after a timeout, and extra coding attempts after failing tests (0..10)</td></tr><tr><td><code>--models LIST</code></td><td><code>gpt-4o=4,claude-sonnet-4-5=3,gemini-2.5-flash=2,llama-3.1-70b=1</code></td><td>weighted chat-model mix</td></tr><tr><td><code>--pricing FILE</code></td><td>built-in table</td><td>JSON array of <code>{"model", "provider", "input_usd_per_mtok", "output_usd_per_mtok", "usd_per_call"}</code>; adds models or replaces built-in prices</td></tr><tr><td><code>--eval-rate P</code></td><td>0.5</td><td>share of traces that end with an eval span carrying scores</td></tr><tr><td><code>--tag TAG</code></td><td></td><td>extra tag on every span (repeatable)</td></tr><tr><td><code>--attr KEY=VALUE</code></td><td></td><td>extra attribute on every span; VALUE is read as JSON if it parses (<code>--attr build=12</code>, <code>--attr 'flags=["a"]'</code>), otherwise as text (repeatable). Keys the generator writes itself (<code>user_id</code>, <code>twin</code>, <code>attempt</code>, ...) are refused</td></tr><tr><td><code>--users N</code></td><td>50</td><td>size of the <code>user_id</code> pool</td></tr><tr><td><code>--tenant</code>, <code>--namespace</code></td><td>acme, synthetic</td><td>where the spans go</td></tr><tr><td><code>--start TIME</code>, <code>--window-minutes N</code></td><td>2026-11-01T00:00:00Z, 1440</td><td>traces are spread evenly over this window, which must lie between 1970 and 2262 (the server stores nanoseconds)</td></tr></tbody></table>
+<p>Text sizes for <code>--payload-bytes N</code> (prompt context is added to the user message; JSON completions are small and fixed):</p>
+<table><thead><tr><th>Step</th><th>Prompt context</th><th>Completion or result</th></tr></thead><tbody><tr><td><code>draft-reply</code>, <code>edit</code></td><td>N</td><td>N</td></tr><tr><td><code>summarize</code></td><td>N</td><td>N/2</td></tr><tr><td><code>analyze-failure</code></td><td>N/2</td><td>N/2</td></tr><tr><td><code>plan-subtask</code></td><td>N/4</td><td>N/4</td></tr><tr><td><code>select-tool</code></td><td>N/4</td><td>JSON</td></tr><tr><td>support tool calls</td><td></td><td>N/4</td></tr><tr><td><code>generate-answer</code></td><td>2N</td><td>N</td></tr><tr><td><code>route-intent</code>, <code>plan</code></td><td>none</td><td>JSON</td></tr><tr><td><code>kb-search</code></td><td></td><td>N/4 per article</td></tr><tr><td><code>vector-search</code></td><td></td><td>N/8 per hit</td></tr></tbody></table>
+<p>A <strong>step</strong> is an LLM, tool, or retriever span. Agent and chain spans are containers, and eval spans never fail. When a step fails for good, every open span above it is closed with status <code>error</code> ("child span span-0006 failed"), and the root span's <code>error</code> is the step's error message (for a coding trace that runs out of attempts, the message above). Tokens and <code>cost_usd</code> are set on successful model calls; cost is <code>prompt × input price + completion × output price (+ per-call price)</code>, with prices in USD per million tokens.</p>
+<p>The built-in prices are illustrative list prices, there to make cost fields realistic in size; they are not a billing reference. <code>manifest.json</code> records the table used.</p>
+<h2 id="twin-traces-twins-n">Twin traces (<code>--twins N</code>)</h2>
+<p>Each twin group is three traces generated from one seed:</p>
+<ul><li><strong>baseline</strong> (<code>-ok</code>): error and timeout rates forced to zero, so it always finishes (the coding shape passes its tests on the last attempt at the latest).</li><li><strong>failing</strong> (<code>-fail</code>): identical to the baseline up to one step, which fails with <code>"&amp;lt;step&amp;gt;: upstream returned HTTP 503 (injected twin failure)"</code>. The trace stops there, so it is the baseline cut short.</li><li><strong>retry</strong> (<code>-retry</code>): the baseline with one extra tool call just before one of its tool steps: a failed call of the same tool (<code>"&amp;lt;step&amp;gt;: upstream returned HTTP 503, retrying"</code>, same input), then a 500 ms pause, then the baseline's call.</li></ul>
+<p>What stays identical (apart from <code>trace_id</code> and the root's <code>twin.role</code>):</p>
+<ul><li>Failing twin: every span that ended before the failing step. The failing step has the same span id, name, and start time in both.</li><li>Retry twin: every baseline span is there with the same id and content. Spans that start at or after the retried step are shifted later by exactly <code>retry_shift_ms</code> (the extra call's duration plus the pause); spans that contain it (its parents) end that much later; everything before it is unchanged. The extra span's id is the retried span's id plus <code>-retry</code> (<code>span-0006-retry</code>), so no other id moves. It has the same parent, name, type, and input as the retried span, and status <code>error</code>. The extra call is not a step and does not count in <code>retried_steps</code>.</li></ul>
+<p>Which steps:</p>
+<ul><li>The failing step is chosen from the seed, or with <code>--twin-fail-step NAME</code> it is the first step with that name. Steps every trace of a shape has: support <code>route-intent</code>, <code>kb-search</code>, <code>select-tool</code>, <code>draft-reply</code>; coding <code>plan</code>, <code>read-files</code>, <code>edit</code>, <code>apply-patch</code>, <code>run-tests</code>, <code>summarize</code>; rag <code>embed-query</code>, <code>vector-search</code>, <code>rerank</code>, <code>generate-answer</code>.</li><li>The retried step is a tool step chosen from the seed, or with <code>--twin-retry-step NAME</code> the first tool step with that name (for example support <code>lookup-order</code> or <code>create-ticket</code>; coding <code>read-files</code>, <code>apply-patch</code>, <code>run-tests</code>, or <code>grep-codebase</code> when a debug agent ran). The RAG shape has no tool spans, so its retry twin repeats the <code>rerank</code> call instead. Calls that run in parallel (RAG's <code>vector-search</code>) are never chosen, because the shift would not be the same for everything after them.</li><li>A group without the named step (another shape in <code>mixed</code>, or a tool this conversation did not use) falls back to a seeded random step; the manifest says <code>"requested_step_found": false</code> (or <code>requested_retry_step_found</code>) and the command prints a warning.</li></ul>
+<p>Every root in a group carries <code>{"twin": {"group": "...", "role": "baseline" | "failing" | "retry"}}</code>. <code>manifest.json</code> lists each group with the three trace ids, the failing step (position, span id, name, error), and the retry (retried step's position, span id and name, the extra span's id, and <code>retry_shift_ms</code>).</p>
+<h2 id="out-of-order-delivery-out-of-order">Out-of-order delivery (<code>--out-of-order</code>)</h2>
+<p>Spans are reordered before they are cut into batches: each span moves a seeded random distance, always fewer than <code>--shuffle-window</code> places (default 1000) from where it would be in order. Spans of one trace end up in different batches, interleaved with other traces, and children often arrive before their parents. The shuffle is as reproducible as the rest, and the set of spans is exactly the same as without the flag. A window of 1 keeps the original order.</p>
+<h2 id="late-delivery-late-rate-p">Late delivery (<code>--late-rate P</code>)</h2>
+<p>A share P of the spans is held back in <code>late-000001.json</code>, <code>late-000002.json</code>, ... instead of the normal batch files, to send after the server has compacted the rest. That exercises the hard case: a trace that is partly in compacted segments and partly in the hot store. Which spans are late depends only on the seed and the span's ids, so it is the same with or without <code>--out-of-order</code>. Roots can be late too.</p>
+<pre><code class="language-bash">cargo run -p tracelake-gen -- --out /tmp/late --traces 200 --late-rate 0.2
+# start the server with background compaction off: TRACELAKE_COMPACT_INTERVAL_MS=0
+for f in /tmp/late/batch-*.json; do curl -sS http://127.0.0.1:8080/v1/spans -H 'content-type: application/json' -d @"$f"; echo; done
+curl -sS -X POST http://127.0.0.1:8080/v1/compact; echo
+for f in /tmp/late/late-*.json; do curl -sS http://127.0.0.1:8080/v1/spans -H 'content-type: application/json' -d @"$f"; echo; done</code></pre>
+<p>Every trace should then read back exactly as in <code>spans.jsonl</code>, before and after another compaction. That second compaction moves the late spans into a new segment, including those whose keys sort below spans compacted earlier, so a late trace ends up split across segments; reads merge them. <code>scripts/live-check.sh</code> does all of this and checks it (see Tests).</p>
+<h2 id="output">Output</h2>
+<pre><code>DIR/batch-000001.json   {"spans":[...]}   at most --batch-spans spans (default 1000)
+DIR/batch-000002.json                     and --batch-bytes bytes (default 8 MiB, at most 32 MiB,
+...                                       the server's request limit)
+DIR/late-000001.json    the same, for spans held back by --late-rate (post after compacting)
+DIR/spans.jsonl         every span, one JSON object per line, in generation order
+DIR/manifest.json       settings, totals, twin groups, and the list of files</code></pre>
+<p><code>spans.jsonl</code> is the oracle: it holds exactly the spans of all batch and late files, in the order they were generated (trace by trace), whatever <code>--out-of-order</code> and <code>--late-rate</code> did to the batches. Each line is the same JSON as in the batches. Skip it with <code>--no-jsonl</code>.</p>
+<p>A span larger than <code>--batch-bytes</code> gets a batch file of its own, which is then over the budget (the manifest lists every file's size). A span that would not fit in the server's 32 MiB request limit at all stops the run with an error.</p>
+<p>Even in order, a trace can be split across two batches at a batch boundary; the server puts it back together.</p>
+<p>The generator refuses to write into a directory that already holds its output; <code>--force</code> deletes the old <code>batch-*.json</code>, <code>late-*.json</code>, <code>spans.jsonl</code>, and <code>manifest.json</code> first and leaves any other file alone.</p>
+<p><code>manifest.json</code> has <code>counts</code>: traces, spans, traces by shape, spans by status, failed traces, slow tool spans, retried steps, spans with scores, late spans, total tokens, and total cost. Tests can use these as the expected answers. <code>failed_traces</code> counts traces whose root has status <code>error</code>; a server search for <code>"status": "error"</code> finds more, because it matches any error span, including failed test runs inside coding traces that succeeded.</p>
+<h2 id="determinism">Determinism</h2>
+<ul><li>Output depends only on the flags: no clock, no environment, no hash-map ordering. The output directory's name is not recorded.</li><li>Randomness comes from a built-in SplitMix64 generator rather than the <code>rand</code> crate, whose seeded output may change between versions. Only integer arithmetic and exactly rounded float operations are used (no <code>exp</code>, <code>ln</code>, or <code>powf</code>), so the numbers should be the same on every platform.</li><li>Trace <code>i</code> draws from its own stream, so adding traces does not change the content of the earlier ones (their start times do change, because the window is divided among all traces).</li><li>A change to the generator's code can change the output. The test <code>output_bytes_are_pinned</code> fails when that happens, so it is a deliberate decision.</li></ul>
+<h2 id="from-rust">From Rust</h2>
+<pre><code class="language-rust">use tracelake_gen::{GenConfig, Shape, generate_all, twin_group};
+
+let config = GenConfig { shape: Shape::Coding, traces: 10, ..GenConfig::default() };
+for generated in generate_all(&amp;config) {
+    // generated.trace is a tracelake_core::Trace; generated.failure says where it failed.
+}
+let [baseline, failing, retry] = twin_group(&amp;GenConfig { twins: 1, ..GenConfig::default() }, 0);</code></pre>
+<p><code>write_output(&amp;amp;config, &amp;amp;OutputConfig::new(dir))</code> writes the same files as the command line.</p>
+<h2 id="tests">Tests</h2>
+<p><code>cargo test -p tracelake-gen</code> checks: identical bytes for identical settings (in order and out of order), pinned output, tree shape (single root, parents exist, children inside their parent's time span, depth and fan-out limits, bounded size), rates, payload size, tags, attributes and model mix, cost formula, twin equality up to the failing step, the shuffle distance, batch limits, <code>--force</code>, command-line errors, and that every batch is accepted by the server's own <code>POST /v1/spans</code> handler with every trace read back unchanged, before and after compaction, including late spans posted after compaction. It also checks the retry twin span by span against its baseline and that <code>spans.jsonl</code> holds exactly the generated spans.</p>
+<p><code>scripts/live-check.sh</code> runs the whole flow against a real server process: it builds both binaries, starts a server on a spare port (<code>PORT</code>, default 18090) with a temporary data folder, generates twins with out-of-order and late batches, posts, compacts, posts the late spans, checks every trace against <code>spans.jsonl</code>, the twin groups, <code>GET /v1/namespaces</code> and a text search, compacts again and re-checks, and prints <code>PASS</code> or <code>FAIL</code>. Extra arguments are passed to the generator.</p>
+<h3 id="search-check-at-100-000-traces-scripts-search-check-py">Search check at 100,000 traces (<code>scripts/search-check.py</code>)</h3>
+<p><code>scripts/search-check.py</code> checks <code>POST /v1/traces/search</code> against <code>spans.jsonl</code> on a large corpus. It needs only Python 3 and release binaries:</p>
+<pre><code class="language-bash">cargo build --release -p tracelake-server -p tracelake-gen
+python3 tracelake-gen/scripts/search-check.py --server target/release/tracelake-server \
+  --gen target/release/tracelake-gen --work /tmp/search-check   # --traces 100000 --port 18340</code></pre>
+<p>It generates three corpora in <code>--work</code> (100,000 mixed traces with twins, errors, timeouts, scores, out-of-order batches and 2% late spans; a small one for the hot store; one to ingest while scrolling) and a few hundred hand-made traces for what the generator does not produce (custom and system span types, several roots, orphans, a parent cycle, unfinished spans, non-ASCII payloads over 512 bytes, non-string payloads, error text on ok spans, attributes of several types, more tags). A seeded 40% of the late spans are moved one to five hours away from their trace, so those traces straddle segments in time.</p>
+<p>It then starts the server on a fresh data folder, posts the batches about 100,000 spans at a time with a compaction after each (about a dozen segments), posts changed copies of 100 spans, deletes 25 traces, posts half the late spans, compacts again, and posts the rest of the late spans, the hot corpus and more hand-made spans, which stay in the hot store. An oracle computed from the same files (the derived trace values, filters, sort order and 10,000 total cap of the search contract in <code>docs/api.md</code>) is compared with the server:</p>
+<ul><li><strong>a.</strong> 50 searches covering every filter, text query and sort: every page through the cursor, every field of every row (previews included), <code>total</code> and <code>total_capped</code>, and the same <code>next_cursor</code> for the same request.</li><li><strong>b.</strong> 200 seeded random searches: the whole result (the first 1,000 rows when there are more than 10,000) and the totals, to catch segments pruned by mistake; it reports how many searches pruned segments.</li><li><strong>c.</strong> 10,000 results scrolled 100 at a time while another thread posts new traces and compacts: every trace that existed when scrolling began appears once, in order.</li><li><strong>d.</strong> First-page time (limit 50) for 120 varied searches, three rounds, with hot spans present: p50, p95, max and the server's memory; passes when p95 is under 300 ms.</li></ul>
+<p>Each check prints <code>PASS</code> or <code>FAIL</code> with the first mismatches, a summary follows (corpus, segments, hot spans, timings, server memory after loading and at the end), and the exit status is 1 when any check fails. Options:</p>
+<ul><li><code>--checks a,b</code> runs some of the checks (c runs last because it adds data).</li><li><code>--reuse-data</code> skips loading and starts from the copy of the loaded data that every full run saves in <code>--work</code>/<code>data-loaded</code> (for example to time check d on a new build).</li><li><code>--max-server-rss-mb N</code> (default 3000) stops the server and fails the run if its memory goes above N; <code>--max-load L</code> (default 4) makes check d wait, up to 30 minutes, until the machine's load average is below L, and the load is printed with the timings.</li><li><code>--fresh</code> regenerates the corpus (needed after changing the generator), <code>--prepare-only</code> only builds the corpus and the oracle, <code>--self-test</code> only checks the oracle on hand-worked cases.</li></ul>
+<p>The corpus and oracle are reused from <code>--work</code> when the seed, size and the oracle's code are unchanged. A 100,000-trace run needs about 5 GB of disk there and 0.8 GB of memory for the checker, and takes about 30 minutes, most of it loading, compacting and check d.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

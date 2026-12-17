@@ -21,7 +21,7 @@ use tracelake_core::{
 };
 
 use crate::path_filter::PathFilter;
-use crate::trace_fetch::{QueryError, TraceLakeReader, tombstone_ids};
+use crate::trace_fetch::{QueryError, TraceLakeReader, deleted_ids};
 
 pub const DEFAULT_AGGREGATE_LIMIT: usize = 100;
 
@@ -135,8 +135,15 @@ struct AggregateInput {
     hot_parquet: Vec<Vec<u8>>,
     scanned_segments: u64,
     pruned_segments: u64,
-    /// Identity columns used to prefer a hot row over a compacted duplicate.
+    /// Identity columns of a row. Of the rows with one identity the newest
+    /// copy counts, as in a fetch: the hot copy, else the copy in the
+    /// latest segment of the manifest.
     dedupe_key: Option<Vec<String>>,
+    /// A column that orders the copies of one identity inside one segment
+    /// or inside the hot store, the greatest value being the newest. Spans
+    /// have one: a span sent again with a later start time is stored beside
+    /// its earlier copy.
+    dedupe_order: Option<&'static str>,
 }
 
 impl TraceLakeReader {
@@ -156,39 +163,42 @@ impl TraceLakeReader {
             ));
         }
 
-        let manifest =
-            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?;
-        let files = manifest
-            .as_ref()
-            .map(|manifest| column_paths(&manifest.segments))
-            .unwrap_or_default();
-        let deleted = tombstone_ids(
-            manifest.as_ref(),
-            self.db
-                .scan_record_tombstones(tenant_id, namespace, table)
-                .await?,
-        );
-        let hot_records = self
-            .db
-            .get_table_records(tenant_id, namespace, table)
-            .await?;
-        let hot_parquet = if hot_records.is_empty() {
-            Vec::new()
-        } else {
-            vec![encode_parquet(&build_record_batch(&schema, &hot_records)?)?]
-        };
-
-        self.aggregate_files(
-            AggregateInput {
-                files,
-                hot_parquet,
-                scanned_segments: 0,
-                pruned_segments: 0,
-                dedupe_key: Some(vec![schema.primary_key.clone()]),
+        let (schema, columns) = (&schema, &columns);
+        self.read_beside_compaction(
+            || async move {
+                let hot = self.hot_records(tenant_id, namespace, table).await?;
+                let manifest =
+                    read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
+                        .await?;
+                Ok((hot, manifest))
             },
-            request,
-            &columns,
-            Some((schema.primary_key.as_str(), deleted)),
+            |((hot_records, hot_deleted), manifest)| async move {
+                let files = manifest
+                    .as_ref()
+                    .map(|manifest| column_paths(&manifest.segments))
+                    .unwrap_or_default();
+                let deleted = deleted_ids(hot_deleted, manifest.as_ref());
+                let hot_parquet = if hot_records.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![encode_parquet(&build_record_batch(schema, &hot_records)?)?]
+                };
+
+                self.aggregate_files(
+                    AggregateInput {
+                        files,
+                        hot_parquet,
+                        scanned_segments: 0,
+                        pruned_segments: 0,
+                        dedupe_key: Some(vec![schema.primary_key.clone()]),
+                        dedupe_order: None,
+                    },
+                    request,
+                    columns,
+                    Some((schema.primary_key.as_str(), deleted)),
+                )
+                .await
+            },
         )
         .await
     }
@@ -213,24 +223,47 @@ impl TraceLakeReader {
             filter.validate()?;
         }
 
-        let manifest =
-            tracelake_compact::read_manifest(&self.store, &self.base_path, tenant_id, namespace)
+        let (columns, path_schema) = (&columns, path_schema.as_ref());
+        self.read_beside_compaction(
+            || async move {
+                let hot = self.hot_spans(tenant_id, namespace).await?;
+                let manifest = tracelake_compact::read_manifest(
+                    &self.store,
+                    &self.base_path,
+                    tenant_id,
+                    namespace,
+                )
                 .await?;
-        let deleted = tombstone_ids(
-            manifest.as_ref(),
-            self.db.scan_trace_tombstones(tenant_id, namespace).await?,
-        );
-        let hot_spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
+                Ok((hot, manifest))
+            },
+            |((hot_spans, hot_deleted), manifest)| async move {
+                let deleted = deleted_ids(hot_deleted, manifest.as_ref());
+                self.aggregate_spans_of(
+                    request,
+                    (columns, path_schema),
+                    hot_spans,
+                    deleted,
+                    manifest.as_ref(),
+                )
+                .await
+            },
+        )
+        .await
+    }
 
+    /// Aggregates the hot spans together with the spans in the manifest's
+    /// segments, leaving out deleted traces.
+    async fn aggregate_spans_of(
+        &self,
+        request: &AggregateRequest,
+        (columns, path_schema): (&BTreeMap<String, FieldType>, Option<&NamespaceSchema>),
+        hot_spans: Vec<Span>,
+        deleted: HashSet<String>,
+        manifest: Option<&tracelake_core::SegmentManifest>,
+    ) -> Result<AggregateResult, QueryError> {
         if let Some(filter) = &request.filter {
             let (spans, scanned, pruned) = self
-                .collect_filtered_spans(
-                    manifest.as_ref(),
-                    &hot_spans,
-                    &deleted,
-                    filter,
-                    path_schema.as_ref(),
-                )
+                .collect_filtered_spans(manifest, &hot_spans, &deleted, filter, path_schema)
                 .await?;
             if spans.is_empty() {
                 return Ok(AggregateResult {
@@ -248,16 +281,16 @@ impl TraceLakeReader {
                         scanned_segments: scanned,
                         pruned_segments: pruned,
                         dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
+                        dedupe_order: Some("start_time_ns"),
                     },
                     request,
-                    &columns,
+                    columns,
                     Some(("trace_id", deleted)),
                 )
                 .await;
         }
 
         let files = manifest
-            .as_ref()
             .map(|manifest| column_paths(&manifest.segments))
             .unwrap_or_default();
         let hot: Vec<Span> = hot_spans
@@ -275,14 +308,14 @@ impl TraceLakeReader {
                 files,
                 hot_parquet,
                 scanned_segments: manifest
-                    .as_ref()
                     .map(|manifest| manifest.segments.len() as u64)
                     .unwrap_or(0),
                 pruned_segments: 0,
                 dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
+                dedupe_order: Some("start_time_ns"),
             },
             request,
-            &columns,
+            columns,
             Some(("trace_id", deleted)),
         )
         .await
@@ -382,6 +415,7 @@ impl TraceLakeReader {
             scanned_segments,
             pruned_segments,
             dedupe_key,
+            dedupe_order,
         } = input;
         let mut needed = needed_columns(request, columns)?;
         if let Some((column, ids)) = &deleted
@@ -425,8 +459,19 @@ impl TraceLakeReader {
                 .await
                 .map_err(aggregate_error)?;
 
+            // Segments are listed oldest first, so a later one has the
+            // higher layer.
             unions.push(match dedupe_key.as_deref() {
-                Some(keys) => select_list_with(&needed, &available, &table, Some(keys), 0),
+                Some(keys) => select_list_with(
+                    &needed,
+                    &available,
+                    &table,
+                    Some(Dedupe {
+                        keys,
+                        order: dedupe_order,
+                        layer: index,
+                    }),
+                ),
                 None => select_list(&needed, &available, &table),
             });
         }
@@ -445,7 +490,16 @@ impl TraceLakeReader {
                 .await
                 .map_err(aggregate_error)?;
             unions.push(match dedupe_key.as_deref() {
-                Some(keys) => select_list_with(&needed, &available, &table, Some(keys), 1),
+                Some(keys) => select_list_with(
+                    &needed,
+                    &available,
+                    &table,
+                    Some(Dedupe {
+                        keys,
+                        order: dedupe_order,
+                        layer: files.len() + index,
+                    }),
+                ),
                 None => select_list(&needed, &available, &table),
             });
         }
@@ -582,15 +636,25 @@ fn needed_columns(
 }
 
 fn select_list(needed: &[(String, FieldType)], available: &HashSet<String>, table: &str) -> String {
-    select_list_with(needed, available, table, None, 0)
+    select_list_with(needed, available, table, None)
+}
+
+/// How the rows of one source take part in de-duplication.
+struct Dedupe<'a> {
+    /// The identity columns.
+    keys: &'a [String],
+    /// The column ordering copies inside the source, if there is one.
+    order: Option<&'a str>,
+    /// The source's precedence: segments in manifest order, then the hot
+    /// store.
+    layer: usize,
 }
 
 fn select_list_with(
     needed: &[(String, FieldType)],
     available: &HashSet<String>,
     table: &str,
-    dedupe_keys: Option<&[String]>,
-    hot: u8,
+    dedupe: Option<Dedupe<'_>>,
 ) -> String {
     let mut columns: Vec<String> = needed
         .iter()
@@ -607,14 +671,21 @@ fn select_list_with(
         })
         .collect();
 
-    if let Some(keys) = dedupe_keys {
-        let expression = keys
+    if let Some(dedupe) = dedupe {
+        let expression = dedupe
+            .keys
             .iter()
             .map(|key| quote(key))
             .collect::<Vec<_>>()
             .join(" || '\u{1f}' || ");
         columns.push(format!("{expression} AS \"__dedupe\""));
-        columns.push(format!("{hot} AS \"__hot\""));
+        columns.push(format!("{} AS \"__layer\"", dedupe.layer));
+        columns.push(match dedupe.order {
+            Some(order) if available.contains(order) => {
+                format!("{} AS \"__order\"", quote(order))
+            }
+            _ => "CAST(NULL AS BIGINT) AS \"__order\"".to_string(),
+        });
     }
 
     format!("SELECT {} FROM {table}", columns.join(", "))
@@ -665,7 +736,7 @@ fn build_deduped_sql(
     select.extend(metrics);
 
     let inner = format!(
-        "SELECT *, ROW_NUMBER() OVER (PARTITION BY \"__dedupe\" ORDER BY \"__hot\" DESC) AS \"__rn\" FROM ({})",
+        "SELECT *, ROW_NUMBER() OVER (PARTITION BY \"__dedupe\" ORDER BY \"__layer\" DESC, \"__order\" DESC NULLS LAST) AS \"__rn\" FROM ({})",
         unions.join(" UNION ALL ")
     );
     let mut sql = format!(
@@ -1370,5 +1441,126 @@ mod tests {
         assert_eq!(result.rows[0].get("count"), Some(&json!(2)));
         assert_eq!(result.pruned_segments, 0);
         assert_eq!(result.scanned_segments, 1);
+    }
+
+    /// One copy of a span of trace t1: what it is called, when it starts,
+    /// and a status that tells the copies apart.
+    fn copy(span_id: &str, second: u32, status: tracelake_core::SpanStatus) -> Span {
+        use chrono::TimeZone;
+        Span {
+            tenant_id: "tenant-1".to_string(),
+            namespace: "default".to_string(),
+            trace_id: "t1".to_string(),
+            span_id: span_id.to_string(),
+            parent_span_id: None,
+            span_type: tracelake_core::SpanType::Llm,
+            name: span_id.to_string(),
+            start_time: chrono::Utc
+                .with_ymd_and_hms(2026, 6, 16, 10, 0, second)
+                .unwrap(),
+            end_time: None,
+            status,
+            attributes: serde_json::Value::Null,
+            input: None,
+            output: None,
+            tokens: None,
+            cost_usd: None,
+            model: None,
+            provider: None,
+            error: None,
+            tags: Vec::new(),
+            scores: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn of_the_copies_of_a_span_aggregation_counts_the_one_a_fetch_keeps() {
+        use slatedb::object_store::ObjectStore;
+        use tracelake_core::SpanStatus::{Error, Ok as Fine, Timeout};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let db = tracelake_ingest::TraceLakeDb::open_in_memory("/aggregate-copies")
+            .await
+            .expect("db should open");
+        let reader = TraceLakeReader::new(db, Arc::clone(&store), "tracelake/segments");
+
+        // Three segments, oldest first, and the hot store last, as a fetch
+        // merges them.
+        let layers: Vec<Vec<Span>> = vec![
+            // The oldest copy of "in-three" starts last of its copies: the
+            // segment decides, not the start time.
+            vec![copy("in-three", 9, Fine), copy("only-here", 1, Fine)],
+            // "twice-here" was sent twice with two start times before one
+            // pass: inside one segment the later start is the later copy.
+            vec![
+                copy("in-three", 1, Error),
+                copy("twice-here", 1, Fine),
+                copy("twice-here", 5, Error),
+            ],
+            vec![copy("in-three", 2, Timeout), copy("hot-too", 7, Fine)],
+            // The hot copy wins although it starts before the compacted one.
+            vec![copy("hot-too", 1, Error)],
+        ];
+        let by_status = |spans: &[Span]| -> BTreeMap<String, i64> {
+            let mut counts = BTreeMap::new();
+            for span in spans {
+                let status = serde_json::to_value(&span.status).expect("status");
+                let status = status.as_str().expect("a status word").to_string();
+                *counts.entry(status).or_default() += 1;
+            }
+            counts
+        };
+        let fetched = by_status(&crate::merge::merge_spans(&layers));
+        let expected: BTreeMap<String, i64> = [("ok", 1), ("error", 2), ("timeout", 1)]
+            .into_iter()
+            .map(|(status, count)| (status.to_string(), count))
+            .collect();
+        assert_eq!(fetched, expected, "what a fetch keeps");
+
+        let mut files = Vec::new();
+        for (index, layer) in layers[..3].iter().enumerate() {
+            let path = format!("tracelake/segments/tenant-1/default/segment-{index}.columns");
+            let parquet = encode_parquet(&build_span_batch(layer).expect("batch")).expect("file");
+            store
+                .put(&Path::from(path.as_str()), parquet.into())
+                .await
+                .expect("column file should write");
+            files.push(path);
+        }
+        let hot = encode_parquet(&build_span_batch(&layers[3]).expect("batch")).expect("file");
+        let request = AggregateRequest {
+            group_by: vec!["status".to_string()],
+            metrics: vec![AggregateMetric::Count],
+            filter: None,
+            limit: 10,
+        };
+        let result = reader
+            .aggregate_files(
+                AggregateInput {
+                    files,
+                    hot_parquet: vec![hot],
+                    scanned_segments: 3,
+                    pruned_segments: 0,
+                    dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
+                    dedupe_order: Some("start_time_ns"),
+                },
+                &request,
+                &span_columns(),
+                None,
+            )
+            .await
+            .expect("aggregation should run");
+        let aggregated: BTreeMap<String, i64> = result
+            .rows
+            .iter()
+            .map(|row| {
+                let status = row["status"].as_str().expect("a status").to_string();
+                (status, row["count"].as_i64().expect("a count"))
+            })
+            .collect();
+        assert_eq!(
+            aggregated, fetched,
+            "aggregation counts the copies a fetch keeps"
+        );
     }
 }

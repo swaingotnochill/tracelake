@@ -4,14 +4,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slatedb::object_store::path::Path;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tracelake_compact::{RecordPackReader, read_record_manifest, read_schema};
 use tracelake_core::{
     BloomFilter, FieldDef, FieldType, Record, RecordError, RecordStats, SegmentEntry,
     SegmentFileKind, TableSchema, typed_value,
 };
 
-use crate::trace_fetch::{QueryError, TraceLakeReader, tombstone_ids};
+use crate::trace_fetch::{QueryError, TraceLakeReader, deleted_ids, hot_tombstone_ids};
 
 /// Default result cap when the caller does not set one.
 pub const DEFAULT_RECORD_LIMIT: usize = 100;
@@ -155,45 +155,73 @@ impl TraceLakeReader {
             .map(|field| field.name.as_str())
             .collect();
 
-        let manifest =
-            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?;
-        let deleted = tombstone_ids(
-            manifest.as_ref(),
-            self.db
-                .scan_record_tombstones(tenant_id, namespace, table)
-                .await?,
-        );
-        if deleted.contains(record_id) {
-            return Ok(None);
-        }
-
-        let mut found = None;
-        if let Some(manifest) = manifest {
-            for entry in &manifest.segments {
-                if !self.segment_may_hold(entry, record_id).await? {
-                    continue;
+        let (schema, fields) = (&schema, &fields);
+        self.read_beside_compaction(
+            || async move {
+                // The hot record before the hot tombstones, as in
+                // `hot_records`.
+                let hot = self
+                    .db
+                    .get_record(tenant_id, namespace, schema, record_id)
+                    .await?;
+                let hot_deleted = hot_tombstone_ids(
+                    self.db
+                        .scan_record_tombstones(tenant_id, namespace, table)
+                        .await?,
+                );
+                let manifest =
+                    read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
+                        .await?;
+                Ok((hot, hot_deleted, manifest))
+            },
+            |(hot, hot_deleted, manifest)| async move {
+                if deleted_ids(hot_deleted, manifest.as_ref()).contains(record_id) {
+                    return Ok(None);
+                }
+                if let Some(mut hot) = hot {
+                    schema.fill_defaults(&mut hot);
+                    schema.normalize(&mut hot)?;
+                    return Ok(Some(hot));
                 }
 
-                if let Some(record) = self
-                    .read_record_pack(entry, &schema, record_id, &fields)
-                    .await?
-                {
-                    found = Some(record);
+                let mut found = None;
+                for entry in manifest.iter().flat_map(|manifest| &manifest.segments) {
+                    if !self.segment_may_hold(entry, record_id).await? {
+                        continue;
+                    }
+                    if let Some(record) = self
+                        .read_record_pack(entry, schema, record_id, fields)
+                        .await?
+                    {
+                        found = Some(record);
+                    }
                 }
-            }
-        }
+                Ok(found)
+            },
+        )
+        .await
+    }
 
-        if let Some(mut hot) = self
+    /// The hot records of one table and the ids of the records deleted in
+    /// the hot store. The records are scanned before the tombstones: a
+    /// delete removes the hot record and writes its tombstone in one write,
+    /// so a delete that lands between the two scans hides the record
+    /// instead of showing an older compacted copy of it.
+    pub(crate) async fn hot_records(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        table: &str,
+    ) -> Result<(Vec<Record>, HashSet<String>), QueryError> {
+        let records = self
             .db
-            .get_record(tenant_id, namespace, &schema, record_id)
-            .await?
-        {
-            schema.fill_defaults(&mut hot);
-            schema.normalize(&mut hot)?;
-            found = Some(hot);
-        }
-
-        Ok(found)
+            .get_table_records(tenant_id, namespace, table)
+            .await?;
+        let tombstones = self
+            .db
+            .scan_record_tombstones(tenant_id, namespace, table)
+            .await?;
+        Ok((records, hot_tombstone_ids(tombstones)))
     }
 
     /// Filters, projects, sorts by primary key, and caps one table.
@@ -207,6 +235,34 @@ impl TraceLakeReader {
         let schema = self.load_schema(tenant_id, namespace, table).await?;
         query.validate(&schema)?;
 
+        let schema = &schema;
+        self.read_beside_compaction(
+            || async move {
+                let hot = self.hot_records(tenant_id, namespace, table).await?;
+                let manifest =
+                    read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
+                        .await?;
+                Ok((hot, manifest))
+            },
+            |((hot_records, hot_deleted), manifest)| async move {
+                let deleted = deleted_ids(hot_deleted, manifest.as_ref());
+                self.query_records_of(schema, query, hot_records, &deleted, manifest.as_ref())
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Answers a query from the hot records together with the records in
+    /// the manifest's segments, leaving out deleted records.
+    async fn query_records_of(
+        &self,
+        schema: &TableSchema,
+        query: &RecordQuery,
+        hot_records: Vec<Record>,
+        deleted: &HashSet<String>,
+        manifest: Option<&tracelake_core::SegmentManifest>,
+    ) -> Result<RecordQueryResult, QueryError> {
         let mut needed: BTreeSet<String> = query.projection.iter().cloned().collect();
         if let Some(filter) = &query.filter {
             filter.fields(&mut needed);
@@ -218,21 +274,12 @@ impl TraceLakeReader {
         let mut scanned_segments = 0;
         let mut pruned_segments = 0;
 
-        let manifest =
-            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?;
-        let deleted = tombstone_ids(
-            manifest.as_ref(),
-            self.db
-                .scan_record_tombstones(tenant_id, namespace, table)
-                .await?,
-        );
-
         if let Some(manifest) = manifest {
             let packs = RecordPackReader::new(std::sync::Arc::clone(&self.store));
 
             for entry in &manifest.segments {
                 if let (Some(stats), Some(filter)) = (&entry.record_stats, &query.filter)
-                    && !record_stats_may_match(stats, &schema, filter)
+                    && !record_stats_may_match(stats, schema, filter)
                 {
                     pruned_segments += 1;
                     continue;
@@ -240,7 +287,7 @@ impl TraceLakeReader {
 
                 scanned_segments += 1;
                 for record in self
-                    .read_segment_pack(&packs, entry, &schema, &needed_refs)
+                    .read_segment_pack(&packs, entry, schema, &needed_refs)
                     .await?
                 {
                     let record_id = schema.record_id(&record)?;
@@ -252,11 +299,8 @@ impl TraceLakeReader {
             }
         }
 
-        for mut record in self
-            .db
-            .get_table_records(tenant_id, namespace, table)
-            .await?
-        {
+        // Hot records are inserted last so they override compacted copies.
+        for mut record in hot_records {
             schema.fill_defaults(&mut record);
             schema.normalize(&mut record)?;
             let record_id = schema.record_id(&record)?;
@@ -274,12 +318,12 @@ impl TraceLakeReader {
                 continue;
             };
             if let Some(filter) = &query.filter
-                && !record_matches(record, &schema, filter)?
+                && !record_matches(record, schema, filter)?
             {
                 continue;
             }
 
-            records.push(project(record, &schema, &query.projection));
+            records.push(project(record, schema, &query.projection));
             if records.len() == query.limit {
                 break;
             }

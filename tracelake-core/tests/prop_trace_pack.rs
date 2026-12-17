@@ -1,9 +1,35 @@
 //! Property-based tests for the trace pack format in
 //! `tracelake_core::trace_pack`.
 
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use proptest::prelude::*;
-use tracelake_core::{Span, TokenUsage, Trace, decode_trace_pack, encode_trace_pack};
+use tracelake_core::{
+    Span, SpanStatus, TokenUsage, Trace, decode_trace_block, decode_trace_block_as,
+    decode_trace_pack, encode_trace_pack,
+};
+
+/// A partial view of a span: a few of its fields, declared in another order,
+/// the way a reader that only lists traces would ask for them.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+struct SpanHead {
+    span_id: String,
+    trace_id: String,
+    status: SpanStatus,
+    start_time: DateTime<Utc>,
+    error: Option<String>,
+    model: Option<String>,
+}
+
+fn head_of(span: &Span) -> SpanHead {
+    SpanHead {
+        span_id: span.span_id.clone(),
+        trace_id: span.trace_id.clone(),
+        status: span.status.clone(),
+        start_time: span.start_time,
+        error: span.error.clone(),
+        model: span.model.clone(),
+    }
+}
 
 /// Fixed epoch (mid-2026) so generated timestamps stay realistic; deltas keep
 /// nanosecond precision without leaving RFC3339 range.
@@ -144,6 +170,42 @@ proptest! {
         );
     }
 
+    /// P-PART: reading a trace as a partial type gives exactly the projection
+    /// of the full read, span for span and in the same order; a miss is a
+    /// miss either way, and decoding a block as `Span` is the full decode.
+    #[test]
+    fn partial_reads_agree_with_the_full_decode(
+        entries in prop::collection::vec(trace_entry(), 1..=4),
+        probe in id(),
+    ) {
+        let traces = build_traces(entries);
+        let bytes = encode_trace_pack(&traces).expect("admissible traces encode");
+        let pack = decode_trace_pack(&bytes).expect("valid packs decode");
+
+        for trace_id in pack.trace_ids().expect("ids should read") {
+            let full = pack
+                .read_trace(&trace_id)
+                .expect("lookup should succeed")
+                .expect("listed traces are present");
+            let heads: Vec<SpanHead> = pack
+                .read_trace_as(&trace_id)
+                .expect("partial lookup should succeed")
+                .expect("listed traces are present");
+            let same: Vec<Span> = pack
+                .read_trace_as(&trace_id)
+                .expect("full lookup should succeed")
+                .expect("listed traces are present");
+
+            prop_assert_eq!(heads, full.iter().map(head_of).collect::<Vec<_>>());
+            prop_assert_eq!(same, full);
+        }
+
+        prop_assert_eq!(
+            pack.read_trace_as::<SpanHead>(&probe).expect("lookup should succeed").is_some(),
+            pack.read_trace(&probe).expect("lookup should succeed").is_some()
+        );
+    }
+
     /// P-TRUNC: every strict prefix of a valid pack is rejected.
     #[test]
     fn strict_prefixes_of_valid_packs_are_rejected(
@@ -171,6 +233,20 @@ proptest! {
         if let Ok(pack) = decode_trace_pack(&bytes) {
             let _ = pack.trace_ids();
             let _ = pack.read_trace(&probe);
+            let _ = pack.read_trace_as::<SpanHead>(&probe);
+        }
+        // A block decoder accepts the same bytes for a partial type as for a
+        // full span, or rejects them for both; it never panics.
+        for framed in [false, true] {
+            let crc = crc32fast::hash(&bytes);
+            let full = decode_trace_block(&bytes, 1, crc, framed);
+            let partial = decode_trace_block_as::<SpanHead>(&bytes, 1, crc, framed);
+            if let Ok(spans) = &full {
+                prop_assert_eq!(
+                    partial.ok(),
+                    Some(spans.iter().map(head_of).collect::<Vec<_>>())
+                );
+            }
         }
     }
 }

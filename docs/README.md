@@ -17,9 +17,12 @@ release page if you are deploying it.
 | [Storage layer](storage.md) | Reference | What is written, where, and in what format |
 | [Internals](internals.md) | Explanation and how-to | Algorithms, invariants, and where to change code |
 | [HTTP API](api.md) | Reference | Every endpoint, type, filter, and status code |
+| [OTLP ingest](otlp.md) | Reference | OTLP/HTTP export, mappings, partial success, and limits |
 | [Schemas](schemas.md) | Reference | Span path inference, declarations, rollups, and typed tables |
+| [Durability](durability.md) | Explanation | Publishing, locks, and recovery after a crash |
 | [Benchmarks](benchmarks.md) | Reference and explanation | The harness, measured runs, and what is not measured |
 | [Release](release.md) | How-to and reference | Versioning, deployment, security posture, and the release checklist |
+| [Chaos tests](chaos.md) | Reference | Crash harness, failpoints, invariants, and reports |
 
 ## Evidence
 
@@ -55,6 +58,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run --release -p tracelake-bench -- --dataset smoke
 cargo run --release -p schema-tour
+cargo run -p tracelake-chaos -- --runs 100 --seed 42
 ```
 
 ## Documentation site

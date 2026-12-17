@@ -1,0 +1,37 @@
+[package]
+name = "tracelake-chaos"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Chaos test harness for TraceLake: kills a real server with kill -9 and checks that nothing was lost"
+
+[[bin]]
+name = "tracelake-chaos"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4.45", features = ["serde"] }
+crc32fast = "1.5.0"
+flate2 = "1"
+# The server under test is this binary in its serve mode, so it gets the
+# server's allocator (see tracelake-server/src/main.rs).
+mimalloc = { version = "0.1", features = ["no_thp"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace"] }
+prost = "0.14"
+# Plain HTTP to a loopback server: no TLS, no extra features.
+reqwest = { version = "0.12", default-features = false }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+slatedb = "0.13.1"
+thiserror = "2.0.18"
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tracelake-compact = { version = "0.1.0", path = "../tracelake-compact" }
+tracelake-core = { version = "0.1.0", path = "../tracelake-core" }
+# The hook that plants an unreadable span is behind the same feature.
+tracelake-ingest = { version = "0.1.0", path = "../tracelake-ingest", features = ["failpoints"] }
+# The crash points are compiled into the server this harness runs.
+tracelake-server = { version = "0.1.0", path = "../tracelake-server", features = ["failpoints"] }
+
+[lints]
+workspace = true

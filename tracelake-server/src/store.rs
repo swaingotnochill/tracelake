@@ -127,6 +127,16 @@ impl StoreSettings {
         }
     }
 
+    /// The directory a local store is rooted at; `None` for a remote store.
+    /// Manifests in a local store are published through lock files, which
+    /// need the directory itself and not only the object store over it.
+    pub fn local_root(&self) -> Option<&std::path::Path> {
+        match self.kind {
+            StoreKind::Local => Some(&self.data_dir),
+            StoreKind::S3 | StoreKind::Gcs => None,
+        }
+    }
+
     /// Opens the selected store. Local creates its directory; remote stores use
     /// the provider credential chain.
     pub fn open(&self) -> Result<Arc<dyn ObjectStore>, StoreError> {
@@ -220,6 +230,10 @@ mod tests {
 
         assert_eq!(settings.hot_path(), "hot");
         assert_eq!(settings.segment_path(), "segments");
+        assert_eq!(
+            settings.local_root(),
+            Some(std::path::Path::new("./unused"))
+        );
     }
 
     #[test]
@@ -228,6 +242,7 @@ mod tests {
             let settings = settings(kind, Some("bucket"), "tracelake");
             assert_eq!(settings.hot_path(), "tracelake/hot");
             assert_eq!(settings.segment_path(), "tracelake/segments");
+            assert_eq!(settings.local_root(), None);
         }
     }
 

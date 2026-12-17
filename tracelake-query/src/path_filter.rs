@@ -47,6 +47,9 @@ pub enum PathOperator {
     ContainsAny,
     ContainsAll,
     Text,
+    /// A string value holds the given text (case-sensitive), or an array
+    /// value has an element equal to the given scalar.
+    Contains,
 }
 
 /// One path predicate.
@@ -240,6 +243,7 @@ impl PathPredicate {
                     )));
                 }
             }
+            PathOperator::Contains => self.validate_contains()?,
             PathOperator::Text => {
                 if self
                     .value
@@ -281,6 +285,21 @@ impl PathPredicate {
         Ok(())
     }
 
+    fn validate_contains(&self) -> Result<(), QueryError> {
+        if self
+            .value
+            .as_ref()
+            .and_then(PathScalar::from_json)
+            .is_none()
+        {
+            return Err(invalid(format!(
+                "operator contains on '{}' needs a string or scalar value",
+                self.path
+            )));
+        }
+        Ok(())
+    }
+
     fn matches_trace(&self, spans: &[&Span], view: Option<&Value>) -> bool {
         match self.scope {
             FilterScope::Span | FilterScope::Any => {
@@ -297,14 +316,30 @@ impl PathPredicate {
         }
     }
 
-    fn matches_span(&self, span: &Span) -> bool {
+    /// Whether one span satisfies the predicate's path and operator; the
+    /// scope is not applied.
+    pub(crate) fn matches_span(&self, span: &Span) -> bool {
         let Ok(path) = Path::parse(&self.path) else {
             return false;
         };
-        self.matches_values(&resolve_span_path(span, &path))
+        self.matches_span_values(&resolve_span_path(span, &path))
     }
 
-    fn matches_values(&self, values: &[&Value]) -> bool {
+    /// Whether a span path's resolved values satisfy the operator. Values
+    /// without data (see [`has_data`]) are ignored, so an empty array or
+    /// object is treated like a missing path.
+    pub(crate) fn matches_span_values(&self, values: &[&Value]) -> bool {
+        let values: Vec<&Value> = values
+            .iter()
+            .copied()
+            .filter(|value| has_data(value))
+            .collect();
+        self.matches_values(&values)
+    }
+
+    /// Whether resolved path values satisfy the operator. Nulls are ignored;
+    /// no values never match.
+    pub(crate) fn matches_values(&self, values: &[&Value]) -> bool {
         let values: Vec<&Value> = values
             .iter()
             .copied()
@@ -400,6 +435,10 @@ impl PathPredicate {
                     _ => false,
                 }
             }
+            PathOperator::Contains => self
+                .value
+                .as_ref()
+                .is_some_and(|target| values.iter().any(|value| value_contains(value, target))),
             PathOperator::Text => {
                 let Some(query) = self.value.as_ref().and_then(Value::as_str) else {
                     return false;
@@ -453,7 +492,11 @@ impl PathPredicate {
                             })
                     })
             }
-            PathOperator::ContainsAny | PathOperator::ContainsAll | PathOperator::Text => true,
+            // Each of these needs a value at the path.
+            PathOperator::Contains
+            | PathOperator::ContainsAny
+            | PathOperator::ContainsAll
+            | PathOperator::Text => stats.path_may_exist(&self.path),
         }
     }
 
@@ -494,7 +537,10 @@ impl PathPredicate {
                     .collect();
                 Some(present.difference(&equal).copied().collect())
             }
-            PathOperator::ContainsAny | PathOperator::ContainsAll | PathOperator::Text => None,
+            PathOperator::ContainsAny
+            | PathOperator::ContainsAll
+            | PathOperator::Text
+            | PathOperator::Contains => None,
         }
     }
 
@@ -536,7 +582,10 @@ impl PathPredicate {
                     .collect();
                 Some(present.difference(&equal).copied().collect())
             }
-            PathOperator::ContainsAny | PathOperator::ContainsAll | PathOperator::Text => None,
+            PathOperator::ContainsAny
+            | PathOperator::ContainsAll
+            | PathOperator::Text
+            | PathOperator::Contains => None,
         }
     }
 }
@@ -561,7 +610,9 @@ fn comparison_matches(ordering: Ordering, comparison: PathComparison) -> bool {
     }
 }
 
-fn resolve_span_path<'a>(span: &'a Span, path: &Path) -> Vec<&'a Value> {
+/// The values a span path resolves to: `attributes`, `input`, or
+/// `output` followed by keys, indexes, and `[]` wildcards.
+pub(crate) fn resolve_span_path<'a>(span: &'a Span, path: &Path) -> Vec<&'a Value> {
     let Some(PathSegment::Key(root)) = path.segments().first() else {
         return Vec::new();
     };
@@ -580,7 +631,8 @@ fn resolve_span_path<'a>(span: &'a Span, path: &Path) -> Vec<&'a Value> {
     resolve_value(value, &path.segments()[1..])
 }
 
-fn resolve_trace_path<'a>(view: &'a Value, path: &Path) -> Vec<&'a Value> {
+/// The values a `trace.*` path resolves to in a trace view object.
+pub(crate) fn resolve_trace_path<'a>(view: &'a Value, path: &Path) -> Vec<&'a Value> {
     let Some(PathSegment::Key(root)) = path.segments().first() else {
         return Vec::new();
     };
@@ -590,7 +642,8 @@ fn resolve_trace_path<'a>(view: &'a Value, path: &Path) -> Vec<&'a Value> {
     resolve_value(view, &path.segments()[1..])
 }
 
-fn resolve_value<'a>(value: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value> {
+/// The values a path's remaining segments resolve to inside `value`.
+pub(crate) fn resolve_value<'a>(value: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value> {
     let Some((segment, rest)) = segments.split_first() else {
         return vec![value];
     };
@@ -620,12 +673,32 @@ fn resolve_value<'a>(value: &'a Value, segments: &[PathSegment]) -> Vec<&'a Valu
     }
 }
 
+/// The root span: the earliest span (ties by smallest span_id) without a
+/// parent; else the earliest whose parent is not a span of the trace; else
+/// (a cycle) the earliest span. This is the root a search summary reports.
 fn root_span<'a>(spans: &[&'a Span]) -> Option<&'a Span> {
-    spans
-        .iter()
-        .copied()
-        .find(|span| span.parent_span_id.is_none())
-        .or_else(|| spans.iter().copied().min_by_key(|span| span.start_time))
+    let earliest = |candidates: &mut dyn Iterator<Item = &'a Span>| {
+        candidates.min_by(|a, b| {
+            a.start_time
+                .cmp(&b.start_time)
+                .then_with(|| a.span_id.cmp(&b.span_id))
+        })
+    };
+    let ids: BTreeSet<&str> = spans.iter().map(|span| span.span_id.as_str()).collect();
+    earliest(
+        &mut spans
+            .iter()
+            .copied()
+            .filter(|span| span.parent_span_id.is_none()),
+    )
+    .or_else(|| {
+        earliest(&mut spans.iter().copied().filter(|span| {
+            span.parent_span_id
+                .as_deref()
+                .is_some_and(|parent| !ids.contains(parent))
+        }))
+    })
+    .or_else(|| earliest(&mut spans.iter().copied()))
 }
 
 fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
@@ -877,6 +950,37 @@ fn text_tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a value holds data: a scalar, or an array or object with a
+/// value holding data inside. `null`, `[]`, `[null]`, and `{}` do not, which
+/// is also what the segment path index records, so a path "exists" on a span
+/// exactly when the index lists the span under it.
+fn has_data(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Array(items) => items.iter().any(has_data),
+        Value::Object(map) => map.values().any(has_data),
+        _ => true,
+    }
+}
+
+/// Whether one path value satisfies `contains`: a string holds the target
+/// string, or an array has an element equal to the target scalar.
+fn value_contains(value: &Value, target: &Value) -> bool {
+    match value {
+        Value::String(text) => target.as_str().is_some_and(|needle| text.contains(needle)),
+        Value::Array(items) => {
+            let Some(target) = PathScalar::from_json(target) else {
+                return false;
+            };
+            items
+                .iter()
+                .filter_map(PathScalar::from_json)
+                .any(|item| item.compare(&target) == Some(Ordering::Equal))
+        }
+        _ => false,
+    }
+}
+
 fn text_has_tokens(text: &str, tokens: &[String]) -> bool {
     let present: BTreeSet<String> = text_tokens(text).into_iter().collect();
     tokens.iter().all(|token| present.contains(token))
@@ -1002,6 +1106,35 @@ mod tests {
                 SpanStatus::Ok,
             ),
         ]
+    }
+
+    #[test]
+    fn contains_matches_substrings_and_array_elements() {
+        let spans = trace_spans();
+        let trace_a: Vec<&Span> = spans
+            .iter()
+            .filter(|span| span.trace_id == "trace-a")
+            .collect();
+        let contains = |path: &str, value: Value| {
+            predicate(FilterScope::Any, path, PathOperator::Contains, Some(value))
+        };
+
+        assert!(
+            contains("attributes.tool_output", json!("timeout after"))
+                .matches_trace_spans(&trace_a)
+        );
+        assert!(
+            !contains("attributes.tool_output", json!("TIMEOUT")).matches_trace_spans(&trace_a)
+        );
+        assert!(contains("attributes.tags", json!("a")).matches_trace_spans(&trace_a));
+        assert!(!contains("attributes.tags", json!("c")).matches_trace_spans(&trace_a));
+        assert!(!contains("attributes.score", json!("0.9")).matches_trace_spans(&trace_a));
+        assert!(
+            contains("attributes.tags", json!(["a"]))
+                .validate()
+                .is_err()
+        );
+        assert!(contains("attributes.tags", json!("a")).validate().is_ok());
     }
 
     #[test]

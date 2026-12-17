@@ -15,18 +15,22 @@
 <li><a href="development.html">Development guide</a></li>
 <li><a href="evals.html">inspect-ai evals</a></li>
 <li><a href="schema-tour.html">Schema tour</a></li>
+<li><a href="tracelake-gen.html">Synthetic traces</a></li>
 </ul>
 <p class="nav-section">Reference</p><ul>
 <li><a href="api.html">HTTP API</a></li>
+<li><a href="otlp.html">OTLP ingest</a></li>
 <li><a href="schemas.html">Schemas</a></li>
 <li><a href="storage.html">Storage layer</a></li>
 </ul>
 <p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
 <li><a href="architecture.html">Architecture</a></li>
 <li><a href="internals.html">Internals</a></li>
 </ul>
 <p class="nav-section">Operations</p><ul>
 <li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
 <li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
 </ul>
@@ -47,7 +51,7 @@
 <p>A database for LLM agent traces. Recent spans live in a hot store; older spans compact into immutable segments in the configured store. One trace is one block read, not a distributed row reconstruction. Text search, path filters, and columnar aggregation sit beside the trace store instead of in a second system.</p>
 <p>TraceLake is at version 0.1.0 and has no tagged release. Treat it as alpha.</p>
 <h2 id="what-it-does">What it does</h2>
-<ul><li><strong>Ingest</strong> spans from any LLM app over HTTP.</li><li><strong>Fetch</strong> a full trace tree with three range reads: header, directory, and the one block that holds the trace.</li><li><strong>Search</strong> prompts, outputs, tool errors, and custom attributes.</li><li><strong>Aggregate</strong> latency, cost, tokens, and scores over Parquet columns.</li><li><strong>Store side data</strong> in typed tables, including inspect-ai eval samples.</li></ul>
+<ul><li><strong>Ingest</strong> spans from any LLM app over HTTP.</li><li><strong>Fetch</strong> a full trace tree with three range reads: header, directory, and the one block that holds the trace.</li><li><strong>Search</strong> prompts, outputs, tool errors, and custom attributes.</li><li><strong>Aggregate</strong> latency, cost, tokens, and scores over Parquet columns.</li><li><strong>Store side data</strong> in typed tables, including inspect-ai eval samples.</li><li><strong>Explore</strong> traces in the bundled web viewer at <code>/ui</code>.</li><li><strong>Receive</strong> OpenTelemetry traces over OTLP/HTTP, protobuf or JSON.</li></ul>
 <p>One process owns the hot store and serves the JSON API; read-only processes can serve reads beside it. With a remote store, object storage is the source of truth and local disk is a disposable cache. With the local store, the data directory is the source of truth.</p>
 <h2 id="quick-start">Quick start</h2>
 <p>Run the server:</p>
@@ -84,9 +88,16 @@
 <p>Publish segments:</p>
 <pre><code class="language-bash">curl -sS -X POST http://127.0.0.1:8080/v1/compact</code></pre>
 <p>Search:</p>
-<pre><code class="language-bash">curl -sS http://127.0.0.1:8080/v1/traces/search \
+<pre><code class="language-bash">curl -sS -X POST http://127.0.0.1:8080/v1/traces/search \
   -H 'content-type: application/json' \
-  -d '{"tenant_id":"acme","namespace":"prod","model":"gpt-4o","limit":10}'</code></pre>
+  -d '{"tenant_id":"acme","namespace":"prod","limit":10}'</code></pre>
+<p>Build and open the web viewer:</p>
+<pre><code class="language-bash">cd tracelake-ui &amp;&amp; npm install &amp;&amp; npm run build</code></pre>
+<p>The server serves the viewer at <code>http://127.0.0.1:8080/ui</code> from <code>tracelake-ui/dist</code> or <code>TRACELAKE_UI_DIR</code>. For synthetic test corpora, see <a href="tracelake-gen.html">tracelake-gen</a>.</p>
+<p>Export traces from any OpenTelemetry SDK or collector:</p>
+<pre><code class="language-bash">export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:8080/otlp/v1/traces
+export OTEL_RESOURCE_ATTRIBUTES=tracelake.tenant=acme,tracelake.namespace=prod</code></pre>
+<p>The attribute mapping, tenant rules, partial success, and rate limits are in <a href="otlp.html">docs/otlp.md</a>.</p>
 <p>The server binds to loopback by default. Authentication is optional: <code>TRACELAKE_API_TOKEN</code> sets an admin bearer token, and <code>TRACELAKE_TENANT_TOKENS</code> adds tenant-scoped read or write tokens. Set one before exposing the port beyond a trusted network.</p>
 <p>For S3:</p>
 <pre><code class="language-bash">TRACELAKE_STORE=s3 \
@@ -95,7 +106,7 @@ TRACELAKE_REGION=us-east-1 \
 cargo run --release -p tracelake-server</code></pre>
 <p>For GCS, set <code>TRACELAKE_STORE=gcs</code> and <code>TRACELAKE_BUCKET</code>. Credentials come from the provider chain. The full configuration table is in the <a href="api.html#configuration">API guide</a>.</p>
 <h2 id="documentation">Documentation</h2>
-<table><thead><tr><th>Document</th><th>What it covers</th></tr></thead><tbody><tr><td><a href="architecture.html">Architecture</a></td><td>Components, write and read paths, and the decisions behind them</td></tr><tr><td><a href="storage.html">Storage layer</a></td><td>Keys, files, formats, manifests, and compatibility</td></tr><tr><td><a href="internals.html">Internals</a></td><td>Algorithms, invariants, verification tiers, and debugging</td></tr><tr><td><a href="api.html">HTTP API</a></td><td>Every endpoint, type, filter, and status code</td></tr><tr><td><a href="schemas.html">Schemas</a></td><td>Span path inference, declarations, rollups, and typed tables</td></tr><tr><td><a href="benchmarks.html">Benchmarks</a></td><td>Harness, datasets, measured runs, and reporting rules</td></tr><tr><td><a href="release.html">Release</a></td><td>Versioning, deployment, security posture, and the checklist</td></tr></tbody></table>
+<table><thead><tr><th>Document</th><th>What it covers</th></tr></thead><tbody><tr><td><a href="architecture.html">Architecture</a></td><td>Components, write and read paths, and the decisions behind them</td></tr><tr><td><a href="storage.html">Storage layer</a></td><td>Keys, files, formats, manifests, and compatibility</td></tr><tr><td><a href="internals.html">Internals</a></td><td>Algorithms, invariants, verification tiers, and debugging</td></tr><tr><td><a href="api.html">HTTP API</a></td><td>Every endpoint, type, filter, and status code</td></tr><tr><td><a href="otlp.html">OTLP ingest</a></td><td>OTLP/HTTP export, attribute mapping, partial success, and limits</td></tr><tr><td><a href="schemas.html">Schemas</a></td><td>Span path inference, declarations, rollups, and typed tables</td></tr><tr><td><a href="durability.html">Durability</a></td><td>Publishing, locks, and recovery after a crash</td></tr><tr><td><a href="benchmarks.html">Benchmarks</a></td><td>Harness, datasets, measured runs, and reporting rules</td></tr><tr><td><a href="release.html">Release</a></td><td>Versioning, deployment, security posture, and the checklist</td></tr><tr><td><a href="chaos.html">Chaos tests</a></td><td>Crash harness, failpoints, invariants, and reports</td></tr></tbody></table>
 <p>The evidence trail is separate: <a href="verification.html">verification.md</a> records the proof and property coverage, and <a href="research.html">docs/research</a> holds dated decision records.</p>
 <p>Two runnable examples: the <a href="schema-tour.html">schema tour</a> covers two span schemas and two record tables, and <a href="evals.html">inspect-ai evals</a> loads a real eval log.</p>
 <p>A static site is generated from the same Markdown:</p>
@@ -112,8 +123,11 @@ python3 -m http.server -d site 8080</code></pre>
   tracelake-ingest/             # SlateDB hot store, deletes, inspect-ai adapter
   tracelake-compact/            # compaction, segments, Parquet, Tantivy, schemas
   tracelake-query/              # fetch, search, path filters, aggregation
-  tracelake-server/             # HTTP API, auth, limits, store selection
+  tracelake-server/             # HTTP API, OTLP ingest, UI serving, auth, limits
   tracelake-bench/              # synthetic corpus, phases, oracles, scorecard
+  tracelake-gen/                # deterministic synthetic traces as POST /v1/spans batches
+  tracelake-chaos/              # kill -9 crash tests, failpoints, restart verification
+  tracelake-ui/                 # React/TypeScript viewer served at /ui
   examples/schema-tour/         # end-to-end example with two span and two table schemas
   examples/inspect-ai-evals/    # a real inspect-ai log through ingest and query</code></pre>
 <h2 id="build-and-test">Build and test</h2>
@@ -129,8 +143,11 @@ cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 
 cargo run --release -p schema-tour</code></pre>
 <p>Every run prints the dataset shape, a corpus-derived oracle, the phase timings, and the scorecard path. A fast wrong answer fails the run. The measured numbers and their caveats are in <a href="benchmarks.html">docs/benchmarks.md</a>.</p>
 <h2 id="status-and-limits">Status and limits</h2>
-<p>Implemented: ingest, trace fetch, structural and full-text search, path filters, trace rollups, Parquet aggregation, typed tables with schema evolution, inspect-ai eval ingest, deletes, retention, background compaction, fenced manifests, read-only serving, optional auth, and local, S3, or GCS storage.</p>
-<p>Known gaps: retention only scans hot data; late keys below the compaction watermark stay hot; one writer per local directory; GCS is configuration-tested only; structural search and filtered aggregation read whole packs; no OTLP, SDK, threads, vector search, SQL, or multi-region replication. The full list and the release criteria are in <a href="release.html">docs/release.md</a>.</p>
+<p>Implemented: ingest, trace fetch, structural and full-text search, path filters, trace rollups, Parquet aggregation, typed tables with schema evolution, inspect-ai eval ingest, deletes, retention, background compaction, fenced manifests, crash-safe manifest locking and orphan cleanup, read-only serving, optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, and the web viewer.</p>
+<p>Known gaps: GCS is configuration-tested only; some filtered aggregation paths read whole packs; no multi-region replication or vector search. The full list and release criteria are in <a href="release.html">docs/release.md</a>.</p>
+<p>Chaos tests:</p>
+<pre><code class="language-bash">cargo run -p tracelake-chaos -- --runs 1000 --seed 42</code></pre>
+<p>The harness kills a real server with <code>kill -9</code> at seeded moments and named crash points, restarts it, and verifies that acknowledged spans are never lost, duplicated, or resurrected. See <a href="chaos.html">docs/chaos.md</a>.</p>
 <h2 id="license">License</h2>
 <p>Apache-2.0. See <a href="LICENSE">LICENSE</a>.</p>
 </article>

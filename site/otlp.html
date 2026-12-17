@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OTLP ingest - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+<li><a href="tracelake-gen.html">Synthetic traces</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a class="active" href="otlp.html">OTLP ingest</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="otlp-over-http">OTLP over HTTP</h1>
+<p>TraceLake takes traces from any OpenTelemetry SDK or collector over OTLP/HTTP. An exporter pointed at <code>/otlp/v1/traces</code> needs no TraceLake client library: the server maps each OTLP span to a TraceLake span, using the OpenTelemetry GenAI semantic conventions for models, tokens, and messages, and a few <code>tracelake.*</code> attributes for what those conventions do not cover.</p>
+<pre><code>POST /otlp/v1/traces</code></pre>
+<h2 id="sending-spans">Sending spans</h2>
+<p>With the Python SDK and its standard OTLP/HTTP exporter:</p>
+<pre><code class="language-python">from opentelemetry import trace
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+provider = TracerProvider(resource=Resource.create({
+    "service.name": "support-agent",
+    "tracelake.tenant": "acme",
+    "tracelake.namespace": "support",
+}))
+provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(
+    endpoint="http://127.0.0.1:8080/otlp/v1/traces",
+    headers={"Authorization": "Bearer &lt;token&gt;"},  # only when tokens are configured
+)))
+trace.set_tracer_provider(provider)</code></pre>
+<p>A collector uses its <code>otlphttp</code> exporter with <code>traces_endpoint: http://127.0.0.1:8080/otlp/v1/traces</code>.</p>
+<h2 id="request-and-response">Request and response</h2>
+<table><thead><tr><th>Part</th><th>Value</th></tr></thead><tbody><tr><td>Body</td><td>An <code>ExportTraceServiceRequest</code></td></tr><tr><td><code>Content-Type</code></td><td><code>application/x-protobuf</code> (also <code>application/protobuf</code>) or <code>application/json</code> (OTLP/JSON); parameters such as <code>charset</code> are ignored</td></tr><tr><td><code>Content-Encoding</code></td><td><code>gzip</code>, or none</td></tr><tr><td>Size</td><td>At most 32 MiB as sent and 32 MiB once decompressed; a larger body gets 413</td></tr><tr><td>Work</td><td>Decompressing, decoding, and mapping run on blocking threads, four requests at a time; further requests wait, which bounds the memory a burst of large bodies can take (measured: 24 or 64 concurrent gzip bombs of 64 KB that inflate to 64 MiB each all got 413, with the server's resident memory peaking at 261 and 170 MB and staying there, and a small export sent during the burst answered in 0.2 to 0.4 s)</td></tr></tbody></table>
+<p>OTLP/JSON is read as the OTLP specification and the proto3 JSON mapping allow it, so the output of any conforming encoder is accepted:</p>
+<ul><li>trace and span ids are hex strings (either case); bytes values are base64;</li><li>keys may be lowerCamelCase (<code>startTimeUnixNano</code>) or the original snake_case (<code>start_time_unix_nano</code>);</li><li>a missing field and <code>null</code> both mean the default: an empty list, 0, or an empty string; <code>{"arrayValue": {}}</code> is an empty array;</li><li>integers of every width (<code>startTimeUnixNano</code>, <code>intValue</code>, <code>flags</code>, the dropped counts) may be numbers or decimal strings;</li><li>doubles may be numbers or strings, including <code>"NaN"</code>, <code>"Infinity"</code>, and <code>"-Infinity"</code>;</li><li>enums (<code>kind</code>, <code>status.code</code>) may be integers or their names (<code>"SPAN_KIND_CLIENT"</code>).</li></ul>
+<p>An OTLP/JSON body may be nested at most 128 JSON levels deep, the JSON parser's limit. That allows 39 arrays nested in one attribute value (fewer kvlists, which take more JSON levels each). A deeper body is refused with 400, while protobuf decodes up to 47 nested arrays, which are then stored and flattened as described below. Both figures were measured.</p>
+<p>A span whose trace, span, parent, or link id is not a hex string is rejected alone, like a span whose id has the wrong length; its ids are quoted as sent in <code>partial_success</code>. Any other value of the wrong type (a string where an object belongs, a fraction in an integer) refuses the whole request with 400 and names the path of the value.</p>
+<p>The response is an <code>ExportTraceServiceResponse</code> in the request's encoding. When every span was stored it is empty (<code>{}</code> in JSON). When some spans were rejected the status is still 200 and the response carries <code>partial_success</code>:</p>
+<pre><code class="language-json">{"partialSuccess": {"rejectedSpans": "3", "errorMessage": "3 of 100 spans rejected: ..."}}</code></pre>
+<p><code>rejectedSpans</code> is an int64, so OTLP/JSON writes it as a string.</p>
+<table><thead><tr><th>Status</th><th>When</th><th>Body</th></tr></thead><tbody><tr><td>200</td><td>Stored, possibly with <code>partial_success</code></td><td><code>ExportTraceServiceResponse</code></td></tr><tr><td>400</td><td>The body is not gzip, protobuf, or OTLP/JSON as declared</td><td>error</td></tr><tr><td>401</td><td>Tokens are configured and the request has none, or an unknown one</td><td>empty</td></tr><tr><td>403</td><td>A read-only token</td><td>empty</td></tr><tr><td>413</td><td>Body over 32 MiB as sent (plain-text body) or once decompressed (error body)</td><td>see left</td></tr><tr><td>415</td><td>Another <code>Content-Type</code> or <code>Content-Encoding</code></td><td>error; JSON when the <code>Content-Type</code> itself is refused</td></tr><tr><td>429</td><td>The tenant is over its span rate; <code>Retry-After</code> is set</td><td>error</td></tr><tr><td>500</td><td>The hot store could not be read when the server started, for example because one of its files is missing (the reason is in the server log); no <code>Retry-After</code>, since only a restart helps. A span the server cannot decode is not such a failure: it is set aside and everything else is served (see "Unreadable spans" in <a href="api.html">api.md</a>)</td><td>error</td></tr><tr><td>503</td><td>The server cannot write: read-only, or its hot store is still loading after a start; <code>Retry-After: 5</code></td><td>error</td></tr></tbody></table>
+<p>An error body is <code>{"error": "..."}</code> for a JSON request and a <code>google.rpc.Status</code> (<code>code</code>, <code>message</code>) for a protobuf request. A request that fails stores nothing. The OpenTelemetry exporters retry on 429 and 503.</p>
+<h2 id="tenant-and-namespace">Tenant and namespace</h2>
+<p>Each <code>ResourceSpans</code> is stored in one tenant and namespace, taken from its resource attributes:</p>
+<table><thead><tr><th>Field</th><th>First</th><th>Then</th><th>Then</th></tr></thead><tbody><tr><td>Tenant</td><td><code>tracelake.tenant</code></td><td><code>service.namespace</code></td><td><code>TRACELAKE_OTLP_TENANT</code></td></tr><tr><td>Namespace</td><td><code>tracelake.namespace</code></td><td><code>service.name</code></td><td><code>TRACELAKE_OTLP_NAMESPACE</code></td></tr></tbody></table>
+<p>Only non-empty string values count. When none gives a tenant or a namespace, that resource's spans are rejected (reported in <code>partial_success</code>), and the other resources of the request are stored. Tenant and namespace follow the same rules as everywhere in TraceLake: not empty, no <code>/</code> or <code>\\</code>, no control characters, not <code>.</code> or <code>..</code>, at most 1,024 bytes; a span whose tenant or namespace breaks them is rejected.</p>
+<p>Tokens (see <a href="api.html">the API's authentication</a>) decide before the resource:</p>
+<ul><li><strong>Tenant token</strong>: the token's tenant takes precedence. Every span of the request is stored in the token's tenant, whatever the resource says: <code>tracelake.tenant</code>, <code>service.namespace</code>, and <code>TRACELAKE_OTLP_TENANT</code> are not used to choose the tenant. A resource that names another tenant in <code>tracelake.tenant</code> is accepted like any other and its spans go to the token's tenant; a tenant token never writes to another tenant. The resource's own value stays readable in <code>attributes.resource.tracelake.tenant</code>.</li><li><strong>Read-only tenant token</strong>: 403.</li><li><strong>Admin token</strong>, or a server without tokens: the resource decides.</li></ul>
+<h2 id="mapping">Mapping</h2>
+<table><thead><tr><th>OTLP</th><th>TraceLake span</th></tr></thead><tbody><tr><td><code>trace_id</code> (16 bytes)</td><td><code>trace_id</code>, 32 lower-case hex digits</td></tr><tr><td><code>span_id</code> (8 bytes)</td><td><code>span_id</code>, 16 lower-case hex digits</td></tr><tr><td><code>parent_span_id</code></td><td><code>parent_span_id</code>; empty or all zero means a root (<code>null</code>)</td></tr><tr><td><code>name</code></td><td><code>name</code></td></tr><tr><td><code>start_time_unix_nano</code>, <code>end_time_unix_nano</code></td><td><code>start_time</code>, <code>end_time</code>, to the nanosecond</td></tr><tr><td><code>status.code</code> = <code>STATUS_CODE_ERROR</code></td><td><code>status</code> <code>error</code>; <code>UNSET</code> and <code>OK</code> give <code>ok</code></td></tr><tr><td><code>status.message</code>, else the last <code>exception</code> event's <code>exception.type</code> and <code>exception.message</code></td><td><code>error</code> (<code>"&amp;lt;type&amp;gt;: &amp;lt;message&amp;gt;"</code>, or whichever exists), for error spans only</td></tr><tr><td><code>gen_ai.operation.name</code> <code>chat</code>, <code>text_completion</code> / <code>execute_tool</code> / <code>embeddings</code> / <code>invoke_agent</code></td><td><code>span_type</code> <code>llm</code> / <code>tool</code> / <code>retriever</code> / <code>agent</code></td></tr><tr><td>else <code>tracelake.span_type</code> (<code>llm</code>, <code>tool</code>, <code>retriever</code>, <code>agent</code>, <code>chain</code>, <code>eval</code>, <code>system</code>, <code>custom:&amp;lt;name&amp;gt;</code>)</td><td><code>span_type</code>; another value falls through</td></tr><tr><td>else span kind <code>SERVER</code>, <code>CLIENT</code>, <code>PRODUCER</code>, <code>CONSUMER</code> / <code>INTERNAL</code>, <code>UNSPECIFIED</code></td><td><code>span_type</code> <code>system</code> / <code>chain</code></td></tr><tr><td><code>gen_ai.request.model</code></td><td><code>model</code></td></tr><tr><td><code>gen_ai.provider.name</code>, else the older <code>gen_ai.system</code></td><td><code>provider</code></td></tr><tr><td><code>gen_ai.usage.input_tokens</code>, <code>gen_ai.usage.output_tokens</code></td><td><code>tokens.prompt</code>, <code>tokens.completion</code>; <code>total</code> is their sum; a missing one counts 0</td></tr><tr><td><code>gen_ai.input.messages</code>, <code>gen_ai.output.messages</code></td><td><code>input</code>, <code>output</code></td></tr><tr><td><code>tracelake.cost_usd</code></td><td><code>cost_usd</code></td></tr><tr><td><code>tracelake.score.&amp;lt;name&amp;gt;</code></td><td>one <code>scores</code> entry <code>{"name": "&amp;lt;name&amp;gt;", "value": ...}</code> each, in attribute order</td></tr><tr><td><code>tracelake.tags</code></td><td><code>tags</code></td></tr><tr><td>every other span attribute</td><td><code>attributes</code>, nested by dots</td></tr><tr><td>resource attributes</td><td><code>attributes.resource</code>, nested by dots</td></tr><tr><td>scope, kind, trace state, events, links, dropped counts</td><td><code>attributes.otel</code></td></tr></tbody></table>
+<p>Details of the fields:</p>
+<ul><li><strong>Span type.</strong> <code>gen_ai.operation.name</code> decides when it is one of the five values above; other operations (<code>create_agent</code>, <code>generate_content</code>, ...) fall through to <code>tracelake.span_type</code>, then to the span kind. The span kind alone never gives <code>agent</code>, <code>tool</code>, <code>llm</code>, or <code>retriever</code>: a span that crosses a process boundary (<code>SERVER</code>, <code>CLIENT</code>, <code>PRODUCER</code>, <code>CONSUMER</code>) is <code>system</code>, any other is <code>chain</code>. The fetch API shows a custom type as <code>{"custom": "&amp;lt;name&amp;gt;"}</code> and search as <code>custom:&amp;lt;name&amp;gt;</code>.</li><li><strong>Messages.</strong> A string that holds a JSON array or object (what the Python GenAI instrumentations send) no more than 32 levels deep is stored parsed; any other string is stored as text; an array or kvlist value is stored as JSON.</li><li><strong>Numbers.</strong> A missing token count is 0. A present one must be an integer from 0 to 4,294,967,295, and so must their sum, since TraceLake stores all three as 32-bit counts; otherwise <code>tokens</code> is left empty and both counts stay in <code>attributes</code>. <code>tracelake.cost_usd</code> and scores take a number or a string holding one, and must be finite. <code>tracelake.tags</code> takes an array of strings or a comma-separated string (blank items are dropped).</li><li><strong>Not kept.</strong> Span and link <code>flags</code>, the schema URLs of resources and scopes, and the status message of a span that is not an error. A span kind outside the six OTLP values is stored as <code>unspecified</code> (and typed by the rules above as such).</li><li><strong>Which keys are consumed.</strong> An attribute that filled a field above is not repeated in <code>attributes</code>. <code>gen_ai.operation.name</code> is the exception and stays, because the span type keeps less than it says (<code>chat</code> and <code>text_completion</code> are both <code>llm</code>). <code>tracelake.span_type</code> stays when the operation name decided the type, and <code>gen_ai.system</code> when <code>gen_ai.provider.name</code> gave the provider. A value that cannot fill its field (a cost of <code>"cheap"</code>, a token count of <code>-1</code>) stays in <code>attributes</code> and the field is left empty.</li></ul>
+<h3 id="attributes">Attributes</h3>
+<p>Attribute values become JSON: strings, booleans, and doubles as they are (NaN and infinities as the strings <code>"NaN"</code>, <code>"Infinity"</code>, and <code>"-Infinity"</code>, as OTLP/JSON writes them, since JSON has no such numbers); int64 as a number, or as a decimal string beyond ±2^53, where JSON numbers stop being exact; bytes as a base64 string; an array as an array; a kvlist as an object with its keys as they are.</p>
+<p>Keys are nested at their dots: <code>gen_ai.response.id</code> is stored as <code>attributes.gen_ai.response.id</code>, that is <code>{"gen_ai": {"response": {"id": ...}}}</code>, so the search API's path filters and the viewer see a tree. Three rules keep this lossless:</p>
+<ul><li>A key never nests below a prefix that is itself a key. With <code>a</code> = 1 and <code>a.b</code> = 2 the result is <code>{"a": 1, "a.b": 2}</code>; with <code>x.a</code> = 1 and <code>x.a.b</code> = 2 it is <code>{"x": {"a": 1, "a.b": 2}}</code>.</li><li>A key with an empty segment (<code>a..b</code>, <code>.a</code>, <code>a.</code>), or with more than 32 segments, stays flat at the top.</li><li>A span attribute whose first segment is <code>resource</code> or <code>otel</code> stays flat at the top (<code>"otel.note"</code>), so it never mixes with the two objects the mapping fills.</li></ul>
+<p>When a key repeats, the last value wins.</p>
+<p>Search filters address these values by path (see "Custom filter" in <a href="api.html">the API reference</a>). A path has at most 16 segments. Values nested deeper are stored and returned but cannot be named by a filter path.</p>
+<p><code>attributes.otel</code> holds what OTLP sent beyond attributes:</p>
+<table><thead><tr><th>Key</th><th>Value</th><th>Present</th></tr></thead><tbody><tr><td><code>span_kind</code></td><td><code>unspecified</code>, <code>internal</code>, <code>server</code>, <code>client</code>, <code>producer</code>, or <code>consumer</code></td><td>always</td></tr><tr><td><code>scope</code></td><td><code>{"name", "version", "attributes"}</code> of the instrumentation scope</td><td>when any is set; each key only when set</td></tr><tr><td><code>trace_state</code></td><td>the W3C trace state</td><td>when set</td></tr><tr><td><code>events</code></td><td><code>[{"name", "time", "attributes", "dropped_attributes_count"}]</code></td><td>when the span has events</td></tr><tr><td><code>links</code></td><td><code>[{"trace_id", "span_id", "trace_state", "attributes", "dropped_attributes_count"}]</code>, ids in hex</td><td>when the span has links</td></tr><tr><td><code>dropped_attributes_count</code>, <code>dropped_events_count</code>, <code>dropped_links_count</code></td><td>counts</td><td>when above 0</td></tr><tr><td><code>truncated</code></td><td><code>[{"key", "original_bytes"}]</code>, see below</td><td>when a value was cut</td></tr><tr><td><code>flattened</code></td><td><code>[{"key", "depth"}]</code>, see below</td><td>when a value was too deep</td></tr></tbody></table>
+<p>Event times are RFC 3339 in UTC with as many fraction digits as they need (none, 3, 6, or 9), like the span times. Inside an event or link, <code>time</code>, <code>trace_state</code>, <code>attributes</code>, and <code>dropped_attributes_count</code> are left out when unset, empty, or 0.</p>
+<h3 id="values-over-1-mib-or-32-levels-deep">Values over 1 MiB or 32 levels deep</h3>
+<p>Every attribute value nested more than 32 levels deep (arrays and objects, kvlists included) is replaced by its JSON text and listed in <code>attributes.otel.flattened</code> with its key and depth. With keys nested at most 32 levels, this keeps every stored span well inside the 128 levels TraceLake's JSON reader accepts, so a span that is stored can always be read back, searched, compacted, and loaded after a restart.</p>
+<p>Every attribute value (resource, span, scope, event, and link attributes, the messages included) larger than 1 MiB (1,048,576 bytes) is cut down to 1 MiB. A string is measured in UTF-8 bytes and cut at a character boundary; an array or kvlist is measured by its JSON text and replaced by that text cut the same way. The cut is made before the mapping, so a messages value that was cut is stored as text. Each cut is listed in <code>attributes.otel.truncated</code> with its key (prefixed <code>resource.</code>, <code>scope.</code>, <code>events[&amp;lt;i&amp;gt;].</code>, or <code>links[&amp;lt;i&amp;gt;].</code> when it is not a span attribute) and its size before the cut. The 32 MiB request limit bounds a span's total size.</p>
+<h3 id="example">Example</h3>
+<p>A chat span from the Python SDK with the GenAI conventions, in OTLP/JSON:</p>
+<pre><code class="language-json">{"resourceSpans": [{
+  "resource": {"attributes": [
+    {"key": "service.name", "value": {"stringValue": "support-agent"}},
+    {"key": "tracelake.tenant", "value": {"stringValue": "acme"}},
+    {"key": "tracelake.namespace", "value": {"stringValue": "support"}}]},
+  "scopeSpans": [{"scope": {"name": "support-agent", "version": "0.3.0"}, "spans": [{
+    "traceId": "5b8efff798038103d269b633813fc60c",
+    "spanId": "eee19b7ec3c1b174",
+    "parentSpanId": "eee19b7ec3c1b173",
+    "name": "chat gpt-4o",
+    "kind": 3,
+    "startTimeUnixNano": "1795608000100000000",
+    "endTimeUnixNano": "1795608001600000000",
+    "attributes": [
+      {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+      {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-4o"}},
+      {"key": "gen_ai.provider.name", "value": {"stringValue": "openai"}},
+      {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "120"}},
+      {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "30"}},
+      {"key": "gen_ai.input.messages", "value": {"stringValue":
+        "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Where is my order?\"}]}]"}},
+      {"key": "gen_ai.response.id", "value": {"stringValue": "chatcmpl-1"}},
+      {"key": "tracelake.cost_usd", "value": {"doubleValue": 0.0021}},
+      {"key": "tracelake.score.relevance", "value": {"doubleValue": 0.8}},
+      {"key": "tracelake.tags", "value": {"stringValue": "prod,vip"}}],
+    "status": {}}]}]}]}</code></pre>
+<p>is stored as:</p>
+<pre><code class="language-json">{
+  "tenant_id": "acme",
+  "namespace": "support",
+  "trace_id": "5b8efff798038103d269b633813fc60c",
+  "span_id": "eee19b7ec3c1b174",
+  "parent_span_id": "eee19b7ec3c1b173",
+  "span_type": "llm",
+  "name": "chat gpt-4o",
+  "start_time": "2026-11-25T12:00:00.100Z",
+  "end_time": "2026-11-25T12:00:01.600Z",
+  "status": "ok",
+  "attributes": {
+    "gen_ai": {"operation": {"name": "chat"}, "response": {"id": "chatcmpl-1"}},
+    "resource": {
+      "service": {"name": "support-agent"},
+      "tracelake": {"tenant": "acme", "namespace": "support"}
+    },
+    "otel": {"span_kind": "client", "scope": {"name": "support-agent", "version": "0.3.0"}}
+  },
+  "input": [{"role": "user", "parts": [{"type": "text", "content": "Where is my order?"}]}],
+  "output": null,
+  "tokens": {"prompt": 120, "completion": 30, "total": 150},
+  "cost_usd": 0.0021,
+  "model": "gpt-4o",
+  "provider": "openai",
+  "error": null,
+  "tags": ["prod", "vip"],
+  "scores": [{"name": "relevance", "value": 0.8}]
+}</code></pre>
+<h2 id="invalid-spans-and-partial-success">Invalid spans and partial success</h2>
+<p>A span is rejected, and the rest of the request stored, when:</p>
+<ul><li><code>trace_id</code> is not 16 bytes or is all zero; <code>span_id</code> is not 8 bytes or is all zero; <code>parent_span_id</code> is neither empty, all zero, nor 8 bytes;</li><li>its start or end time is 0, its end is before its start, or a time is after 2262-04-11 (TraceLake stores times as signed 64-bit nanoseconds);</li><li>its resource gives no tenant or namespace, or one TraceLake cannot use as an identifier.</li></ul>
+<p><code>partial_success.rejected_spans</code> is the number of rejected spans and <code>partial_success.error_message</code> names the first 20:</p>
+<pre><code>3 of 100 spans rejected: 0101010101010101/5a0000000000000a: trace_id must be 16 bytes, got 8; 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b04/5a00000000000032: end time is before start time; 4b4b4b4b4b4b4b4b4b4b4b4b4b4b4b04/0000000000000000: span_id is all zero</code></pre>
+<p>Each entry is <code>&amp;lt;trace id&amp;gt;/&amp;lt;span id&amp;gt;: &amp;lt;reason&amp;gt;</code> with the ids in hex as they arrived, whatever their length; more than 20 end with <code>; and &amp;lt;n&amp;gt; more</code>.</p>
+<h2 id="exporting-again">Exporting again</h2>
+<p>Exporting a batch again has no effect. A span whose tenant, namespace, trace id, and span id match a stored span, and whose mapped content is identical to it, is not written: reads, search, <code>/v1/namespaces</code> <code>span_count</code>, and <code>last_write_time</code> stay as they were, whether the stored copy is still hot or already compacted. The check reads the batch's traces once per request (one manifest read, and one bloom filter read per segment, per namespace). A span with the same ids and different content is written, as <code>POST /v1/spans</code> would, and reads return the newer copy; it moves <code>last_write_time</code>.</p>
+<p>The check never costs an export its spans. If the stored copies cannot be read from the segment store (a segment file is damaged or missing, or compaction kept replacing the files the read was following), the server logs that and writes the whole batch, as <code>POST /v1/spans</code> would: reads still return each span once, and a span that was already compacted is counted in both places until its older segment is rewritten. Only a failure of the hot store, which could not take the write either, fails the export.</p>
+<p>The span count stays exact while the spans are hot: a span that replaces a hot copy under the same key (same ids and start time) is not counted again, unlike <code>POST /v1/spans</code>, and this holds for two requests writing the same new span at the same moment. Two cases follow the rules of <code>POST /v1/spans</code> described under "List namespaces" in <a href="api.html">the API reference</a>: a changed span whose first copy is already compacted is counted in both places until the older segment is rewritten, and a changed span with a different start time is a new key, so both copies are stored and counted (reads return one of them per span id).</p>
+<h2 id="rate-limits-and-availability">Rate limits and availability</h2>
+<p><code>TRACELAKE_OTLP_SPANS_PER_SECOND</code> limits how many spans each tenant may export per second (0 or unset: no limit), with a bucket of <code>TRACELAKE_OTLP_BURST_SPANS</code> spans (0 or unset: one second's worth). The valid spans of a request count, whether or not they turn out to be repeats. A request over the limit gets 429 with <code>Retry-After</code> in whole seconds (at least 1) and stores nothing; the next request is admitted once the bucket holds its spans again. A request larger than the bucket is admitted when the bucket is full and leaves it in debt, so the long-run rate holds for any batch size. The limit is per server process. <code>TRACELAKE_TENANT_RATE</code> does not apply to this endpoint.</p>
+<p>While the server cannot write, because it runs with <code>TRACELAKE_READ_ONLY</code> or its hot store is still loading after a start, requests get 503 with <code>Retry-After: 5</code>.</p>
+<h2 id="trees">Trees</h2>
+<p>Spans can arrive in any order: children before their parents, in separate requests, or starting before their parents. A span is stored under its own trace id, span id, and start time, and nothing is derived from a parent at write time, so a trace fetch returns every span with its <code>parent_span_id</code> and the viewer builds the tree when it reads. A search row's <code>root</code> is the span without a parent, and the trace's <code>start_time</code> is its earliest span's. Both hold whether the spans are hot, compacted, or split between the two.</p>
+<h2 id="throughput">Throughput</h2>
+<p>Measured on a shared 4-core desktop with a release build, the local store under <code>/tmp</code>, background compaction off (<code>TRACELAKE_COMPACT_INTERVAL_MS=0</code>), and the client on the same machine. Each request carried 1,000 spans as protobuf: 100 traces of 10 spans (an <code>invoke_agent</code> root, three chat spans with about 400 bytes of input and output messages each, three tool spans, and three embedding spans), 380 KB per request, 11.7 KB gzipped (synthetic spans compress far better than real ones). The hot store grew from empty to 240,000 spans over the runs.</p>
+<table><thead><tr><th>Clients</th><th>Body</th><th>Spans per second</th><th>Runs</th></tr></thead><tbody><tr><td>1</td><td>protobuf</td><td>8,900 to 9,900</td><td>6</td></tr><tr><td>1</td><td>protobuf, gzip</td><td>9,500</td><td>2</td></tr><tr><td>4</td><td>protobuf</td><td>18,600 to 26,900</td><td>8</td></tr><tr><td>4</td><td>protobuf, gzip</td><td>18,300 to 24,400</td><td>3</td></tr><tr><td>1</td><td>protobuf, the same batches again (nothing written)</td><td>16,900 to 17,100</td><td>2</td></tr><tr><td>1</td><td>the same 1,000 spans as <code>POST /v1/spans</code> JSON (869 KB), for comparison</td><td>9,800</td><td>1</td></tr></tbody></table>
+<p>The desktop was shared with other work, so runs of the same load differed by up to a third with four clients.</p>
+<p>A request of 1,000 spans takes about 100 ms with one client: about 60 ms to decode, map, and compare the spans with the stored copies, and the rest to write them.</p>
+<h2 id="settings">Settings</h2>
+<table><thead><tr><th>Variable</th><th>Default</th><th>Purpose</th></tr></thead><tbody><tr><td><code>TRACELAKE_OTLP_TENANT</code></td><td>unset</td><td>Tenant for resources that name none</td></tr><tr><td><code>TRACELAKE_OTLP_NAMESPACE</code></td><td>unset</td><td>Namespace for resources that name none</td></tr><tr><td><code>TRACELAKE_OTLP_SPANS_PER_SECOND</code></td><td><code>0</code></td><td>Spans per second per tenant; <code>0</code> is unlimited</td></tr><tr><td><code>TRACELAKE_OTLP_BURST_SPANS</code></td><td><code>0</code></td><td>Bucket size in spans; <code>0</code> is one second's worth</td></tr></tbody></table>
+<p>Only the HTTP transport is served; there is no gRPC endpoint. Metrics and logs are not accepted.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

@@ -7,6 +7,8 @@ members = [
     "tracelake-query",
     "tracelake-server",
     "tracelake-bench",
+    "tracelake-gen",
+    "tracelake-chaos",
     "examples/schema-tour",
 ]
 

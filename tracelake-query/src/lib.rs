@@ -8,6 +8,7 @@ pub mod path_index;
 pub mod record_query;
 pub mod search;
 pub mod trace_fetch;
+pub mod trace_search;
 
 pub use aggregate::{AggregateMetric, AggregateRequest, AggregateResult, DEFAULT_AGGREGATE_LIMIT};
 pub use merge::merge_spans;

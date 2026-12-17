@@ -132,6 +132,81 @@ impl TenantLimiter {
     }
 }
 
+/// Per-tenant token buckets of spans, for OTLP writes. A bucket holds up to
+/// `burst` spans and refills at `spans_per_second`. A request is admitted
+/// when its tenant's bucket holds its spans, or is full when the request is
+/// larger than the burst; its spans are then taken, which can leave the
+/// bucket in debt, so the long-run rate holds for any request size.
+pub struct SpanRateLimiter {
+    spans_per_second: f64,
+    burst: f64,
+    buckets: Mutex<HashMap<String, RateBucket>>,
+}
+
+impl SpanRateLimiter {
+    /// A limiter of `spans_per_second` per tenant, 0 for no limit, with a
+    /// bucket of `burst` spans, 0 for one second's worth.
+    pub fn new(spans_per_second: u32, burst: u32) -> Self {
+        let burst = if burst == 0 { spans_per_second } else { burst };
+        Self {
+            spans_per_second: f64::from(spans_per_second),
+            burst: f64::from(burst),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Takes each tenant's spans, for all the tenants or for none. When one
+    /// is over its rate, returns how long until it would be admitted.
+    pub fn take(&self, spans_by_tenant: &[(&str, usize)]) -> Result<(), Duration> {
+        self.take_at(spans_by_tenant, Instant::now())
+    }
+
+    fn take_at(&self, spans_by_tenant: &[(&str, usize)], now: Instant) -> Result<(), Duration> {
+        if self.spans_per_second <= 0.0 {
+            return Ok(());
+        }
+        let mut buckets = match self.buckets.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut wait_seconds: f64 = 0.0;
+        for (tenant, spans) in spans_by_tenant {
+            let bucket = self.refilled(&mut buckets, tenant, now);
+            let needed = (*spans as f64).min(self.burst);
+            if bucket.tokens < needed {
+                wait_seconds = wait_seconds.max((needed - bucket.tokens) / self.spans_per_second);
+            }
+        }
+        if wait_seconds > 0.0 {
+            return Err(Duration::from_secs_f64(wait_seconds));
+        }
+        for (tenant, spans) in spans_by_tenant {
+            if let Some(bucket) = buckets.get_mut(*tenant) {
+                bucket.tokens -= *spans as f64;
+            }
+        }
+        Ok(())
+    }
+
+    /// A tenant's bucket, refilled up to the burst for the time since its
+    /// last use. A new bucket starts full.
+    fn refilled<'a>(
+        &self,
+        buckets: &'a mut HashMap<String, RateBucket>,
+        tenant: &str,
+        now: Instant,
+    ) -> &'a mut RateBucket {
+        let bucket = buckets.entry(tenant.to_string()).or_insert(RateBucket {
+            tokens: self.burst,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * self.spans_per_second).min(self.burst);
+        bucket.last = now;
+        bucket
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,6 +300,63 @@ mod tests {
         let result = limiter.run("tenant-a", async { 1 }).await;
 
         assert_eq!(result, Err(LimitError::Busy));
+    }
+
+    #[test]
+    fn a_span_rate_of_zero_admits_everything() {
+        let limiter = SpanRateLimiter::new(0, 0);
+
+        assert_eq!(limiter.take(&[("tenant-a", 1_000_000)]), Ok(()));
+    }
+
+    #[test]
+    fn the_span_bucket_admits_the_burst_then_waits_for_the_refill() {
+        let limiter = SpanRateLimiter::new(100, 200);
+        let start = Instant::now();
+
+        assert_eq!(limiter.take_at(&[("tenant-a", 150)], start), Ok(()));
+        let refused = limiter.take_at(&[("tenant-a", 100)], start);
+        assert_eq!(
+            refused,
+            Err(Duration::from_millis(500)),
+            "50 held, 100 needed"
+        );
+
+        let later = start + Duration::from_millis(500);
+        assert_eq!(limiter.take_at(&[("tenant-a", 100)], later), Ok(()));
+    }
+
+    #[test]
+    fn a_request_larger_than_the_burst_needs_a_full_bucket_and_leaves_a_debt() {
+        let limiter = SpanRateLimiter::new(100, 0);
+        let start = Instant::now();
+
+        assert_eq!(limiter.take_at(&[("tenant-a", 300)], start), Ok(()));
+        // 100 - 300 = -200 tokens: three seconds until the bucket is full again.
+        assert_eq!(
+            limiter.take_at(&[("tenant-a", 300)], start),
+            Err(Duration::from_secs(3))
+        );
+        let later = start + Duration::from_secs(3);
+        assert_eq!(limiter.take_at(&[("tenant-a", 300)], later), Ok(()));
+    }
+
+    #[test]
+    fn a_refused_request_takes_nothing_from_any_tenant() {
+        let limiter = SpanRateLimiter::new(10, 10);
+        let start = Instant::now();
+
+        assert_eq!(limiter.take_at(&[("tenant-b", 10)], start), Ok(()));
+        assert!(
+            limiter
+                .take_at(&[("tenant-a", 10), ("tenant-b", 1)], start)
+                .is_err()
+        );
+        assert_eq!(
+            limiter.take_at(&[("tenant-a", 10)], start),
+            Ok(()),
+            "a kept its spans"
+        );
     }
 
     #[test]

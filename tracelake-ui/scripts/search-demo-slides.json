@@ -1,0 +1,234 @@
+{
+  "facts": {
+    "corpus": "102,625 traces and 1.14 million spans: 13 compacted segments, plus 33,655 spans still in the hot store",
+    "model": "gpt-4o",
+    "tag": "support",
+    "from": "2026-11-01T02:00",
+    "to": "2026-11-01T03:00",
+    "rareModel": "extra-model-a",
+    "text1": "refund AND (policy OR invoice)",
+    "text2": "\"rate limit\" -timeout",
+    "path": "attributes.customer.tier",
+    "pathValue": "enterprise"
+  },
+  "slides": [
+    {
+      "kicker": "TraceLake",
+      "title": "Search, redesigned",
+      "lines": [
+        "A live walk through the Search page on 100,000 synthetic traces (1.14 million spans)",
+        "then what changed underneath, and the measurements"
+      ],
+      "ms": 5000
+    },
+    {
+      "kicker": "Under the hood",
+      "title": "What makes it fast",
+      "lines": [
+        "<b>Trace summaries</b> per segment: root span, counts, tokens, cost, models, tags, scores and 512-byte previews. A search never decodes a span payload.",
+        "<b>Manifest pruning</b>: each segment records its time range, models, statuses, span types and tags, so segments that cannot match are not opened.",
+        "<b>Keyset cursors</b>: a total order with trace id as tie-breaker. No repeats and no losses while data is written and compacted.",
+        "<b>Hot spans mirrored in memory</b>, with their search rows built at write time and their own text index.",
+        "<b>Compactor fixed</b>: late spans below the old watermark are compacted now, and memory no longer grows with every pass.",
+        "<b>Older stores upgrade themselves once</b>, in the background, on the first start."
+      ],
+      "ms": 15000
+    },
+    {
+      "kicker": "Measured",
+      "title": "Before and after",
+      "table": [
+        [
+          "Search on 10,000 traces",
+          "Before",
+          "After"
+        ],
+        [
+          "everything compacted",
+          "1.5 – 1.8 s",
+          "4 – 93 ms"
+        ],
+        [
+          "one hot trace added",
+          "2.6 – 3.0 s",
+          "3 – 7 ms"
+        ],
+        [
+          "everything still hot",
+          "7.6 – 8.6 s",
+          "19 – 61 ms"
+        ],
+        [
+          "memory after six 100k-span compactions",
+          "2,836 MB",
+          "803 MB"
+        ],
+        [
+          "restart until the server answers (90k hot spans)",
+          "26.5 s",
+          "0.3 – 1.2 s"
+        ],
+        [
+          "first search after a restart, data from the old version",
+          "13.6 s",
+          "0.36 s"
+        ]
+      ],
+      "ms": 11000
+    },
+    {
+      "kicker": "Checked",
+      "title": "100,000 traces against an oracle",
+      "table": [
+        [
+          "Check (tracelake-gen/scripts/search-check.py)",
+          "Result"
+        ],
+        [
+          "50 searches compared with spans.jsonl, every page and every field",
+          "50 / 50"
+        ],
+        [
+          "200 random searches: no segment pruned by mistake",
+          "200 / 200"
+        ],
+        [
+          "scroll 10,000 results while ingesting and compacting",
+          "0 repeats, 0 lost"
+        ],
+        [
+          "memory of the server during the checks",
+          "under 1.7 GB"
+        ],
+        [
+          "first page with hot spans (target: p95 under 300 ms)",
+          "p50 50 ms · p95 107 ms"
+        ],
+        [
+          "Rust tests · viewer unit tests · browser tests, all passing",
+          "580 · 124 · 197"
+        ]
+      ],
+      "foot": "Every number in this video was measured on this machine. The badge values are the live requests you saw.",
+      "ms": 11000
+    },
+    {
+      "kicker": "New in this round",
+      "title": "Sort by number of errors",
+      "lines": [
+        "API: <code>\"sort\": {\"by\": \"errors\", \"order\": \"desc\"}</code> on POST /v1/traces/search",
+        "Viewer: the Errors column is clickable, like Duration",
+        "Docs: docs/api.md · summary: ~/tracelake-setup/SEARCH.md"
+      ],
+      "ms": 6000
+    }
+  ],
+  "short": [
+    {
+      "kicker": "TraceLake",
+      "title": "Search, redesigned — in one minute",
+      "lines": [
+        "Live on 100,000 synthetic traces (1.14 million spans): 13 segments plus 33,655 hot spans"
+      ],
+      "ms": 3000
+    },
+    {
+      "kicker": "What changed, and what it measured",
+      "title": "Key points",
+      "table": [
+        [
+          "",
+          "Before",
+          "After"
+        ],
+        [
+          "search on 10,000 traces, everything compacted",
+          "1.5 – 1.8 s",
+          "4 – 93 ms"
+        ],
+        [
+          "search with hot (not yet compacted) spans",
+          "2.6 – 8.6 s",
+          "3 – 61 ms"
+        ],
+        [
+          "memory after six 100k-span compactions",
+          "2,836 MB",
+          "803 MB"
+        ],
+        [
+          "restart until the server answers (90k hot spans)",
+          "26.5 s",
+          "0.3 – 1.2 s"
+        ],
+        [
+          "100,000 traces: 50 + 200 oracle searches, 10,000-row scroll during writes",
+          "",
+          "all pass"
+        ],
+        [
+          "first page with hot spans: p50 / p95",
+          "",
+          "50 / 107 ms"
+        ],
+        [
+          "Rust · unit · browser tests",
+          "",
+          "580 · 124 · 197"
+        ]
+      ],
+      "foot": "Per-segment trace summaries (no payload decoding) · manifest pruning · keyset cursors · hot spans mirrored in memory · compactor fixed · old stores upgrade themselves · sort by errors (new)",
+      "ms": 11000
+    }
+  ],
+  "debug": [
+    {
+      "kicker": "TraceLake viewer",
+      "title": "Debug a trace, compare two runs",
+      "lines": [
+        "One minute: what is new on the trace page, and the comparison of two traces"
+      ],
+      "ms": 2200
+    },
+    {
+      "kicker": "Checked",
+      "title": "Validation",
+      "table": [
+        [
+          "",
+          "Result"
+        ],
+        [
+          "100 twin groups: the failing step is the first difference",
+          "100 / 100"
+        ],
+        [
+          "100 twin groups: the retry's extra call is the first difference",
+          "100 / 100"
+        ],
+        [
+          "the same on 23 more generated sets (independent reviewer)",
+          "2,300 / 2,300 each"
+        ],
+        [
+          "a 2,000-span trace: time until drawn and usable (median of 5)",
+          "0.52 s"
+        ],
+        [
+          "two 2,000-span traces compared: time until drawn",
+          "about 0.5 s"
+        ],
+        [
+          "spans without their parent are under “Parent not received”; a deleted trace is gone from search",
+          "tested"
+        ],
+        [
+          "unit tests · browser tests, all passing",
+          "236 · 260"
+        ]
+      ],
+      "foot": "Keys: j / k next and previous span · e next error · Shift+E previous · / find",
+      "ms": 10500
+    }
+  ]
+}

@@ -3,9 +3,10 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tracelake_compact::{CompactError, put_schema, read_schema};
+use tracelake_compact::{CompactError, put_schema_with, read_schema};
 use tracelake_core::{Record, TableSchema};
 use tracelake_ingest::{EvalLog, IngestError, eval_sample_schema, sample_records};
 use tracelake_query::{AggregateRequest, AggregateResult, QueryError, RecordQuery};
@@ -41,8 +42,52 @@ pub async fn put_table_schema(
     State(state): State<AppState>,
     Path((tenant_id, namespace, table)): Path<(String, String, String)>,
     Json(schema): Json<TableSchema>,
-) -> ApiResult<Value> {
-    validate_location(&tenant_id, &namespace, &table)?;
+) -> Response {
+    if let Err(refusal) = check_schema_change(&state, &tenant_id, &namespace, &table, &schema).await
+    {
+        return refusal.into_response();
+    }
+
+    let registered = put_schema_with(
+        &state.store,
+        &state.base_path,
+        &tenant_id,
+        &namespace,
+        &schema,
+        state.local_manifests(),
+    )
+    .await;
+    match registered {
+        Ok(registered) => (
+            StatusCode::OK,
+            Json(json!({ "table": table, "version": registered.version })),
+        )
+            .into_response(),
+        // A change of field types rewrites the table's segments and
+        // publishes its manifest, which another compactor's lock refuses.
+        Err(error @ CompactError::ManifestLocked { .. }) => {
+            crate::ingest_handler::compact_error_response(&error)
+        }
+        Err(CompactError::Evolution(ref evolution)) => evolution_error(evolution).into_response(),
+        Err(
+            error @ (CompactError::Schema(_)
+            | CompactError::Record(_)
+            | CompactError::RecordPack(_)),
+        ) => bad_request(error.to_string()).into_response(),
+        Err(other) => server_error(other.to_string()).into_response(),
+    }
+}
+
+/// Checks a schema before it is registered: it must name the table of the
+/// path, and when it changes field types, every hot record must convert.
+async fn check_schema_change(
+    state: &AppState,
+    tenant_id: &str,
+    namespace: &str,
+    table: &str,
+    schema: &TableSchema,
+) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    validate_location(tenant_id, namespace, table)?;
 
     if schema.table != table {
         return Err(bad_request(format!(
@@ -51,20 +96,14 @@ pub async fn put_table_schema(
         )));
     }
 
-    if let Some(existing) = read_schema(
-        &state.store,
-        &state.base_path,
-        &tenant_id,
-        &namespace,
-        &table,
-    )
-    .await
-    .map_err(|error| server_error(error.to_string()))?
-        && !existing.type_changes(&schema).is_empty()
+    if let Some(existing) = read_schema(&state.store, &state.base_path, tenant_id, namespace, table)
+        .await
+        .map_err(|error| server_error(error.to_string()))?
+        && !existing.type_changes(schema).is_empty()
     {
         for mut record in state
             .db
-            .get_table_records(&tenant_id, &namespace, &table)
+            .get_table_records(tenant_id, namespace, table)
             .await
             .map_err(ingest_error)?
         {
@@ -75,26 +114,7 @@ pub async fn put_table_schema(
         }
     }
 
-    let registered = put_schema(
-        &state.store,
-        &state.base_path,
-        &tenant_id,
-        &namespace,
-        &schema,
-    )
-    .await
-    .map_err(|error| match error {
-        CompactError::Evolution(ref evolution) => evolution_error(evolution),
-        CompactError::Schema(_) | CompactError::Record(_) | CompactError::RecordPack(_) => {
-            bad_request(error.to_string())
-        }
-        other => server_error(other.to_string()),
-    })?;
-
-    Ok((
-        StatusCode::OK,
-        Json(json!({ "table": table, "version": registered.version })),
-    ))
+    Ok(())
 }
 
 /// Reads the registered schema for one table.
@@ -272,12 +292,13 @@ pub async fn post_evals(
     .map_err(|error| server_error(error.to_string()))?
     {
         Some(registered) => registered,
-        None => put_schema(
+        None => put_schema_with(
             &state.store,
             &state.base_path,
             &body.tenant_id,
             &body.namespace,
             &eval_sample_schema(),
+            state.local_manifests(),
         )
         .await
         .map_err(|error| server_error(error.to_string()))?,
@@ -316,7 +337,7 @@ async fn load_schema(
 fn ingest_error(error: IngestError) -> (StatusCode, Json<ErrorBody>) {
     let status = match &error {
         IngestError::Key(_) | IngestError::Record(_) => StatusCode::BAD_REQUEST,
-        IngestError::ReadOnly => StatusCode::SERVICE_UNAVAILABLE,
+        IngestError::ReadOnly | IngestError::Starting => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
@@ -334,6 +355,7 @@ fn query_error(error: QueryError) -> (StatusCode, Json<ErrorBody>) {
         QueryError::InvalidQuery { .. } | QueryError::Record(_) | QueryError::Key(_) => {
             StatusCode::BAD_REQUEST
         }
+        QueryError::Overtaken { .. } => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
@@ -392,4 +414,16 @@ fn validate_location(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_compaction_kept_overtaking_answers_503_and_says_to_try_again() {
+        let (status, body) = query_error(QueryError::Overtaken { attempts: 5 });
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.0.error.contains("try again"), "{}", body.0.error);
+    }
 }

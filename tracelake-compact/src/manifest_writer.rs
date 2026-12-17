@@ -1,4 +1,5 @@
 use crate::compactor::CompactError;
+use crate::manifest_lock::{HeldDirectory, LocalManifests};
 use slatedb::object_store::{
     Error as ObjectStoreError, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path,
 };
@@ -7,7 +8,58 @@ use tracelake_core::SegmentManifest;
 
 /// Manifest file name inside a (tenant, namespace) directory or a table
 /// directory.
-const MANIFEST_FILE: &str = "manifest.json";
+pub(crate) const MANIFEST_FILE: &str = "manifest.json";
+
+/// The right to publish the manifest of one directory, taken before a
+/// compaction step writes anything there and kept until the step is done.
+///
+/// On a local filesystem it holds the directory through its lock file
+/// ([`LocalManifests`]). Other object stores reject a concurrent writer with
+/// a conditional PUT and need nothing held.
+pub(crate) struct ManifestHold {
+    /// Object store path of the held directory.
+    directory: String,
+    local: Option<HeldDirectory>,
+}
+
+impl ManifestHold {
+    /// Holds the manifest directory of one (tenant, namespace) or table.
+    /// Fails with [`CompactError::ManifestLocked`] when `local` is given and
+    /// another owner's lock on the directory has not run out.
+    pub(crate) async fn take(
+        local: Option<&LocalManifests>,
+        base_path: &str,
+        tenant_id: &str,
+        namespace: &str,
+        table: Option<&str>,
+    ) -> Result<Self, CompactError> {
+        crate::validate_location(tenant_id, namespace, table)?;
+        let directory = manifest_dir(base_path, tenant_id, namespace, table);
+        let local = match local {
+            Some(local) => Some(local.hold(local.directory(&directory)).await?),
+            None => None,
+        };
+        Ok(Self { directory, local })
+    }
+
+    /// The held directory, on a local filesystem.
+    pub(crate) fn local(&self) -> Option<&HeldDirectory> {
+        self.local.as_ref()
+    }
+
+    /// Where to write a segment file that a manifest published under this
+    /// hold will name as `path`. On a local filesystem that is a staged
+    /// name only this hold uses, and the publish gives the file its name
+    /// ([`HeldDirectory::staged_path`]); elsewhere it is `path` itself.
+    /// Every file a manifest is going to name must be written through
+    /// this: on a local filesystem the publish fails otherwise.
+    pub(crate) fn write_path(&self, path: &str) -> String {
+        match &self.local {
+            Some(held) => held.staged_path(path),
+            None => path.to_string(),
+        }
+    }
+}
 
 /// Reads the manifest for one (tenant, namespace), or `None` when nothing has
 /// been compacted there yet.
@@ -69,8 +121,47 @@ async fn read_manifest_state_at(
 /// generation is stale is rejected. Stores that implement conditional updates
 /// (S3, in-memory) reject a concurrent writer atomically. Local filesystems do
 /// not implement `PutMode::Update`, so the function falls back to a plain PUT
-/// there and concurrent local writers remain unsupported.
+/// there, which does not protect against a concurrent writer: a compactor on
+/// a local filesystem publishes through [`LocalManifests`] instead (see
+/// [`crate::Compactor::with_local_manifests`]).
 pub async fn publish_manifest(
+    store: &Arc<dyn ObjectStore>,
+    base_path: &str,
+    manifest: &SegmentManifest,
+) -> Result<(), CompactError> {
+    put_manifest(store, base_path, manifest).await?;
+    crate::failpoint::hit(crate::failpoint::AFTER_MANIFEST_PUBLISH);
+    Ok(())
+}
+
+/// Publishes a manifest whose directory the caller holds: through the lock
+/// file, a temporary file and a rename on a local filesystem, and with a
+/// conditional PUT elsewhere. Either way a stale generation is rejected.
+pub(crate) async fn publish_held(
+    store: &Arc<dyn ObjectStore>,
+    base_path: &str,
+    manifest: &SegmentManifest,
+    hold: &ManifestHold,
+) -> Result<(), CompactError> {
+    debug_assert_eq!(
+        hold.directory,
+        manifest_dir(
+            base_path,
+            &manifest.tenant_id,
+            &manifest.namespace,
+            manifest.table.as_deref()
+        ),
+        "a manifest is published under the hold of its own directory"
+    );
+    match hold.local() {
+        Some(held) => held.publish(manifest).await?,
+        None => put_manifest(store, base_path, manifest).await?,
+    }
+    crate::failpoint::hit(crate::failpoint::AFTER_MANIFEST_PUBLISH);
+    Ok(())
+}
+
+async fn put_manifest(
     store: &Arc<dyn ObjectStore>,
     base_path: &str,
     manifest: &SegmentManifest,
@@ -88,7 +179,7 @@ pub async fn publish_manifest(
     );
     let current = read_manifest_state_at(store, &path).await?;
 
-    let (next, mode) = match current {
+    let (mut next, mode) = match current {
         Some((current, version)) => {
             if manifest.generation != current.generation {
                 return Err(CompactError::ManifestConflict {
@@ -113,6 +204,9 @@ pub async fn publish_manifest(
         }
     };
 
+    // A segment number this generation names is never given to another
+    // segment, even after a later generation drops the segment.
+    next.record_segment_numbers();
     let bytes = serde_json::to_vec(&next)?;
     let fallback = bytes.clone();
     let options = PutOptions {
@@ -141,11 +235,16 @@ pub async fn publish_manifest(
 }
 
 fn manifest_path(base_path: &str, tenant_id: &str, namespace: &str, table: Option<&str>) -> String {
+    let directory = manifest_dir(base_path, tenant_id, namespace, table);
+    format!("{directory}/{MANIFEST_FILE}")
+}
+
+/// Object store path of the directory that holds a manifest and the segment
+/// files it names.
+fn manifest_dir(base_path: &str, tenant_id: &str, namespace: &str, table: Option<&str>) -> String {
     match table {
-        Some(table) => {
-            format!("{base_path}/{tenant_id}/{namespace}/tables/{table}/{MANIFEST_FILE}")
-        }
-        None => format!("{base_path}/{tenant_id}/{namespace}/{MANIFEST_FILE}"),
+        Some(table) => format!("{base_path}/{tenant_id}/{namespace}/tables/{table}"),
+        None => format!("{base_path}/{tenant_id}/{namespace}"),
     }
 }
 

@@ -89,6 +89,20 @@ fn json_value() -> impl Strategy<Value = Value> {
     .boxed()
 }
 
+/// A leaf wrapped in a chain of up to 40 arrays and objects, mixed: deeper
+/// than any path may be.
+fn deep_value() -> impl Strategy<Value = Value> {
+    prop::collection::vec(any::<bool>(), 1..=40).prop_map(|wrappers| {
+        wrappers.into_iter().fold(json!(1), |inner, as_array| {
+            if as_array {
+                json!([inner])
+            } else {
+                json!({ "a": inner })
+            }
+        })
+    })
+}
+
 fn extracted_paths() -> impl Strategy<Value = ExtractedPaths> {
     json_value().prop_map(|value| {
         extract_paths("attributes", &value, &ExtractLimits::default())
@@ -133,6 +147,15 @@ proptest! {
             prop_assert!(path == "attributes"
                 || path.starts_with("attributes.")
                 || path.starts_with("attributes["));
+            prop_assert!(Path::parse(path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn deep_values_truncate_instead_of_failing(value in deep_value()) {
+        let extracted = extract_paths("attributes", &value, &ExtractLimits::default());
+        prop_assert!(extracted.is_ok(), "{:?}", extracted);
+        for path in extracted.unwrap_or_default().paths.keys() {
             prop_assert!(Path::parse(path).is_ok(), "{path}");
         }
     }

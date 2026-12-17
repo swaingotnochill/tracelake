@@ -65,7 +65,43 @@ pub enum QueryError {
 
     #[error("aggregation failed: {reason}")]
     Aggregate { reason: String },
+
+    #[error("trace summary failed: {0}")]
+    Summary(#[from] tracelake_core::TraceSummaryError),
+
+    #[error("stored span cannot be decoded: {0}")]
+    SpanDecode(serde_json::Error),
+
+    #[error(
+        "compaction replaced segment files {attempts} times while this read followed them; try again"
+    )]
+    Overtaken { attempts: usize },
 }
+
+impl QueryError {
+    /// Whether the error is an object-store read of a file that does not
+    /// exist, which is what a reader sees when compaction replaces a segment
+    /// between the manifest read and the file read.
+    pub fn is_missing_object(&self) -> bool {
+        self.missing_object().is_some()
+    }
+
+    /// The path of the object that does not exist, for an error that
+    /// [`Self::is_missing_object`].
+    fn missing_object(&self) -> Option<&str> {
+        use slatedb::object_store::Error as StoreError;
+        match self {
+            QueryError::ObjectStore(StoreError::NotFound { path, .. })
+            | QueryError::Segment(tracelake_compact::CompactError::ObjectStore(
+                StoreError::NotFound { path, .. },
+            )) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+/// Most attempts of one read that compaction keeps overtaking.
+const MAX_READ_ATTEMPTS: usize = 5;
 
 /// How many namespaces may keep a hot text index. Beyond this the cache is
 /// cleared, which bounds memory when a process serves many namespaces.
@@ -126,6 +162,7 @@ pub struct TraceLakeReader {
     pub(crate) packs: TracePackWriter,
     pub(crate) base_path: String,
     pub(crate) hot_text: Arc<HotTextCache>,
+    pub(crate) search: Arc<crate::trace_search::cache::SearchCaches>,
 }
 
 impl TraceLakeReader {
@@ -138,6 +175,7 @@ impl TraceLakeReader {
             store,
             base_path: base_path.into(),
             hot_text: Arc::new(HotTextCache::default()),
+            search: Arc::new(crate::trace_search::cache::SearchCaches::default()),
         }
     }
 
@@ -152,6 +190,170 @@ impl TraceLakeReader {
     /// no writes between leaves it unchanged.
     pub fn hot_text_index_builds(&self) -> u64 {
         self.hot_text.builds.load(Ordering::Relaxed)
+    }
+
+    /// Runs a read that merges the hot store with segments, so that a
+    /// compaction pass running beside it cannot make it miss a span, show a
+    /// deleted trace or record, or fail.
+    ///
+    /// The read comes in two parts. `take` reads the hot store (spans or
+    /// records, and tombstones) and then the manifest, in that order, and
+    /// nothing else. `read` gets what `take` returned and reads the segment
+    /// files the manifest names.
+    ///
+    /// Why the hot store first: a pass publishes a segment before it deletes
+    /// the hot spans that went into it, so a read that finds a hot span gone
+    /// finds its segment in the manifest it reads next; with the manifest
+    /// read first, the span could be in neither. Where both hold it, the
+    /// merge keeps one copy, the hot one. A pass likewise publishes a
+    /// tombstone in the manifest before it deletes the hot tombstone, and
+    /// drops it from the manifest only in the publish that removes the
+    /// trace from every segment.
+    ///
+    /// Two things can still overtake a read:
+    ///
+    /// - Compaction takes keys out of the hot store between the two reads
+    ///   of `take` ([`TraceLakeDb::compaction_epoch`] moves). The order
+    ///   above covers what one pass does. It does not cover a delete
+    ///   followed by a whole pass in that gap: the hot spans would be from
+    ///   before the delete and the segments from after it, with the trace's
+    ///   compacted spans gone. So `take` runs again until the epoch stood
+    ///   still around it. What it returns then is a pair no compaction
+    ///   delete separates, and segment files never change, so nothing that
+    ///   happens later can make the answer inconsistent.
+    /// - A segment file the manifest names is gone when `read` asks for it.
+    ///   A rewrite (after deletes or retention, or a table migration)
+    ///   publishes a manifest that names replacement segments and then
+    ///   deletes the files it replaced. The whole read starts over and
+    ///   follows the newer manifest; a segment number is never used twice,
+    ///   so it cannot meet the missing file again. When the same file is
+    ///   missing twice in a row, the manifest read a moment ago names a file
+    ///   that does not exist, which no retry repairs: the read fails with
+    ///   that error.
+    ///
+    /// Both retries stop after [`MAX_READ_ATTEMPTS`]: `take`'s last pair
+    /// stands, which the read order keeps right against a pass, and a read
+    /// that found another file gone at every attempt fails with
+    /// [`QueryError::Overtaken`], which tells the caller that the same
+    /// request can succeed a moment later.
+    pub(crate) async fn read_beside_compaction<Taken, T, Take, Read>(
+        &self,
+        mut take: impl FnMut() -> Take,
+        mut read: impl FnMut(Taken) -> Read,
+    ) -> Result<T, QueryError>
+    where
+        Take: Future<Output = Result<Taken, QueryError>>,
+        Read: Future<Output = Result<T, QueryError>>,
+    {
+        let mut missing: Option<String> = None;
+        for _ in 0..MAX_READ_ATTEMPTS {
+            let taken = self.take_unseparated(&mut take).await?;
+            match read(taken).await {
+                Err(error) if error.is_missing_object() => {
+                    let path = error.missing_object().map(str::to_string);
+                    if path == missing {
+                        return Err(error);
+                    }
+                    missing = path;
+                }
+                other => return other,
+            }
+        }
+        Err(QueryError::Overtaken {
+            attempts: MAX_READ_ATTEMPTS,
+        })
+    }
+
+    /// Runs `take` until compaction took nothing out of the hot store while
+    /// it ran, at most [`MAX_READ_ATTEMPTS`] times.
+    async fn take_unseparated<Taken, Take>(
+        &self,
+        take: &mut impl FnMut() -> Take,
+    ) -> Result<Taken, QueryError>
+    where
+        Take: Future<Output = Result<Taken, QueryError>>,
+    {
+        for _ in 1..MAX_READ_ATTEMPTS {
+            let epoch = self.db.compaction_epoch();
+            let taken = take().await?;
+            if self.db.compaction_epoch() == epoch {
+                return Ok(taken);
+            }
+        }
+        take().await
+    }
+
+    /// The hot store's part of some traces of one namespace: each trace's
+    /// hot spans, and the ids of the traces deleted in the hot store.
+    ///
+    /// A writer takes both from one snapshot of its hot mirror, so they
+    /// belong to one moment. A read-only handle has no mirror, and a
+    /// snapshot there scans the whole namespace; it scans the traces, then
+    /// the tombstones. A delete removes a trace's hot spans and writes its
+    /// tombstone in one write, so in this order a delete that lands between
+    /// the two scans hides the trace instead of leaving its compacted part.
+    async fn hot_traces<'a>(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        trace_ids: &[&'a str],
+    ) -> Result<(HashMap<&'a str, Vec<Span>>, HashSet<String>), QueryError> {
+        let mut spans = HashMap::new();
+        if self.db.is_read_only() {
+            for trace_id in trace_ids {
+                let hot = self
+                    .db
+                    .get_trace_spans(tenant_id, namespace, trace_id)
+                    .await?;
+                spans.insert(*trace_id, hot);
+            }
+            let tombstones = self.db.scan_trace_tombstones(tenant_id, namespace).await?;
+            return Ok((spans, hot_tombstone_ids(tombstones)));
+        }
+        let hot = self.db.hot_namespace(tenant_id, namespace).await?;
+        for trace_id in trace_ids {
+            if let Some(trace) = hot.trace(trace_id) {
+                spans.insert(*trace_id, trace.spans()?);
+            }
+        }
+        let deleted = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        Ok((spans, deleted))
+    }
+
+    /// The ids of the traces deleted in the hot store of one namespace.
+    pub(crate) async fn hot_tombstones(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+    ) -> Result<HashSet<String>, QueryError> {
+        if self.db.is_read_only() {
+            let tombstones = self.db.scan_trace_tombstones(tenant_id, namespace).await?;
+            return Ok(hot_tombstone_ids(tombstones));
+        }
+        let hot = self.db.hot_namespace(tenant_id, namespace).await?;
+        Ok(hot.tombstones.iter().map(|t| t.id.clone()).collect())
+    }
+
+    /// Every hot span of one namespace, in key order, and the ids of the
+    /// traces deleted in the hot store; from one moment on a writer, spans
+    /// before tombstones on a read-only handle, as [`Self::hot_traces`].
+    pub(crate) async fn hot_spans(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+    ) -> Result<(Vec<Span>, HashSet<String>), QueryError> {
+        if self.db.is_read_only() {
+            let spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
+            let tombstones = self.db.scan_trace_tombstones(tenant_id, namespace).await?;
+            return Ok((spans, hot_tombstone_ids(tombstones)));
+        }
+        let hot = self.db.hot_namespace(tenant_id, namespace).await?;
+        let mut spans = Vec::with_capacity(hot.span_count());
+        for trace in &hot.traces {
+            spans.extend(trace.spans()?);
+        }
+        let deleted = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        Ok((spans, deleted))
     }
 
     /// Fetches one full trace by id.
@@ -169,38 +371,10 @@ impl TraceLakeReader {
         namespace: &str,
         trace_id: &str,
     ) -> Result<Option<Trace>, QueryError> {
-        trace_prefix(tenant_id, namespace, trace_id)?;
-
-        let manifest = read_manifest(&self.store, &self.base_path, tenant_id, namespace).await?;
-        let deleted = tombstone_ids(
-            manifest.as_ref(),
-            self.db.scan_trace_tombstones(tenant_id, namespace).await?,
-        );
-        if deleted.contains(trace_id) {
-            return Ok(None);
-        }
-
-        let mut layers: Vec<Vec<Span>> = Vec::new();
-        if let Some(manifest) = manifest {
-            for entry in &manifest.segments {
-                if let Some(spans) = self.read_segment_trace(entry, trace_id).await? {
-                    layers.push(spans);
-                }
-            }
-        }
-
-        layers.push(
-            self.db
-                .get_trace_spans(tenant_id, namespace, trace_id)
-                .await?,
-        );
-
-        let spans = merge_spans(&layers);
-        if spans.is_empty() {
-            return Ok(None);
-        }
-
-        Ok(Some(Trace {
+        let mut traces = self
+            .get_traces_of(tenant_id, namespace, &[trace_id])
+            .await?;
+        Ok(traces.remove(trace_id).map(|spans| Trace {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
             trace_id: trace_id.to_string(),
@@ -217,20 +391,115 @@ impl TraceLakeReader {
         entry: &SegmentEntry,
         trace_id: &str,
     ) -> Result<Option<Vec<Span>>, QueryError> {
-        if let Some(bloom_file) = segment_file(entry, SegmentFileKind::Bloom) {
-            let bytes = self
-                .store
-                .get(&Path::from(bloom_file.path.as_str()))
-                .await?
-                .bytes()
-                .await?;
-            let bloom = BloomFilter::decode(&bytes)?;
+        if let Some(bloom) = self.read_bloom(entry).await?
+            && !bloom.contains(trace_id.as_bytes())
+        {
+            return Ok(None);
+        }
+        self.read_pack_trace(entry, trace_id).await
+    }
 
-            if !bloom.contains(trace_id.as_bytes()) {
-                return Ok(None);
+    /// Fetches several traces of one namespace, as [`Self::get_trace`] does
+    /// one at a time, reading the manifest, the tombstones, and each
+    /// segment's bloom filter once. A trace without spans is not in the map.
+    pub async fn get_traces(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        trace_ids: &[String],
+    ) -> Result<HashMap<String, Vec<Span>>, QueryError> {
+        let trace_ids: Vec<&str> = trace_ids.iter().map(String::as_str).collect();
+        self.get_traces_of(tenant_id, namespace, &trace_ids).await
+    }
+
+    async fn get_traces_of(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        trace_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<Span>>, QueryError> {
+        for trace_id in trace_ids {
+            trace_prefix(tenant_id, namespace, trace_id)?;
+        }
+        self.read_beside_compaction(
+            || async move {
+                let hot = self.hot_traces(tenant_id, namespace, trace_ids).await?;
+                let manifest =
+                    read_manifest(&self.store, &self.base_path, tenant_id, namespace).await?;
+                Ok((hot, manifest))
+            },
+            |((hot, hot_deleted), manifest)| async move {
+                let deleted = deleted_ids(hot_deleted, manifest.as_ref());
+                self.merge_traces(trace_ids, hot, &deleted, manifest.as_ref())
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Merges the hot spans of the wanted traces with their spans in the
+    /// manifest's segments, leaving out deleted traces.
+    async fn merge_traces(
+        &self,
+        trace_ids: &[&str],
+        mut hot: HashMap<&str, Vec<Span>>,
+        deleted: &HashSet<String>,
+        manifest: Option<&SegmentManifest>,
+    ) -> Result<HashMap<String, Vec<Span>>, QueryError> {
+        let wanted: Vec<&str> = trace_ids
+            .iter()
+            .copied()
+            .filter(|trace_id| !deleted.contains(*trace_id))
+            .collect();
+
+        let mut layers: HashMap<&str, Vec<Vec<Span>>> = HashMap::new();
+        for entry in manifest.iter().flat_map(|manifest| &manifest.segments) {
+            let bloom = self.read_bloom(entry).await?;
+            for trace_id in &wanted {
+                if bloom
+                    .as_ref()
+                    .is_some_and(|bloom| !bloom.contains(trace_id.as_bytes()))
+                {
+                    continue;
+                }
+                if let Some(spans) = self.read_pack_trace(entry, trace_id).await? {
+                    layers.entry(trace_id).or_default().push(spans);
+                }
             }
         }
 
+        let mut traces = HashMap::new();
+        for trace_id in wanted {
+            let mut trace_layers = layers.remove(trace_id).unwrap_or_default();
+            trace_layers.push(hot.remove(trace_id).unwrap_or_default());
+            let spans = merge_spans(&trace_layers);
+            if !spans.is_empty() {
+                traces.insert(trace_id.to_string(), spans);
+            }
+        }
+        Ok(traces)
+    }
+
+    /// A segment's bloom filter, or `None` for a segment without one.
+    async fn read_bloom(&self, entry: &SegmentEntry) -> Result<Option<BloomFilter>, QueryError> {
+        let Some(bloom_file) = segment_file(entry, SegmentFileKind::Bloom) else {
+            return Ok(None);
+        };
+        let bytes = self
+            .store
+            .get(&Path::from(bloom_file.path.as_str()))
+            .await?
+            .bytes()
+            .await?;
+        Ok(Some(BloomFilter::decode(&bytes)?))
+    }
+
+    /// Reads one trace from a segment's trace pack.
+    async fn read_pack_trace(
+        &self,
+        entry: &SegmentEntry,
+        trace_id: &str,
+    ) -> Result<Option<Vec<Span>>, QueryError> {
         let pack_file = segment_file(entry, SegmentFileKind::TracePack).ok_or(
             QueryError::MissingSegmentFile {
                 segment_id: entry.segment_id.clone(),
@@ -245,23 +514,25 @@ impl TraceLakeReader {
     }
 }
 
-/// Union of segment tombstones and hot tombstones, by id.
-pub(crate) fn tombstone_ids(
+/// The ids deleted in the hot store together with the ids the manifest
+/// lists as deleted.
+pub(crate) fn deleted_ids(
+    hot: HashSet<String>,
     manifest: Option<&SegmentManifest>,
-    hot: Vec<(Vec<u8>, Tombstone)>,
 ) -> HashSet<String> {
-    let mut ids: HashSet<String> = manifest
-        .map(|manifest| {
-            manifest
-                .deleted
-                .iter()
-                .map(|tombstone| tombstone.id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    ids.extend(hot.into_iter().map(|(_, tombstone)| tombstone.id));
+    let mut ids = hot;
+    ids.extend(
+        manifest
+            .iter()
+            .flat_map(|manifest| &manifest.deleted)
+            .map(|tombstone| tombstone.id.clone()),
+    );
     ids
+}
+
+/// The ids of hot tombstones scanned with their storage keys.
+pub(crate) fn hot_tombstone_ids(hot: Vec<(Vec<u8>, Tombstone)>) -> HashSet<String> {
+    hot.into_iter().map(|(_, tombstone)| tombstone.id).collect()
 }
 
 /// Finds one file of a kind in a segment entry.
@@ -322,6 +593,205 @@ mod tests {
             .compact(&db)
             .await
             .expect("compaction should succeed");
+    }
+
+    #[test]
+    fn a_missing_object_is_recognised() {
+        let missing = || slatedb::object_store::Error::NotFound {
+            path: "segment-000001.bloom".to_string(),
+            source: "gone".into(),
+        };
+        assert!(QueryError::ObjectStore(missing()).is_missing_object());
+        assert!(
+            QueryError::Segment(tracelake_compact::CompactError::ObjectStore(missing()))
+                .is_missing_object()
+        );
+        let other = QueryError::InvalidQuery {
+            reason: "x".to_string(),
+        };
+        assert!(!other.is_missing_object());
+    }
+
+    /// A reader over empty stores, for tests of the read protocol itself.
+    async fn bare_reader(name: &str) -> TraceLakeReader {
+        let db = TraceLakeDb::open_in_memory(name)
+            .await
+            .expect("db should open");
+        db.hot_loaded().await.expect("hot store should load");
+        TraceLakeReader::new(db, Arc::new(InMemory::new()), BASE_PATH)
+    }
+
+    /// What a reader can tell of a compaction pass at work: keys leave the
+    /// hot store, which moves its compaction epoch.
+    async fn compaction_takes_keys_out(reader: &TraceLakeReader) {
+        let key = tracelake_core::encode_trace_tombstone_key("tenantid-1", "default", "trace-x")
+            .expect("key should encode");
+        reader
+            .db
+            .delete_keys(&[key])
+            .await
+            .expect("keys should delete");
+    }
+
+    fn gone(path: &str) -> QueryError {
+        QueryError::ObjectStore(slatedb::object_store::Error::NotFound {
+            path: path.to_string(),
+            source: "gone".into(),
+        })
+    }
+
+    /// Counts the calls of one part of a read.
+    fn count(calls: &std::sync::atomic::AtomicUsize) -> usize {
+        calls.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    #[tokio::test]
+    async fn a_take_that_compaction_overtook_is_taken_again() {
+        let reader = bare_reader("/protocol-retake").await;
+        let takes = std::sync::atomic::AtomicUsize::new(0);
+        let (reader_ref, takes_ref) = (&reader, &takes);
+        let answer = reader
+            .read_beside_compaction(
+                || async move {
+                    let take = count(takes_ref);
+                    // A pass takes keys out of the hot store while the
+                    // first and the second take run.
+                    if take <= 2 {
+                        compaction_takes_keys_out(reader_ref).await;
+                    }
+                    Ok(take)
+                },
+                |taken| async move { Ok(taken) },
+            )
+            .await
+            .expect("the read should succeed");
+        assert_eq!(answer, 3, "the read gets the take that nothing overtook");
+        assert_eq!(takes.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_take_that_is_overtaken_every_time_is_not_repeated_for_ever() {
+        let reader = bare_reader("/protocol-retake-bound").await;
+        let takes = std::sync::atomic::AtomicUsize::new(0);
+        let (reader_ref, takes_ref) = (&reader, &takes);
+        let answer = reader
+            .read_beside_compaction(
+                || async move {
+                    let take = count(takes_ref);
+                    assert!(take <= MAX_READ_ATTEMPTS, "take number {take}");
+                    compaction_takes_keys_out(reader_ref).await;
+                    Ok(take)
+                },
+                |taken| async move { Ok(taken) },
+            )
+            .await
+            .expect("the read should succeed");
+        assert_eq!(answer, MAX_READ_ATTEMPTS, "the last take stands");
+        assert_eq!(takes.load(Ordering::SeqCst), MAX_READ_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_read_that_finds_a_file_gone_starts_over_with_a_new_take() {
+        let reader = bare_reader("/protocol-restart").await;
+        let takes = std::sync::atomic::AtomicUsize::new(0);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let (takes_ref, reads_ref) = (&takes, &reads);
+        let answer = reader
+            .read_beside_compaction(
+                || async move { Ok(count(takes_ref)) },
+                |taken| async move {
+                    match count(reads_ref) {
+                        1 => Err(gone("segment-000001.bloom")),
+                        _ => Ok(taken),
+                    }
+                },
+            )
+            .await
+            .expect("the second attempt should succeed");
+        assert_eq!(
+            answer, 2,
+            "the second attempt reads what the second take took"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn the_same_file_gone_twice_is_the_error_of_the_read() {
+        let reader = bare_reader("/protocol-same-file").await;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let reads_ref = &reads;
+        let answer: Result<(), QueryError> = reader
+            .read_beside_compaction(
+                || async move { Ok(()) },
+                |()| async move {
+                    count(reads_ref);
+                    Err(gone("segment-000001.bloom"))
+                },
+            )
+            .await;
+        let error = answer.expect_err("a manifest that names a missing file is an error");
+        assert_eq!(error.missing_object(), Some("segment-000001.bloom"));
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "one retry, then the error");
+    }
+
+    #[tokio::test]
+    async fn a_read_that_finds_another_file_gone_every_time_gives_up_as_overtaken() {
+        let reader = bare_reader("/protocol-overtaken").await;
+        let takes = std::sync::atomic::AtomicUsize::new(0);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let (takes_ref, reads_ref) = (&takes, &reads);
+        let answer: Result<(), QueryError> = reader
+            .read_beside_compaction(
+                || async move {
+                    count(takes_ref);
+                    Ok(())
+                },
+                |()| async move {
+                    let read = count(reads_ref);
+                    assert!(read <= MAX_READ_ATTEMPTS, "read number {read}");
+                    Err(gone(&format!("segment-{read:06}.bloom")))
+                },
+            )
+            .await;
+        assert!(
+            matches!(answer, Err(QueryError::Overtaken { attempts }) if attempts == MAX_READ_ATTEMPTS),
+            "{answer:?}"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), MAX_READ_ATTEMPTS);
+        assert_eq!(takes.load(Ordering::SeqCst), MAX_READ_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn an_error_that_is_no_missing_file_ends_the_read_at_once() {
+        let reader = bare_reader("/protocol-other-error").await;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let calls_ref = &calls;
+        let invalid = || QueryError::InvalidQuery {
+            reason: "x".to_string(),
+        };
+        let from_read: Result<(), QueryError> = reader
+            .read_beside_compaction(
+                || async move { Ok(()) },
+                |()| async move {
+                    count(calls_ref);
+                    Err(invalid())
+                },
+            )
+            .await;
+        assert!(matches!(from_read, Err(QueryError::InvalidQuery { .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let from_take: Result<(), QueryError> = reader
+            .read_beside_compaction(
+                || async move {
+                    count(calls_ref);
+                    Err::<(), _>(invalid())
+                },
+                |()| async move { Ok(()) },
+            )
+            .await;
+        assert!(matches!(from_take, Err(QueryError::InvalidQuery { .. })));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -457,6 +927,59 @@ mod tests {
             .expect("trace should exist");
 
         assert_eq!(fetched.spans, vec![hot]);
+    }
+
+    #[tokio::test]
+    async fn get_traces_answers_as_get_trace_does_for_each_trace() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let compacted = vec![
+            make_span("tenantid-1", "default", "trace-cold", "span-a", 1),
+            make_span("tenantid-1", "default", "trace-both", "span-b", 1),
+            make_span("tenantid-1", "default", "trace-gone", "span-c", 1),
+        ];
+        compact_spans(&store, &compacted).await;
+
+        let db = TraceLakeDb::open_in_memory("/test-get-traces")
+            .await
+            .expect("db should open");
+        let mut newer = make_span("tenantid-1", "default", "trace-both", "span-b", 1);
+        newer.status = SpanStatus::Error;
+        db.put_spans(&[
+            newer,
+            make_span("tenantid-1", "default", "trace-both", "span-d", 2),
+            make_span("tenantid-1", "default", "trace-hot", "span-e", 1),
+        ])
+        .await
+        .expect("hot spans should write");
+        db.delete_trace("tenantid-1", "default", "trace-gone")
+            .await
+            .expect("trace should delete");
+        let reader = TraceLakeReader::new(db, Arc::clone(&store), BASE_PATH);
+
+        let ids: Vec<String> = [
+            "trace-cold",
+            "trace-both",
+            "trace-hot",
+            "trace-gone",
+            "trace-none",
+        ]
+        .iter()
+        .map(|id| id.to_string())
+        .collect();
+        let traces = reader
+            .get_traces("tenantid-1", "default", &ids)
+            .await
+            .expect("traces should fetch");
+
+        for id in &ids {
+            let one = reader
+                .get_trace("tenantid-1", "default", id)
+                .await
+                .expect("trace should fetch")
+                .map(|trace| trace.spans);
+            assert_eq!(traces.get(id).cloned(), one, "{id}");
+        }
+        assert_eq!(traces.len(), 3);
     }
 
     #[tokio::test]
