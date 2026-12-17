@@ -329,6 +329,98 @@ pub struct Compactor {
     tier: SegmentTier,
 }
 
+struct SegmentEncoding<'a> {
+    spans: &'a [Span],
+    materialized: &'a BTreeSet<String>,
+    text_paths: Option<&'a BTreeSet<String>>,
+    path_index: &'a tracelake_core::PathIndex,
+}
+
+struct SegmentCoreFiles {
+    pack: SegmentFile,
+    bloom: SegmentFile,
+    text: SegmentFile,
+    columns: SegmentFile,
+}
+
+struct SegmentTailFiles {
+    summary: SegmentFile,
+    paths: SegmentFile,
+    path_directory: SegmentFile,
+    stats: SegmentFile,
+    stats_value: tracelake_core::SegmentStats,
+}
+
+fn group_spans_for_segment(group: &TraceGroup) -> Vec<Span> {
+    group
+        .traces
+        .iter()
+        .flat_map(|trace| trace.spans.iter().cloned())
+        .collect()
+}
+
+fn materialized_attribute_paths(
+    schema: Option<&tracelake_core::NamespaceSchema>,
+) -> BTreeSet<String> {
+    schema
+        .map(|schema| {
+            schema
+                .paths
+                .values()
+                .filter(|path| {
+                    path.materialize
+                        && path.path.starts_with("attributes.")
+                        && !path.path.contains("[]")
+                        && path.field_type.is_ordered()
+                })
+                .map(|path| path.path.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn declared_text_paths(
+    schema: Option<&tracelake_core::NamespaceSchema>,
+) -> Option<BTreeSet<String>> {
+    schema.map(|schema| {
+        schema
+            .paths
+            .values()
+            .filter(|path| path.full_text_search && path.path.starts_with("attributes."))
+            .map(|path| path.path.clone())
+            .collect()
+    })
+}
+
+fn segment_entry(
+    segment_id: &str,
+    tier: SegmentTier,
+    core: SegmentCoreFiles,
+    tail: SegmentTailFiles,
+) -> SegmentEntry {
+    assert!(!segment_id.is_empty(), "a segment id is never empty");
+    let trace_count = tail.stats_value.trace_count;
+    let span_count = tail.stats_value.span_count;
+    SegmentEntry {
+        segment_id: segment_id.to_string(),
+        trace_count,
+        span_count,
+        tier,
+        files: vec![
+            core.pack,
+            core.bloom,
+            tail.stats,
+            core.text,
+            core.columns,
+            tail.paths,
+            tail.path_directory,
+            tail.summary,
+        ],
+        stats: tail.stats_value,
+        record_stats: None,
+    }
+}
+
 impl Compactor {
     /// Creates a compactor writing under one base path, e.g.
     /// `tracelake/segments`.
@@ -754,32 +846,8 @@ impl Compactor {
         segment_id: &str,
         hold: &ManifestHold,
     ) -> Result<SegmentEntry, CompactError> {
-        let pack_file = self
-            .put_file(
-                hold,
-                group,
-                segment_id,
-                SegmentFileKind::TracePack,
-                encode_trace_pack(&group.traces)?,
-            )
-            .await?;
-
-        let bloom_file = self
-            .put_file(
-                hold,
-                group,
-                segment_id,
-                SegmentFileKind::Bloom,
-                build_segment_bloom(group),
-            )
-            .await?;
-
-        let spans: Vec<Span> = group
-            .traces
-            .iter()
-            .flat_map(|trace| trace.spans.iter().cloned())
-            .collect();
-        let path_index = tracelake_core::PathIndex::from_spans(&spans)?;
+        assert!(!segment_id.is_empty(), "a segment id is never empty");
+        let spans = group_spans_for_segment(group);
         let schema = crate::read_path_schema(
             &self.store,
             &self.base_path,
@@ -788,34 +856,55 @@ impl Compactor {
             "spans",
         )
         .await?;
-        let materialized: BTreeSet<String> = schema
-            .as_ref()
-            .map(|schema| {
-                schema
-                    .paths
-                    .values()
-                    .filter(|path| {
-                        path.materialize
-                            && path.path.starts_with("attributes.")
-                            && !path.path.contains("[]")
-                            && path.field_type.is_ordered()
-                    })
-                    .map(|path| path.path.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        // A namespace with a schema indexes only the attribute paths declared
-        // for full-text search. A namespace without one indexes every
-        // attribute, which preserves the pre-declaration behavior.
-        let text_paths: Option<BTreeSet<String>> = schema.as_ref().map(|schema| {
-            schema
-                .paths
-                .values()
-                .filter(|path| path.full_text_search && path.path.starts_with("attributes."))
-                .map(|path| path.path.clone())
-                .collect()
-        });
-        let text_file = self
+        let materialized = materialized_attribute_paths(schema.as_ref());
+        let text_paths = declared_text_paths(schema.as_ref());
+        let path_index = tracelake_core::PathIndex::from_spans(&spans)?;
+        let encoding = SegmentEncoding {
+            spans: &spans,
+            materialized: &materialized,
+            text_paths: text_paths.as_ref(),
+            path_index: &path_index,
+        };
+        let core = self
+            .write_segment_core(hold, group, segment_id, &encoding)
+            .await?;
+        let summary = tracelake_core::SummaryTable::from_traces(&group.traces)?;
+        let tail = self
+            .write_segment_tail(hold, group, segment_id, &summary, &path_index, text_paths)
+            .await?;
+
+        failpoint::hit(failpoint::AFTER_SEGMENT_CREATE);
+        Ok(segment_entry(segment_id, self.tier, core, tail))
+    }
+
+    /// Writes the trace pack, bloom, text index and Parquet columns of one
+    /// segment.
+    async fn write_segment_core(
+        &self,
+        hold: &ManifestHold,
+        group: &TraceGroup,
+        segment_id: &str,
+        encoding: &SegmentEncoding<'_>,
+    ) -> Result<SegmentCoreFiles, CompactError> {
+        let pack = self
+            .put_file(
+                hold,
+                group,
+                segment_id,
+                SegmentFileKind::TracePack,
+                encode_trace_pack(&group.traces)?,
+            )
+            .await?;
+        let bloom = self
+            .put_file(
+                hold,
+                group,
+                segment_id,
+                SegmentFileKind::Bloom,
+                build_segment_bloom(group),
+            )
+            .await?;
+        let text = self
             .put_file(
                 hold,
                 group,
@@ -823,11 +912,11 @@ impl Compactor {
                 SegmentFileKind::Text,
                 crate::text_indexer::build_text_index_with_paths(
                     &group.traces,
-                    text_paths.as_ref(),
+                    encoding.text_paths,
                 )?,
             )
             .await?;
-        let columns_file = self
+        let columns = self
             .put_file(
                 hold,
                 group,
@@ -835,18 +924,31 @@ impl Compactor {
                 SegmentFileKind::Columns,
                 crate::column_writer::encode_parquet(
                     &crate::column_writer::build_span_batch_with_paths(
-                        &spans,
-                        &path_index,
-                        &materialized,
+                        encoding.spans,
+                        encoding.path_index,
+                        encoding.materialized,
                     )?,
                 )?,
             )
             .await?;
+        Ok(SegmentCoreFiles {
+            pack,
+            bloom,
+            text,
+            columns,
+        })
+    }
 
-        // The summary numbers spans exactly like the path index above: the
-        // traces' spans flattened in group order. Text documents carry the
-        // same ordinals in their fast fields.
-        let summary = tracelake_core::SummaryTable::from_traces(&group.traces)?;
+    /// Writes the summary, path index and stats of one segment.
+    async fn write_segment_tail(
+        &self,
+        hold: &ManifestHold,
+        group: &TraceGroup,
+        segment_id: &str,
+        summary: &tracelake_core::SummaryTable,
+        path_index: &tracelake_core::PathIndex,
+        text_paths: Option<BTreeSet<String>>,
+    ) -> Result<SegmentTailFiles, CompactError> {
         let summary_file = self
             .put_file(
                 hold,
@@ -856,7 +958,6 @@ impl Compactor {
                 summary.encode()?,
             )
             .await?;
-
         let (paths_bytes, path_directory) = path_index.encode_with_directory()?;
         let paths_file = self
             .put_file(hold, group, segment_id, SegmentFileKind::Paths, paths_bytes)
@@ -870,8 +971,7 @@ impl Compactor {
                 path_directory.encode()?,
             )
             .await?;
-
-        let mut stats = build_segment_stats(group, &summary);
+        let mut stats = build_segment_stats(group, summary);
         stats.paths = path_index.stats();
         stats.paths_indexed = true;
         stats.paths_truncated = path_index.truncated;
@@ -885,25 +985,12 @@ impl Compactor {
                 serde_json::to_vec(&stats)?,
             )
             .await?;
-
-        failpoint::hit(failpoint::AFTER_SEGMENT_CREATE);
-        Ok(SegmentEntry {
-            segment_id: segment_id.to_string(),
-            trace_count: stats.trace_count,
-            span_count: stats.span_count,
-            tier: self.tier,
-            files: vec![
-                pack_file,
-                bloom_file,
-                stats_file,
-                text_file,
-                columns_file,
-                paths_file,
-                path_directory_file,
-                summary_file,
-            ],
-            stats,
-            record_stats: None,
+        Ok(SegmentTailFiles {
+            summary: summary_file,
+            paths: paths_file,
+            path_directory: path_directory_file,
+            stats: stats_file,
+            stats_value: stats,
         })
     }
 

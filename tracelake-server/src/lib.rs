@@ -31,12 +31,11 @@ use tracelake_query::TraceLakeReader;
 /// single request must not be able to exhaust memory.
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
+/// Default spans per segment for the server's compaction passes.
+pub const DEFAULT_COMPACT_MAX_SPANS: usize = 100_000;
+
+/// Default segments per compaction pass.
+pub const DEFAULT_COMPACT_MAX_SEGMENTS: usize = 8;
 
 /// Shared server state: the hot store, the segment store, and the reader
 /// that merges them. Cloned per request; every clone shares the same
@@ -50,6 +49,9 @@ pub struct AppState {
     pub base_path: String,
     pub limits: Arc<TenantLimiter>,
     pub compact_lock: Arc<tokio::sync::Mutex<()>>,
+    compact_max_spans: usize,
+    compact_max_segments: usize,
+    segment_tier: SegmentTier,
     /// Set when the segment store is a local filesystem: the lock files
     /// manifests are published through, under this server's owner id.
     local_manifests: Option<LocalManifests>,
@@ -132,12 +134,30 @@ impl AppState {
             base_path: base_path.to_string(),
             limits: Arc::new(TenantLimiter::new(limits)),
             compact_lock: Arc::new(tokio::sync::Mutex::new(())),
+            compact_max_spans: DEFAULT_COMPACT_MAX_SPANS,
+            compact_max_segments: DEFAULT_COMPACT_MAX_SEGMENTS,
+            segment_tier: SegmentTier::Hot,
             local_manifests: None,
             orphan_grace: tracelake_compact::DEFAULT_ORPHAN_GRACE,
             otlp: Arc::new(otlp::OtlpState::new(otlp::OtlpSettings::default())),
             auth: None,
             ui_dir: Arc::new(PathBuf::from(ui_handler::DEFAULT_UI_DIR)),
         }
+    }
+
+    /// Sets the compaction limits used by every background and manual pass.
+    /// Zero keeps the compactor's "unbounded" meaning for the corresponding
+    /// limit.
+    pub fn with_compaction_settings(
+        mut self,
+        max_spans_per_segment: usize,
+        max_segments_per_pass: usize,
+        tier: SegmentTier,
+    ) -> Self {
+        self.compact_max_spans = max_spans_per_segment;
+        self.compact_max_segments = max_segments_per_pass;
+        self.segment_tier = tier;
+        self
     }
 
     /// Tells the server that its segment store is the local filesystem
@@ -236,15 +256,6 @@ impl AppState {
     async fn compact_pass(
         &self,
     ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
-        let tier = match std::env::var("TRACELAKE_SEGMENT_TIER")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "warm" => SegmentTier::Warm,
-            "cold" => SegmentTier::Cold,
-            _ => SegmentTier::Hot,
-        };
         // A pass that another compactor's lock file kept out of a namespace
         // or table has done everything else and says so with the lock
         // error. The rest of the pass still runs; the error is returned at
@@ -261,9 +272,9 @@ impl AppState {
         };
         let entries = unless_locked(
             self.compactor()
-                .with_max_spans_per_segment(env_usize("TRACELAKE_COMPACT_MAX_SPANS", 100_000))
-                .with_max_segments_per_pass(env_usize("TRACELAKE_COMPACT_MAX_SEGMENTS", 8))
-                .with_tier(tier)
+                .with_max_spans_per_segment(self.compact_max_spans)
+                .with_max_segments_per_pass(self.compact_max_segments)
+                .with_tier(self.segment_tier)
                 .compact(&self.db)
                 .await,
         )?;

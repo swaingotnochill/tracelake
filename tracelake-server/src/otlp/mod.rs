@@ -67,7 +67,11 @@ impl OtlpSettings {
     /// Reads the settings from the environment; unset or unreadable values
     /// keep their defaults.
     pub fn from_env() -> Self {
-        let text = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        Self::from_lookup(&|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: &impl Fn(&str) -> Option<String>) -> Self {
+        let text = |name: &str| lookup(name).filter(|value| !value.is_empty());
         let number = |name: &str| text(name).and_then(|value| value.parse().ok()).unwrap_or(0);
         Self {
             default_tenant: text("TRACELAKE_OTLP_TENANT"),
