@@ -3,3 +3,8 @@ todo/
 # Reports of the chaos tests (cargo run -p tracelake-chaos).
 /chaos/
 
+# Local database data.
+/tracelake-data/
+
+# Python caches.
+__pycache__/
