@@ -29,11 +29,40 @@ pub struct RecordListBody {
     pub pruned_segments: u64,
 }
 
+#[derive(Debug, Serialize)]
+pub struct TableListBody {
+    pub tables: Vec<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EvalsBody {
     pub tenant_id: String,
     pub namespace: String,
     pub log: EvalLog,
+}
+
+/// Lists the registered tables of one namespace.
+pub async fn list_tables(
+    State(state): State<AppState>,
+    Path((tenant_id, namespace)): Path<(String, String)>,
+) -> ApiResult<TableListBody> {
+    validate_namespace(&tenant_id, &namespace)?;
+    let mut tables = state
+        .limits
+        .run(
+            &tenant_id,
+            tracelake_compact::list_table_dirs(
+                &state.store,
+                &state.base_path,
+                &tenant_id,
+                &namespace,
+            ),
+        )
+        .await
+        .map_err(limit_response)?
+        .map_err(|error| server_error(error.to_string()))?;
+    tables.sort();
+    Ok((StatusCode::OK, Json(TableListBody { tables })))
 }
 
 /// Registers a table schema. An identical shape is a no-op, a compatible
@@ -281,28 +310,16 @@ pub async fn post_evals(
         .limits
         .check_rate(&body.tenant_id)
         .map_err(limit_response)?;
-    let schema = match read_schema(
+    let schema = put_schema_with(
         &state.store,
         &state.base_path,
         &body.tenant_id,
         &body.namespace,
-        tracelake_ingest::EVAL_SAMPLE_TABLE,
+        &eval_sample_schema(),
+        state.local_manifests(),
     )
     .await
-    .map_err(|error| server_error(error.to_string()))?
-    {
-        Some(registered) => registered,
-        None => put_schema_with(
-            &state.store,
-            &state.base_path,
-            &body.tenant_id,
-            &body.namespace,
-            &eval_sample_schema(),
-            state.local_manifests(),
-        )
-        .await
-        .map_err(|error| server_error(error.to_string()))?,
-    };
+    .map_err(compact_api_error)?;
 
     let mut records =
         sample_records(&body.log, None).map_err(|error| bad_request(error.to_string()))?;
@@ -381,6 +398,22 @@ fn evolution_error(evolution: &tracelake_core::EvolutionError) -> (StatusCode, J
     )
 }
 
+fn compact_api_error(error: CompactError) -> (StatusCode, Json<ErrorBody>) {
+    match error {
+        CompactError::ManifestLocked { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: error.to_string(),
+            }),
+        ),
+        CompactError::Evolution(ref evolution) => evolution_error(evolution),
+        CompactError::Schema(_) | CompactError::Record(_) | CompactError::RecordPack(_) => {
+            bad_request(error.to_string())
+        }
+        other => server_error(other.to_string()),
+    }
+}
+
 fn bad_request(message: String) -> (StatusCode, Json<ErrorBody>) {
     (StatusCode::BAD_REQUEST, Json(ErrorBody { error: message }))
 }
@@ -399,20 +432,26 @@ fn server_error(message: String) -> (StatusCode, Json<ErrorBody>) {
     )
 }
 
+fn validate_namespace(
+    tenant_id: &str,
+    namespace: &str,
+) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    for (field, value) in [("tenant_id", tenant_id), ("namespace", namespace)] {
+        tracelake_core::validate_path_segment(field, value)
+            .map_err(|error| bad_request(error.to_string()))?;
+    }
+
+    Ok(())
+}
+
 fn validate_location(
     tenant_id: &str,
     namespace: &str,
     table: &str,
 ) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    for (field, value) in [
-        ("tenant_id", tenant_id),
-        ("namespace", namespace),
-        ("table", table),
-    ] {
-        tracelake_core::validate_path_segment(field, value)
-            .map_err(|error| bad_request(error.to_string()))?;
-    }
-
+    validate_namespace(tenant_id, namespace)?;
+    tracelake_core::validate_path_segment("table", table)
+        .map_err(|error| bad_request(error.to_string()))?;
     Ok(())
 }
 

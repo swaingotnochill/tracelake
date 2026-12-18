@@ -735,6 +735,10 @@ pub fn build_router(state: AppState) -> axum::Router {
             axum::routing::get(query_handler::get_path_schema).put(query_handler::put_path_schema),
         )
         .route(
+            "/v1/tables/{tenant_id}/{namespace}",
+            axum::routing::get(table_handler::list_tables),
+        )
+        .route(
             "/v1/tables/{tenant_id}/{namespace}/{table}/schema",
             axum::routing::put(table_handler::put_table_schema)
                 .get(table_handler::get_table_schema),
@@ -1917,16 +1921,27 @@ mod tests {
             "/v1/tables/tenantid-1/evals/inspect_ai_samples/query",
             Some(json!({
                 "filter": { "ge": { "field": "score", "value": 0.5 } },
-                "projection": ["task", "score", "trace_id"]
+                "projection": ["sample_label", "task", "score", "trace_id"]
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["records"].as_array().map(Vec::len), Some(1));
-        assert_eq!(body["records"][0]["sample_id"], "1@1");
+        assert_eq!(body["records"][0]["sample_id"], "eval-1:1@1");
+        assert_eq!(body["records"][0]["sample_label"], "1@1");
         assert_eq!(body["records"][0]["score"], 1.0);
         assert_eq!(body["records"][0]["trace_id"], "trace-1");
         assert!(body["records"][0].get("input").is_none());
+
+        let (status, body) = call(
+            app.clone(),
+            "GET",
+            "/v1/tables/tenantid-1/evals",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["tables"], json!(["inspect_ai_samples"]));
 
         let (status, body) = call(app.clone(), "POST", "/v1/compact", None).await;
         assert_eq!(status, StatusCode::OK);
@@ -1950,13 +1965,90 @@ mod tests {
         let (status, body) = call(
             app.clone(),
             "GET",
-            "/v1/tables/tenantid-1/evals/inspect_ai_samples/records/2@1",
+            "/v1/tables/tenantid-1/evals/inspect_ai_samples/records/eval-1:2@1",
             None,
         )
         .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["status"], "error");
         assert_eq!(body["error"], "model timeout");
+    }
+
+    #[tokio::test]
+    async fn empty_eval_logs_are_accepted_with_zero_rows() {
+        let app = build_router(test_state().await);
+
+        let (status, body) = call(
+            app.clone(),
+            "POST",
+            "/v1/evals",
+            Some(json!({
+                "tenant_id": "tenantid-1",
+                "namespace": "evals-empty",
+                "log": {
+                    "eval": {
+                        "eval_id": "eval-empty",
+                        "task": "gsm8k",
+                        "model": "openai/gpt-4o",
+                        "status": "cancelled"
+                    },
+                    "samples": []
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["written"], 0);
+        assert_eq!(body["table"], "inspect_ai_samples");
+
+        let (status, body) = call(
+            app,
+            "POST",
+            "/v1/tables/tenantid-1/evals-empty/inspect_ai_samples/query",
+            Some(json!({ "limit": 10 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["records"].as_array().map(Vec::len), Some(0));
+    }
+
+    #[tokio::test]
+    async fn eval_runs_with_the_same_sample_ids_do_not_overwrite_each_other() {
+        let app = build_router(test_state().await);
+        let mut second = eval_log_fixture();
+        second["eval"]["eval_id"] = json!("eval-2");
+
+        for log in [eval_log_fixture(), second] {
+            let (status, body) = call(
+                app.clone(),
+                "POST",
+                "/v1/evals",
+                Some(json!({
+                    "tenant_id": "tenantid-1",
+                    "namespace": "evals",
+                    "log": log
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["written"], 2);
+        }
+
+        let (status, body) = call(
+            app,
+            "POST",
+            "/v1/tables/tenantid-1/evals/inspect_ai_samples/query",
+            Some(json!({
+                "projection": ["sample_id", "sample_label", "eval_id"],
+                "limit": 10
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let records = body["records"].as_array().expect("records");
+        assert_eq!(records.len(), 4);
+        assert!(records.iter().any(|row| row["sample_id"] == "eval-1:1@1" && row["sample_label"] == "1@1"));
+        assert!(records.iter().any(|row| row["sample_id"] == "eval-2:1@1" && row["sample_label"] == "1@1"));
     }
 
     #[tokio::test]

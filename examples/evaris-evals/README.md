@@ -8,9 +8,10 @@ server as both:
   the sample root and nested Inspect event/model spans
 
 Each eval run gets its own namespace under tenant `evaris`, named
-`<task>-<MM-DD-HHMM>` (for example
-`support-refund-06-12-1610`), so runs with repeated sample ids
-do not overwrite each other in the eval table.
+`<task>-<MM-DD-HHMM>` (for example `support-refund-06-12-1610`). The eval table
+also keys rows by eval and sample (`{eval_id}:{id}@{epoch}` in `sample_id`,
+with the original `{id}@{epoch}` in `sample_label`), so different runs can be
+loaded into one namespace without overwriting each other's rows.
 
 ## Run
 
@@ -23,17 +24,32 @@ TRACELAKE_DATA_DIR="$PWD/tracelake-data/evaris" \
 cargo run -p tracelake-server
 ```
 
-Load the eval logs:
+Load the extracted Evaris fixtures and the inspect-ai example:
 
 ```bash
 python3 examples/evaris-evals/ingest.py --server http://127.0.0.1:8080
 ```
 
+Load a zstd-compressed `.eval` archive directly, and optionally a whole
+directory of them:
+
+```bash
+python3 examples/evaris-evals/ingest.py --server http://127.0.0.1:8080 \
+  --eval ../evaris/tests/fixtures/eval-logs/support-refund-smoke.eval
+```
+
+Direct `.eval` parsing uses the Python `zstandard` package when installed, or
+falls back to the `zstd` command line tool. Standard zip entries are read with
+Python's `zipfile`.
+
 The default input is the extracted Evaris fixtures under
 `../evaris/tests/integration/.logs/eval_extracts` plus
 `examples/inspect-ai-evals/evals.json`. Override with
-`--extracts-dir` / `--example-log`.
+`--extracts-dir`, `--eval`, or `--example-log`.
 
 Then open `http://127.0.0.1:8080/ui` and choose a namespace under `evaris`.
-Each sample trace has the root eval span with input, output, target, model,
-scores and Inspect metadata, plus the event/model child spans.
+The sidebar's namespace page has **Traces** and **Tables** tabs. Traces shows
+each sample trace: the root eval span carries the task, model, sample id/epoch,
+target, input, output, score, error, and Inspect metadata, with the event/model
+child spans below it. Tables shows `inspect_ai_samples` rows with per-row JSON
+details (input, target, output, scores) and links to each sample's trace.

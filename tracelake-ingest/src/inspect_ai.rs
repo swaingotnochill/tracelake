@@ -85,6 +85,7 @@ fn default_epoch() -> i64 {
 pub fn eval_sample_schema() -> TableSchema {
     TableSchema::builder(EVAL_SAMPLE_TABLE)
         .field("sample_id", FieldType::String)
+        .field("sample_label", FieldType::String)
         .required_field("eval_id", FieldType::String)
         .required_field("task", FieldType::String)
         .required_field("model", FieldType::String)
@@ -136,11 +137,13 @@ fn sample_record(
     sample: &EvalSample,
     scorer: Option<&str>,
 ) -> Result<Record, RecordError> {
-    let sample_id = sample_key(&sample.id, sample.epoch)?;
+    let sample_label = sample_key(&sample.id, sample.epoch)?;
+    let sample_id = eval_sample_key(&log.eval.eval_id, &sample_label);
     let (scorer_name, score) = score_column(sample, scorer);
 
     let mut record = Record::new()
         .set("sample_id", Value::from(sample_id))
+        .set("sample_label", Value::from(sample_label))
         .set("eval_id", Value::from(log.eval.eval_id.clone()))
         .set("task", Value::from(log.eval.task.clone()))
         .set("model", Value::from(log.eval.model.clone()))
@@ -230,6 +233,10 @@ fn sample_key(id: &Value, epoch: i64) -> Result<String, RecordError> {
     };
 
     Ok(format!("{id}@{epoch}"))
+}
+
+fn eval_sample_key(eval_id: &str, sample_label: &str) -> String {
+    format!("{eval_id}:{sample_label}")
 }
 
 fn score_column(sample: &EvalSample, scorer: Option<&str>) -> (Option<String>, Option<f64>) {
@@ -326,7 +333,8 @@ mod tests {
             .validate_all(&records)
             .expect("records match the schema");
 
-        assert_eq!(records[0].get("sample_id"), Some(&json!("17@1")));
+        assert_eq!(records[0].get("sample_id"), Some(&json!("eval-abc:17@1")));
+        assert_eq!(records[0].get("sample_label"), Some(&json!("17@1")));
         assert_eq!(records[0].get("eval_id"), Some(&json!("eval-abc")));
         assert_eq!(records[0].get("task"), Some(&json!("gsm8k")));
         assert_eq!(records[0].get("model"), Some(&json!("openai/gpt-4o")));
@@ -351,7 +359,8 @@ mod tests {
             Some(&json!({ "value": 0.5 }))
         );
 
-        assert_eq!(records[1].get("sample_id"), Some(&json!("18@2")));
+        assert_eq!(records[1].get("sample_id"), Some(&json!("eval-abc:18@2")));
+        assert_eq!(records[1].get("sample_label"), Some(&json!("18@2")));
         assert_eq!(records[1].get("status"), Some(&json!("error")));
         assert_eq!(records[1].get("error"), Some(&json!("model timeout")));
         assert!(records[1].get("score").is_none());
@@ -416,6 +425,69 @@ mod tests {
             .await
             .expect("records should read back");
         assert_eq!(stored.len(), 2);
-        assert_eq!(stored[0].get("sample_id"), Some(&json!("17@1")));
+        assert_eq!(stored[0].get("sample_id"), Some(&json!("eval-abc:17@1")));
+    }
+
+    #[tokio::test]
+    async fn two_eval_runs_with_the_same_sample_ids_keep_both_rows() {
+        let db = TraceLakeDb::open_in_memory("/test-eval-runs")
+            .await
+            .expect("db should open");
+        let first = example_log();
+        let mut second = example_log();
+        second.eval.eval_id = "eval-def".to_string();
+
+        assert_eq!(
+            ingest_eval_log(&db, "tenant-1", "evals", &first)
+                .await
+                .expect("first run should ingest"),
+            2
+        );
+        assert_eq!(
+            ingest_eval_log(&db, "tenant-1", "evals", &second)
+                .await
+                .expect("second run should ingest"),
+            2
+        );
+
+        let stored = db
+            .get_table_records("tenant-1", "evals", EVAL_SAMPLE_TABLE)
+            .await
+            .expect("records should read back");
+        assert_eq!(stored.len(), 4);
+        let ids: Vec<_> = stored
+            .iter()
+            .filter_map(|record| record.get("sample_id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(ids, ["eval-abc:17@1", "eval-abc:18@2", "eval-def:17@1", "eval-def:18@2"]);
+    }
+
+    #[tokio::test]
+    async fn an_empty_eval_log_ingests_zero_rows() {
+        let db = TraceLakeDb::open_in_memory("/test-empty-eval")
+            .await
+            .expect("db should open");
+        let log = EvalLog {
+            eval: EvalSpec {
+                eval_id: "eval-empty".to_string(),
+                task: "gsm8k".to_string(),
+                model: "openai/gpt-4o".to_string(),
+                ..EvalSpec::default()
+            },
+            samples: Vec::new(),
+        };
+
+        assert_eq!(
+            ingest_eval_log(&db, "tenant-1", "evals", &log)
+                .await
+                .expect("empty log should ingest"),
+            0
+        );
+        assert!(
+            db.get_table_records("tenant-1", "evals", EVAL_SAMPLE_TABLE)
+                .await
+                .expect("records should read back")
+                .is_empty()
+        );
     }
 }

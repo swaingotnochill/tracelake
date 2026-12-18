@@ -2,10 +2,11 @@
 """Load Evaris Inspect eval logs into TraceLake as eval rows and browseable traces.
 
 For every extracted Evaris eval run (header.json + samples/*.json under
-tests/integration/.logs/eval_extracts) and the TraceLake inspect-ai example,
-this script creates one TraceLake namespace per eval run, posts the log to
-POST /v1/evals (table inspect_ai_samples), and derives one trace per sample from
-the Inspect events so the viewer can browse, search, and compare the runs.
+tests/integration/.logs/eval_extracts), `.eval` archive passed with `--eval`,
+and the TraceLake inspect-ai example, this script creates one TraceLake
+namespace per eval run, posts the log to POST /v1/evals (table
+inspect_ai_samples), and derives one trace per sample from the Inspect events so
+the viewer can browse, search, and compare the runs.
 """
 
 from __future__ import annotations
@@ -13,14 +14,20 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shutil
+import struct
+import subprocess
+import sys
 import urllib.error
 import urllib.request
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 TENANT = "evaris"
 EVAL_TABLE = "inspect_ai_samples"
+ZIP_ZSTD = 93
 DEFAULT_EXTRACTS = (
     Path(__file__).resolve().parents[3]
     / "evaris"
@@ -76,6 +83,76 @@ def format_time(value: datetime) -> str:
 def slug(value: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", value).strip("-")
     return cleaned or "run"
+
+
+def decompress_zstd(data: bytes, label: str) -> bytes:
+    try:
+        from compression import zstd as stdlib_zstd  # type: ignore
+    except ImportError:
+        stdlib_zstd = None
+    if stdlib_zstd is not None:
+        return stdlib_zstd.decompress(data)
+    try:
+        import zstandard  # type: ignore
+    except ImportError:
+        zstandard = None
+    if zstandard is not None:
+        return zstandard.ZstdDecompressor().decompress(data)
+    executable = shutil.which("zstd")
+    if not executable:
+        raise RuntimeError(
+            f"{label} is zstd compressed; install the `zstd` command or the "
+            "Python `zstandard` package"
+        )
+    result = subprocess.run(
+        [executable, "--decompress", "--stdout"],
+        input=data,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise ValueError(f"{label}: zstd failed: {detail}") from None
+    return result.stdout
+
+
+def read_zip_entry(archive: Path, zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    if info.compress_type != ZIP_ZSTD:
+        return zf.read(info)
+    with archive.open("rb") as handle:
+        handle.seek(info.header_offset)
+        local = handle.read(30)
+        if len(local) != 30 or local[:4] != b"PK\x03\x04":
+            raise ValueError(f"{archive}: invalid local header for {info.filename}")
+        name_len, extra_len = struct.unpack_from("<HH", local, 26)
+        handle.seek(info.header_offset + 30 + name_len + extra_len)
+        compressed = handle.read(info.compress_size)
+    if len(compressed) != info.compress_size:
+        raise ValueError(f"{archive}: truncated entry {info.filename}")
+    return decompress_zstd(compressed, f"{archive}:{info.filename}")
+
+
+def load_eval_archive(path: Path) -> tuple[str, str, dict[str, Any], str | None]:
+    with zipfile.ZipFile(path) as zf:
+        header = json.loads(read_zip_entry(path, zf, zf.getinfo("header.json")))
+        sample_infos = sorted(
+            (
+                info
+                for info in zf.infolist()
+                if info.filename.startswith("samples/")
+                and info.filename.endswith(".json")
+            ),
+            key=lambda info: info.filename,
+        )
+        samples = []
+        for info in sample_infos:
+            sample = json.loads(read_zip_entry(path, zf, info))
+            sample.setdefault("started_at", None)
+            samples.append(sample)
+    header["samples"] = samples
+    spec = header.get("eval", {})
+    created = spec.get("created") or (header.get("stats") or {}).get("started_at")
+    return path.name, "evaris", header, created
 
 
 def namespace_for(task: str, created: str | None, eval_id: str) -> str:
@@ -544,7 +621,9 @@ def run_spans_for_empty_eval(
 
 
 def load_sources(
-    extracts_dir: Path, example_log: Path
+    extracts_dir: Path,
+    example_log: Path,
+    eval_paths: list[Path],
 ) -> list[tuple[str, str, dict[str, Any], str | None]]:
     sources: list[tuple[str, str, dict[str, Any], str | None]] = []
     if extracts_dir.exists():
@@ -566,6 +645,10 @@ def load_sources(
             spec = header.get("eval", {})
             created = spec.get("created") or (header.get("stats") or {}).get("started_at")
             sources.append((directory.name, "evaris", header, created))
+    for path in eval_paths:
+        archives = sorted(path.glob("*.eval")) if path.is_dir() else [path]
+        for archive in archives:
+            sources.append(load_eval_archive(archive))
     if example_log.exists():
         log = json.loads(example_log.read_text())
         spec = log.get("eval", {})
@@ -579,10 +662,18 @@ def main() -> int:
     parser.add_argument("--server", default="http://127.0.0.1:8080")
     parser.add_argument("--extracts-dir", type=Path, default=DEFAULT_EXTRACTS)
     parser.add_argument("--example-log", type=Path, default=DEFAULT_EXAMPLE)
+    parser.add_argument(
+        "--eval",
+        dest="evals",
+        action="append",
+        type=Path,
+        default=[],
+        help="An inspect-ai .eval archive, or a directory of .eval archives, to load",
+    )
     parser.add_argument("--tenant", default=TENANT)
     args = parser.parse_args()
 
-    sources = load_sources(args.extracts_dir, args.example_log)
+    sources = load_sources(args.extracts_dir, args.example_log, args.evals)
     if not sources:
         print("No eval logs found", file=sys.stderr)
         return 1
@@ -596,14 +687,12 @@ def main() -> int:
         namespace = namespace_for(task, created, spec.get("eval_id") or source_name)
         status = log.get("status") or spec.get("status") or "unknown"
         body = eval_log_body(log, source_name, created)
-        records = 0
-        if body["samples"]:
-            result = post_json(
-                args.server,
-                "/v1/evals",
-                {"tenant_id": args.tenant, "namespace": namespace, "log": body},
-            )
-            records = int(result.get("written", 0))
+        result = post_json(
+            args.server,
+            "/v1/evals",
+            {"tenant_id": args.tenant, "namespace": namespace, "log": body},
+        )
+        records = int(result.get("written", 0))
         spans: list[dict[str, Any]] = []
         for sample in log.get("samples", []) or []:
             spans.extend(

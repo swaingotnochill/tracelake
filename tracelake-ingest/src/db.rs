@@ -1416,6 +1416,9 @@ impl TraceLakeDb {
         schema: &TableSchema,
         records: &[Record],
     ) -> Result<(), IngestError> {
+        if records.is_empty() {
+            return Ok(());
+        }
         let mut batch = WriteBatch::new();
 
         for record in records {
@@ -1426,9 +1429,7 @@ impl TraceLakeDb {
             batch.put(key, serde_json::to_vec(record)?);
         }
 
-        if !records.is_empty() {
-            merge_stats(&mut batch, tenant_id, namespace, spans_removed_now(0))?;
-        }
+        merge_stats(&mut batch, tenant_id, namespace, spans_removed_now(0))?;
         self.write_batch(batch).await
     }
 
