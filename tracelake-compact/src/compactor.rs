@@ -1,5 +1,6 @@
 use crate::bloom_writer::build_segment_bloom;
 use crate::failpoint;
+use crate::lifecycle::{Event as LifecycleEvent, Lifecycle};
 use crate::manifest_lock::LocalManifests;
 use crate::manifest_writer::{ManifestHold, publish_held, read_manifest};
 use crate::stats_writer::build_segment_stats;
@@ -62,6 +63,9 @@ pub enum CompactError {
     /// ([`LocalManifests::retire`]).
     #[error("this compactor has given up its manifest locks and writes no more")]
     Retired,
+
+    #[error("compaction lifecycle invariant failed: {0}")]
+    Lifecycle(#[from] crate::lifecycle::LifecycleError),
 
     #[error("local manifest file failed: {0}")]
     Io(#[from] std::io::Error),
@@ -787,22 +791,44 @@ impl Compactor {
         tombstones: &[(Vec<u8>, Tombstone)],
     ) -> Result<SegmentEntry, CompactError> {
         let hold = self.hold(&group.tenant_id, &group.namespace).await?;
-        let entry = self.publish_group(group, tombstones, &hold).await?;
+        let mut lifecycle = Lifecycle::new();
+        lifecycle.apply(LifecycleEvent::SpanArrival)?;
+        lifecycle.apply(LifecycleEvent::PassStart)?;
+        let fail = |lifecycle: &mut Lifecycle, error: CompactError| -> CompactError {
+            let _ = lifecycle.apply(LifecycleEvent::Fail);
+            error
+        };
+        let entry = match self
+            .publish_group(group, tombstones, &hold, &mut lifecycle)
+            .await
+        {
+            Ok(entry) => entry,
+            Err(error) => return Err(fail(&mut lifecycle, error)),
+        };
 
+        lifecycle.apply(LifecycleEvent::HotDeleteBegin)?;
         failpoint::hit(failpoint::BEFORE_HOT_KEY_DELETE);
         db.delete_compacted_spans(group.traces.iter().flat_map(|trace| trace.spans.iter()))
-            .await?;
-        self.delete_hot_tombstones(db, tombstones).await?;
+            .await
+            .map_err(|error| fail(&mut lifecycle, error.into()))?;
+        self.delete_hot_tombstones(db, tombstones)
+            .await
+            .map_err(|error| fail(&mut lifecycle, error))?;
+        lifecycle.apply(LifecycleEvent::HotKeysDeleted)?;
         self.clear_hot_deletes(
             &group.tenant_id,
             &group.namespace,
             std::slice::from_ref(&entry.segment_id),
             &hold,
         )
-        .await?;
+        .await
+        .map_err(|error| fail(&mut lifecycle, error))?;
 
+        lifecycle.apply(LifecycleEvent::TombstoneRewrite)?;
         self.rewrite_segments(db, &group.tenant_id, &group.namespace, &hold)
-            .await?;
+            .await
+            .map_err(|error| fail(&mut lifecycle, error))?;
+        lifecycle.apply(LifecycleEvent::Complete)?;
 
         Ok(entry)
     }
@@ -814,6 +840,7 @@ impl Compactor {
         group: &TraceGroup,
         tombstones: &[(Vec<u8>, Tombstone)],
         hold: &ManifestHold,
+        lifecycle: &mut Lifecycle,
     ) -> Result<SegmentEntry, CompactError> {
         let mut manifest = read_manifest(
             &self.store,
@@ -826,13 +853,18 @@ impl Compactor {
 
         let segment_id = tracelake_core::segment_id(manifest.next_segment_number());
         let entry = self.write_segment_files(group, &segment_id, hold).await?;
+        lifecycle.apply(LifecycleEvent::SegmentStaged)?;
 
         manifest.segments.push(entry.clone());
         manifest.watermark = None;
         manifest.hot_deletes_pending.push(segment_id);
         manifest.apply_tombstones(&tombstone_values(tombstones));
         manifest.owner = self.owner.clone();
-        publish_held(&self.store, &self.base_path, &manifest, hold).await?;
+        if let Err(error) = publish_held(&self.store, &self.base_path, &manifest, hold).await {
+            let _ = lifecycle.apply(LifecycleEvent::Fail);
+            return Err(error);
+        }
+        lifecycle.apply(LifecycleEvent::ManifestPublished)?;
         Ok(entry)
     }
 
@@ -1255,6 +1287,20 @@ mod tests {
             .into_iter()
             .map(|chunk| decode_chunk(chunk).unwrap())
             .collect()
+    }
+
+    async fn publish_for_test(
+        compactor: &Compactor,
+        group: &TraceGroup,
+        tombstones: &[(Vec<u8>, Tombstone)],
+        hold: &ManifestHold,
+    ) -> Result<SegmentEntry, CompactError> {
+        let mut lifecycle = Lifecycle::new();
+        lifecycle.apply(LifecycleEvent::SpanArrival).unwrap();
+        lifecycle.apply(LifecycleEvent::PassStart).unwrap();
+        compactor
+            .publish_group(group, tombstones, hold, &mut lifecycle)
+            .await
     }
 
     fn pending(namespace: &str, trace_id: &str, spans: usize) -> PendingTrace {
@@ -1891,8 +1937,7 @@ mod tests {
         // The crash: the segment is published, its hot keys are not deleted.
         let groups = collect_groups(&compactor, &db, &HashMap::new()).await;
         let hold = compactor.hold("tenant-1", "default").await.unwrap();
-        compactor
-            .publish_group(&groups[0], &[], &hold)
+        publish_for_test(&compactor, &groups[0], &[], &hold)
             .await
             .unwrap();
         drop(hold);
@@ -1950,8 +1995,7 @@ mod tests {
 
         let groups = collect_groups(&compactor, &db, &HashMap::new()).await;
         let hold = compactor.hold("tenant-1", "default").await.unwrap();
-        compactor
-            .publish_group(&groups[0], &[], &hold)
+        publish_for_test(&compactor, &groups[0], &[], &hold)
             .await
             .unwrap();
         drop(hold);
@@ -2229,8 +2273,7 @@ mod tests {
         // the mark is not cleared, and nothing is sent afterwards.
         let groups = collect_groups(&compactor, &db, &HashMap::new()).await;
         let hold = compactor.hold("tenant-1", "default").await.unwrap();
-        compactor
-            .publish_group(&groups[0], &[], &hold)
+        publish_for_test(&compactor, &groups[0], &[], &hold)
             .await
             .unwrap();
         drop(hold);
@@ -2271,8 +2314,7 @@ mod tests {
         // The crash: namespace "later" is published, its hot key not deleted.
         let groups = collect_groups(&compactor, &db, &HashMap::new()).await;
         let hold = compactor.hold("tenant-1", "later").await.unwrap();
-        compactor
-            .publish_group(&groups[0], &[], &hold)
+        publish_for_test(&compactor, &groups[0], &[], &hold)
             .await
             .unwrap();
         drop(hold);
@@ -2375,8 +2417,7 @@ mod tests {
         let deleted = deleted_ids(&compactor.collect_tombstones(&db).await.unwrap());
         let groups = collect_groups(&compactor, &db, &deleted).await;
         let hold = compactor.hold("tenant-1", "default").await.unwrap();
-        compactor
-            .publish_group(&groups[0], &tombstones, &hold)
+        publish_for_test(&compactor, &groups[0], &tombstones, &hold)
             .await
             .unwrap();
         drop(hold);
