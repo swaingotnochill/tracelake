@@ -23,6 +23,7 @@ deploy guide if you are running it.
 | [Benchmarks](benchmarks.md) | Reference and explanation | The harness, measured runs, and what is not measured |
 | [Deploy](deploy.md) | How-to | Docker Compose, a public HTTPS endpoint, health checks, and Evaris eval loading |
 | [Release](release.md) | How-to and reference | Versioning, deployment, security posture, and the release checklist |
+| [Goal](goal.md) | Plan | Current deployment, feature-gap, and performance goal with status and next steps |
 | [Chaos tests](chaos.md) | Reference | Crash harness, failpoints, invariants, and reports |
 
 ## Evidence

@@ -37,6 +37,7 @@ PAGES = [
     ("docs/benchmarks.md", "benchmarks.html", "Benchmarks", "Operations"),
     ("docs/chaos.md", "chaos.html", "Chaos tests", "Operations"),
     ("docs/deploy.md", "deploy.html", "Deploy", "Operations"),
+    ("docs/goal.md", "goal.html", "Goal", "Operations"),
     ("docs/release.md", "release.html", "Release", "Operations"),
     ("docs/verification.md", "verification.html", "Verification", "Operations"),
     ("docs/research/README.md", "research.html", "Research notes", "Research"),

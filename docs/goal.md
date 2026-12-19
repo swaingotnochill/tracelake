@@ -1,0 +1,124 @@
+# TraceLake goal
+
+Make TraceLake the deployed storage and query backend for Evaris agent traces
+and Inspect eval results, with remaining correctness gaps closed and measured
+performance work tracked instead of guessed.
+
+This is the living goal page. Update the status and progress log as work lands.
+
+## Definition of done
+
+- A release container runs at the chosen endpoint behind TLS, with a bearer
+  token, persistent storage, health probes, backup and restore steps, and an
+  upgrade path that has been exercised.
+- The Evaris connector loads extracted runs and zstd-compressed `.eval`
+  archives against that endpoint. The Traces and Tables views show the imported
+  samples, and table queries and aggregates match the source logs.
+- Release checks pass on the release commit: format, clippy, tests, Kani,
+  audit, schema tour, and container smoke test.
+- Benchmark scorecards are recorded with commit, hardware, dataset shape,
+  store, cache state, and oracle result. Each accepted optimization has a
+  before and after measurement.
+- Known limits are listed in [release.md](release.md), and anything deliberately
+  excluded is named here instead of left implicit.
+
+## Status
+
+### 1. Evaris rough edges: done
+
+| Item | Where | Evidence |
+|---|---|---|
+| Zero-sample eval logs return 200 with `written: 0` | `tracelake-ingest/src/db.rs`, server tests | `339a61a`; empty log test |
+| Eval rows keyed by `{eval_id}:{id}@{epoch}` with `sample_label` | `tracelake-ingest/src/inspect_ai.rs` | `339a61a`; two-run collision test |
+| `.eval` archives read directly, including zstd zip entries | `examples/evaris-evals/ingest.py` | `339a61a`; fixture archive parsed and loaded |
+| Derived trace ids include the eval id; importer honors tenant and token | `examples/evaris-evals/ingest.py` | `339a61a`, `645d704`, `fc7280d` |
+| Table list API and viewer tab for typed tables and eval samples | `tracelake-server/src/table_handler.rs`, `tracelake-ui/src/pages/TablesPage.tsx` | `339a61a`, `db00d5a`; Playwright row/detail/trace-link check |
+
+### 2. Deployment: local path done, public target open
+
+Done in `fc7280d` and `db00d5a`:
+
+- Multi-stage `Dockerfile`, `compose.yaml`, `.dockerignore`, and release image
+  workflow.
+- `/health` readiness and `/health/live` liveness probes that bypass auth.
+- Graceful SIGTERM and Ctrl-C shutdown that drains requests and closes the hot
+  store.
+- Hard result limit cap, redacted internal errors, and a 400 for record
+  aggregate path filters.
+- Deployment guide with Compose, Caddy TLS example, S3/GCS settings, and
+  Evaris archive loading.
+- Local container `tracelake-local` is healthy on `127.0.0.1:8080` with bearer
+  auth and a persistent volume.
+
+Still open: choose the public host and domain, publish the image, provision
+storage and secrets, run the backup and restore drill, load Evaris data into
+that instance, and record the endpoint and operator steps.
+
+### 3. Remaining feature gaps
+
+| Priority | Gap | Done when |
+|---|---|---|
+| P0 | Public deployment and backup/restore drill | Health, auth, TLS, ingest, query, UI, restart, restore, and upgrade are demonstrated against the chosen host |
+| P0 | Release checks and first tag | CI checks, Kani, audit, smoke benchmark, D1 subset, schema tour, and container smoke all recorded on the tag commit |
+| P1 | Late keys below the compaction watermark stay hot | A late span for an already compacted trace is copied into a segment or merged by a deterministic pass, with a regression test and docs update |
+| P1 | GCS is configuration-tested only | One live GCS bucket passes ingest, compact, fetch, search, and delete smoke tests |
+| P1 | Operational metrics | Ingest, query, compaction, and object-store counters or timings are exposed and documented for the deployed process |
+| P2 | Client SDK or ingestion ergonomics | Evaris and other clients have a documented, tested way to ingest spans and eval records beyond raw HTTP |
+| P2 | Payload preview | Search lists can show bounded input/output previews without fully deserializing multi-megabyte spans |
+| Out of scope | Vector search, SQL, multi-region replication, built-in TLS, its own encryption at rest | Revisit only when a concrete consumer needs it |
+
+### 4. Performance backlog
+
+Every item starts with a recorded baseline and a named metric. Use the harness
+and reporting rules in [benchmarks.md](benchmarks.md).
+
+| Priority | Workload | Current limit to attack | Target or acceptance |
+|---|---|---|---|
+| P0 | Baseline on release head | Current recorded runs predate the recent commits and use memory stores | Record smoke, D1 subset, schema tour, and local-store smoke with commit and hardware |
+| P0 | Cold object-store reads | S3/MinIO and live GCS runs have no measured latency or operation counts | Run the harness against MinIO and record cold fetch/search latency and GET counts |
+| P1 | Structural search over compacted traces | Reads whole packs and applies status/model filters after decode | Reduce pack bytes read per filtered search and record before/after on disclosed corpus |
+| P1 | Text search | Index is unpacked and opened per segment per query on cold paths | Cache or reuse segment indexes and record search latency and memory cost |
+| P1 | Filtered span aggregation | Collects matching traces and builds a temporary Parquet batch instead of reading segment columns | Read existing materialized columns or a bounded trace-id scan; keep oracle correct |
+| P2 | Hot path filters | Scans hot spans directly with no hot path index | Measure at realistic hot sizes; add an index only if the measured cost blocks the target |
+| P2 | Record queries | JSON decode and allocation dominate wide row scans | Improve projection/typed decode and record before/after without changing query semantics |
+| P2 | Compaction throughput and lag | Single-threaded passes and fixed interval; sustained lag is not measured | Measure sustained ingest plus compaction lag and document the operating envelope |
+
+## Operating loop
+
+1. Pick the top unchecked item from the status tables and rewrite it as a
+   verifiable statement.
+2. For bugs: reproduce on the real surface first, add or keep a failing test,
+   fix the root cause, and rerun the reproduction.
+3. For features: name the data shape and boundary, keep the change small, and
+   verify with unit, integration, and real-surface checks.
+4. For performance: record the baseline scorecard, change one thing, rerun with
+   the oracle passing, and write the result into [benchmarks.md](benchmarks.md).
+5. For deployment: run the health, smoke ingest, query, restart, and restore
+   checks on the actual target before calling it done.
+6. Update this page, rebuild the docs site with `python3 site/build.py`, and
+   commit each verified unit with its evidence.
+
+## Progress log
+
+### 2026-12-19
+
+- Evaris rough edges landed in `339a61a`, `645d704`, and `db00d5a`: empty eval
+  logs, run-scoped sample keys, direct zstd `.eval` parsing, tenant-safe
+  importer, table list API, and the Tables viewer with eval row details.
+- Deployment groundwork landed in `fc7280d`: container build, Compose, release
+  workflow, health probes, graceful shutdown, result cap, error redaction, and
+  the deployment guide. Local container smoke is healthy.
+- Verification: UI typecheck and 271 Vitest tests pass; Evaris fixtures and a
+  direct zstd `.eval` archive load through the importer; Playwright verified
+  Tables rows, row JSON details, trace links, tab navigation, and the empty
+  table state with no console errors.
+
+## Next up
+
+1. Choose the public deployment target, publish the image, and satisfy the
+   deployment definition of done on that host.
+2. Run the full release checklist and tag `v0.1.0` with scorecards attached.
+3. Record a fresh baseline on current `main` for benchmark and perf work.
+4. Close the late-key compaction gap with a regression test.
+5. Run the live GCS smoke test and add operational metrics for the deployed
+   process.

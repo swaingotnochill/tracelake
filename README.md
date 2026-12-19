@@ -143,6 +143,7 @@ the provider chain. The full configuration table is in the
 | [Durability](docs/durability.md) | Publishing, locks, and recovery after a crash |
 | [Benchmarks](docs/benchmarks.md) | Harness, datasets, measured runs, and reporting rules |
 | [Deploy](docs/deploy.md) | Docker Compose, HTTPS, auth, S3/GCS, health probes, and Evaris eval loading |
+| [Goal](docs/goal.md) | Current deployment, gap-closing, and performance goal with status and next steps |
 | [Release](docs/release.md) | Versioning, deployment, security posture, and the checklist |
 | [Chaos tests](docs/chaos.md) | Crash harness, failpoints, invariants, and reports |
 

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Goal - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="evaris-evals.html">Evaris evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+<li><a href="tracelake-gen.html">Synthetic traces</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="otlp.html">OTLP ingest</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="deploy.html">Deploy</a></li>
+<li><a class="active" href="goal.html">Goal</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="tracelake-goal">TraceLake goal</h1>
+<p>Make TraceLake the deployed storage and query backend for Evaris agent traces and Inspect eval results, with remaining correctness gaps closed and measured performance work tracked instead of guessed.</p>
+<p>This is the living goal page. Update the status and progress log as work lands.</p>
+<h2 id="definition-of-done">Definition of done</h2>
+<ul><li>A release container runs at the chosen endpoint behind TLS, with a bearer token, persistent storage, health probes, backup and restore steps, and an upgrade path that has been exercised.</li><li>The Evaris connector loads extracted runs and zstd-compressed <code>.eval</code> archives against that endpoint. The Traces and Tables views show the imported samples, and table queries and aggregates match the source logs.</li><li>Release checks pass on the release commit: format, clippy, tests, Kani, audit, schema tour, and container smoke test.</li><li>Benchmark scorecards are recorded with commit, hardware, dataset shape, store, cache state, and oracle result. Each accepted optimization has a before and after measurement.</li><li>Known limits are listed in <a href="release.html">release.md</a>, and anything deliberately excluded is named here instead of left implicit.</li></ul>
+<h2 id="status">Status</h2>
+<h3 id="1-evaris-rough-edges-done">1. Evaris rough edges: done</h3>
+<table><thead><tr><th>Item</th><th>Where</th><th>Evidence</th></tr></thead><tbody><tr><td>Zero-sample eval logs return 200 with <code>written: 0</code></td><td><code>tracelake-ingest/src/db.rs</code>, server tests</td><td><code>339a61a</code>; empty log test</td></tr><tr><td>Eval rows keyed by <code>{eval_id}:{id}@{epoch}</code> with <code>sample_label</code></td><td><code>tracelake-ingest/src/inspect_ai.rs</code></td><td><code>339a61a</code>; two-run collision test</td></tr><tr><td><code>.eval</code> archives read directly, including zstd zip entries</td><td><code>examples/evaris-evals/ingest.py</code></td><td><code>339a61a</code>; fixture archive parsed and loaded</td></tr><tr><td>Derived trace ids include the eval id; importer honors tenant and token</td><td><code>examples/evaris-evals/ingest.py</code></td><td><code>339a61a</code>, <code>645d704</code>, <code>fc7280d</code></td></tr><tr><td>Table list API and viewer tab for typed tables and eval samples</td><td><code>tracelake-server/src/table_handler.rs</code>, <code>tracelake-ui/src/pages/TablesPage.tsx</code></td><td><code>339a61a</code>, <code>db00d5a</code>; Playwright row/detail/trace-link check</td></tr></tbody></table>
+<h3 id="2-deployment-local-path-done-public-target-open">2. Deployment: local path done, public target open</h3>
+<p>Done in <code>fc7280d</code> and <code>db00d5a</code>:</p>
+<ul><li>Multi-stage <code>Dockerfile</code>, <code>compose.yaml</code>, <code>.dockerignore</code>, and release image workflow.</li><li><code>/health</code> readiness and <code>/health/live</code> liveness probes that bypass auth.</li><li>Graceful SIGTERM and Ctrl-C shutdown that drains requests and closes the hot store.</li><li>Hard result limit cap, redacted internal errors, and a 400 for record aggregate path filters.</li><li>Deployment guide with Compose, Caddy TLS example, S3/GCS settings, and Evaris archive loading.</li><li>Local container <code>tracelake-local</code> is healthy on <code>127.0.0.1:8080</code> with bearer auth and a persistent volume.</li></ul>
+<p>Still open: choose the public host and domain, publish the image, provision storage and secrets, run the backup and restore drill, load Evaris data into that instance, and record the endpoint and operator steps.</p>
+<h3 id="3-remaining-feature-gaps">3. Remaining feature gaps</h3>
+<table><thead><tr><th>Priority</th><th>Gap</th><th>Done when</th></tr></thead><tbody><tr><td>P0</td><td>Public deployment and backup/restore drill</td><td>Health, auth, TLS, ingest, query, UI, restart, restore, and upgrade are demonstrated against the chosen host</td></tr><tr><td>P0</td><td>Release checks and first tag</td><td>CI checks, Kani, audit, smoke benchmark, D1 subset, schema tour, and container smoke all recorded on the tag commit</td></tr><tr><td>P1</td><td>Late keys below the compaction watermark stay hot</td><td>A late span for an already compacted trace is copied into a segment or merged by a deterministic pass, with a regression test and docs update</td></tr><tr><td>P1</td><td>GCS is configuration-tested only</td><td>One live GCS bucket passes ingest, compact, fetch, search, and delete smoke tests</td></tr><tr><td>P1</td><td>Operational metrics</td><td>Ingest, query, compaction, and object-store counters or timings are exposed and documented for the deployed process</td></tr><tr><td>P2</td><td>Client SDK or ingestion ergonomics</td><td>Evaris and other clients have a documented, tested way to ingest spans and eval records beyond raw HTTP</td></tr><tr><td>P2</td><td>Payload preview</td><td>Search lists can show bounded input/output previews without fully deserializing multi-megabyte spans</td></tr><tr><td>Out of scope</td><td>Vector search, SQL, multi-region replication, built-in TLS, its own encryption at rest</td><td>Revisit only when a concrete consumer needs it</td></tr></tbody></table>
+<h3 id="4-performance-backlog">4. Performance backlog</h3>
+<p>Every item starts with a recorded baseline and a named metric. Use the harness and reporting rules in <a href="benchmarks.html">benchmarks.md</a>.</p>
+<table><thead><tr><th>Priority</th><th>Workload</th><th>Current limit to attack</th><th>Target or acceptance</th></tr></thead><tbody><tr><td>P0</td><td>Baseline on release head</td><td>Current recorded runs predate the recent commits and use memory stores</td><td>Record smoke, D1 subset, schema tour, and local-store smoke with commit and hardware</td></tr><tr><td>P0</td><td>Cold object-store reads</td><td>S3/MinIO and live GCS runs have no measured latency or operation counts</td><td>Run the harness against MinIO and record cold fetch/search latency and GET counts</td></tr><tr><td>P1</td><td>Structural search over compacted traces</td><td>Reads whole packs and applies status/model filters after decode</td><td>Reduce pack bytes read per filtered search and record before/after on disclosed corpus</td></tr><tr><td>P1</td><td>Text search</td><td>Index is unpacked and opened per segment per query on cold paths</td><td>Cache or reuse segment indexes and record search latency and memory cost</td></tr><tr><td>P1</td><td>Filtered span aggregation</td><td>Collects matching traces and builds a temporary Parquet batch instead of reading segment columns</td><td>Read existing materialized columns or a bounded trace-id scan; keep oracle correct</td></tr><tr><td>P2</td><td>Hot path filters</td><td>Scans hot spans directly with no hot path index</td><td>Measure at realistic hot sizes; add an index only if the measured cost blocks the target</td></tr><tr><td>P2</td><td>Record queries</td><td>JSON decode and allocation dominate wide row scans</td><td>Improve projection/typed decode and record before/after without changing query semantics</td></tr><tr><td>P2</td><td>Compaction throughput and lag</td><td>Single-threaded passes and fixed interval; sustained lag is not measured</td><td>Measure sustained ingest plus compaction lag and document the operating envelope</td></tr></tbody></table>
+<h2 id="operating-loop">Operating loop</h2>
+<ol><li>Pick the top unchecked item from the status tables and rewrite it as a verifiable statement.</li><li>For bugs: reproduce on the real surface first, add or keep a failing test, fix the root cause, and rerun the reproduction.</li><li>For features: name the data shape and boundary, keep the change small, and verify with unit, integration, and real-surface checks.</li><li>For performance: record the baseline scorecard, change one thing, rerun with the oracle passing, and write the result into <a href="benchmarks.html">benchmarks.md</a>.</li><li>For deployment: run the health, smoke ingest, query, restart, and restore checks on the actual target before calling it done.</li><li>Update this page, rebuild the docs site with <code>python3 site/build.py</code>, and commit each verified unit with its evidence.</li></ol>
+<h2 id="progress-log">Progress log</h2>
+<h3 id="2026-12-19">2026-12-19</h3>
+<ul><li>Evaris rough edges landed in <code>339a61a</code>, <code>645d704</code>, and <code>db00d5a</code>: empty eval logs, run-scoped sample keys, direct zstd <code>.eval</code> parsing, tenant-safe importer, table list API, and the Tables viewer with eval row details.</li><li>Deployment groundwork landed in <code>fc7280d</code>: container build, Compose, release workflow, health probes, graceful shutdown, result cap, error redaction, and the deployment guide. Local container smoke is healthy.</li><li>Verification: UI typecheck and 271 Vitest tests pass; Evaris fixtures and a direct zstd <code>.eval</code> archive load through the importer; Playwright verified Tables rows, row JSON details, trace links, tab navigation, and the empty table state with no console errors.</li></ul>
+<h2 id="next-up">Next up</h2>
+<ol><li>Choose the public deployment target, publish the image, and satisfy the deployment definition of done on that host.</li><li>Run the full release checklist and tag <code>v0.1.0</code> with scorecards attached.</li><li>Record a fresh baseline on current <code>main</code> for benchmark and perf work.</li><li>Close the late-key compaction gap with a regression test.</li><li>Run the live GCS smoke test and add operational metrics for the deployed process.</li></ol>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>
