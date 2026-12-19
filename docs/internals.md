@@ -21,6 +21,7 @@ summary. It follows the decisions a maintainer has to make.
 | `tracelake-ingest/src/ingest.rs` | Ingest errors and validation boundary |
 | `tracelake-ingest/src/inspect_ai.rs` | inspect-ai log to `inspect_ai_samples` rows |
 | `tracelake-compact/src/compactor.rs` | Trace compaction, grouping, splitting, segment writes, rewrite |
+| `tracelake-compact/src/lifecycle.rs` | Compaction lifecycle state machine, phases, events, invariants |
 | `tracelake-compact/src/record_compactor.rs` | Record compaction, migration, rewrite |
 | `tracelake-compact/src/manifest_writer.rs` | Manifest read, generation fence, conditional publish |
 | `tracelake-compact/src/column_writer.rs` | Span and record Arrow batches and Parquet |
