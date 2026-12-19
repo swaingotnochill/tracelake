@@ -5,6 +5,7 @@ import { HomePage, NotFoundPage, RouteError } from "./pages/Fallbacks";
 import { ComparePage } from "./pages/ComparePage";
 import { SearchPage } from "./pages/SearchPage";
 import { TracePage } from "./pages/TracePage";
+import { TablesPage } from "./pages/TablesPage";
 
 // Every page is under /ui (where the server serves the app). Namespace pages
 // sit below /t/ so that a tenant can be called anything, even "assets".
@@ -34,7 +35,17 @@ const compareRoute = createRoute({
   component: ComparePage,
 });
 
-const routeTree = rootRoute.addChildren([homeRoute, namespaceRoute, traceRoute, compareRoute]);
+const tablesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/t/$tenant/$namespace/tables",
+  validateSearch: (search: Record<string, unknown>): { table?: string } => {
+    const table = typeof search.table === "string" && search.table.length > 0 ? search.table : undefined;
+    return table ? { table } : {};
+  },
+  component: TablesPage,
+});
+
+const routeTree = rootRoute.addChildren([homeRoute, namespaceRoute, traceRoute, compareRoute, tablesRoute]);
 
 export const router = createRouter({
   routeTree,

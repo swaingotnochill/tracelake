@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, REQUEST_TIMEOUT_MS, getToken, request, setToken } from "./client";
-import { isNamespaceList, isNamespaceSchema, isSearchPage, isTrace } from "./shapes";
+import { isNamespaceList, isNamespaceSchema, isRecord, isRecordList, isSearchPage, isTableList, isTableSchema, isTrace } from "./shapes";
 
 /** Accepts any JSON, for the tests that are not about the answer's shape. */
 const anything = { accept: (_body: unknown): _body is unknown => true };
@@ -157,6 +157,14 @@ describe("answer shapes", () => {
     expect(isNamespaceSchema({ paths: {}, models: [], tags: [], span_types: [], score_names: [] })).toBe(true);
     expect(isTrace({ tenant_id: "acme", namespace: "prod", trace_id: "t", spans: [span, { ...span, span_type: { custom: "x" }, tokens: { prompt: 1, completion: 2, total: 3 }, cost_usd: 0.1, tags: ["a"], scores: [] }] })).toBe(true);
     expect(isTrace({ spans: [] })).toBe(true);
+    expect(isTableList({ tables: ["inspect_ai_samples"] })).toBe(true);
+    expect(isTableList({ tables: [1] })).toBe(false);
+    expect(isTableSchema({ version: 1, table: "inspect_ai_samples", primary_key: "sample_id", fields: [{ name: "sample_id", field_type: "string", required: false }] })).toBe(true);
+    expect(isTableSchema({ version: 1, table: "inspect_ai_samples", primary_key: "sample_id", fields: [{ name: "sample_id" }] })).toBe(false);
+    expect(isRecordList({ records: [{ sample_id: "e:1@1" }], scanned_segments: 1, pruned_segments: 0 })).toBe(true);
+    expect(isRecordList({ records: [], scanned_segments: 1 })).toBe(false);
+    expect(isRecord({ sample_id: "e:1@1" })).toBe(true);
+    expect(isRecord([])).toBe(false);
   });
 
   it("refuses anything a page would trip over", () => {

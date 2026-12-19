@@ -1,7 +1,7 @@
 import { type QueryClient, infiniteQueryOptions, queryOptions } from "@tanstack/react-query";
 import type { SearchRequest } from "../lib/filters";
 import { request } from "./client";
-import { isDeletedTrace, isNamespaceList, isNamespaceSchema, isSearchPage, isTrace, isWhoami } from "./shapes";
+import { isDeletedTrace, isNamespaceList, isNamespaceSchema, isRecord, isRecordList, isSearchPage, isTableList, isTableSchema, isTrace, isWhoami } from "./shapes";
 import type { SearchPage } from "./types";
 
 const NAMESPACE_REFRESH_MS = 10_000;
@@ -112,3 +112,40 @@ export function forgetTrace(client: QueryClient, tenant: string, namespace: stri
   client.removeQueries({ queryKey: ["trace", tenant, namespace, traceId] });
   void client.invalidateQueries({ queryKey: ["namespaces"] });
 }
+
+const tablePath = (tenant: string, namespace: string, table: string) =>
+  `/v1/tables/${segment(tenant)}/${segment(namespace)}/${segment(table)}`;
+
+/** Registered tables of one namespace. */
+export const tablesQuery = (tenant: string, namespace: string) =>
+  queryOptions({
+    queryKey: ["tables", tenant, namespace],
+    queryFn: ({ signal }) => request(`/v1/tables/${segment(tenant)}/${segment(namespace)}`, { signal, accept: isTableList }),
+    staleTime: 30_000,
+  });
+
+export const tableSchemaQuery = (tenant: string, namespace: string, table: string) =>
+  queryOptions({
+    queryKey: ["table-schema", tenant, namespace, table],
+    queryFn: ({ signal }) => request(`${tablePath(tenant, namespace, table)}/schema`, { signal, accept: isTableSchema }),
+    staleTime: SCHEMA_STALE_MS,
+    gcTime: SCHEMA_STALE_MS,
+  });
+
+export const tableRecordsQuery = (tenant: string, namespace: string, table: string, projection: string[], limit: number) =>
+  queryOptions({
+    queryKey: ["table-records", tenant, namespace, table, projection, limit],
+    queryFn: ({ signal }) =>
+      request(`${tablePath(tenant, namespace, table)}/query`, {
+        method: "POST",
+        body: { projection, limit },
+        signal,
+        accept: isRecordList,
+      }),
+  });
+
+export const tableRecordQuery = (tenant: string, namespace: string, table: string, recordId: string) =>
+  queryOptions({
+    queryKey: ["table-record", tenant, namespace, table, recordId],
+    queryFn: ({ signal }) => request(`${tablePath(tenant, namespace, table)}/records/${segment(recordId)}`, { signal, accept: isRecord }),
+  });

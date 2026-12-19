@@ -6,6 +6,7 @@ import { namespacesQuery, schemaQuery, searchQuery } from "../api/queries";
 import type { NamespaceSchema, SearchFilters, SearchSort, SortBy, TraceRow } from "../api/types";
 import type { Choices } from "../components/FilterEditor";
 import { FilterBar } from "../components/FilterBar";
+import { NamespaceTabs } from "../components/NamespaceTabs";
 import { type ResultsState, ResultsTable } from "../components/ResultsTable";
 import { fitToTypes, searchRequest, sortSpec } from "../lib/filters";
 import { useTitle } from "../lib/hooks";
@@ -70,6 +71,8 @@ export function SearchPage() {
           <span className="crumb-separator">/</span>
           <span data-testid="namespace-title">{namespace}</span>
         </h1>
+        <span className="spacer" />
+        <NamespaceTabs tenant={tenant} namespace={namespace} active="traces" />
       </div>
       <FilterBar filters={filters} choices={choices} ignored={ignored} onChange={setFilters} onClear={() => go({ ...sort })} />
       {ticked.length > 0 ? (

@@ -2,7 +2,7 @@
 // from something that is not a TraceLake server (a proxy's page, an older or
 // newer API) is reported as such instead of breaking the page while drawing.
 
-import type { DeletedTrace, NamespaceList, NamespaceSchema, SearchPage, Trace, Whoami } from "./types";
+import type { DeletedTrace, NamespaceList, NamespaceSchema, RecordList, SearchPage, TableList, TableRecord, TableSchema, Trace, Whoami } from "./types";
 
 type Fields = Record<string, unknown>;
 
@@ -104,4 +104,33 @@ export function isWhoami(body: unknown): body is Whoami {
 
 export function isDeletedTrace(body: unknown): body is DeletedTrace {
   return isObject(body) && isCount(body.deleted_spans);
+}
+
+export function isTableList(body: unknown): body is TableList {
+  return isObject(body) && isTextList(body.tables);
+}
+
+export function isTableSchema(body: unknown): body is TableSchema {
+  return (
+    isObject(body) &&
+    isCount(body.version) &&
+    isText(body.table) &&
+    isText(body.primary_key) &&
+    Array.isArray(body.fields) &&
+    body.fields.every((field) => isObject(field) && isText(field.name) && isText(field.field_type) && isFlag(field.required))
+  );
+}
+
+export function isRecordList(body: unknown): body is RecordList {
+  return (
+    isObject(body) &&
+    Array.isArray(body.records) &&
+    body.records.every(isObject) &&
+    isCount(body.scanned_segments) &&
+    isCount(body.pruned_segments)
+  );
+}
+
+export function isRecord(body: unknown): body is TableRecord {
+  return isObject(body);
 }

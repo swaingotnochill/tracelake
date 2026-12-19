@@ -229,3 +229,34 @@ export interface Whoami {
 export interface DeletedTrace {
   deleted_spans: number;
 }
+
+export type TableFieldType = "string" | "i64" | "f64" | "bool" | "json" | "timestamp" | string;
+
+export interface TableField {
+  name: string;
+  field_type: TableFieldType;
+  required: boolean;
+  default?: unknown;
+}
+
+/** GET /v1/tables/{tenant}/{namespace}/{table}/schema. */
+export interface TableSchema {
+  version: number;
+  table: string;
+  primary_key: string;
+  fields: TableField[];
+}
+
+/** GET /v1/tables/{tenant}/{namespace}. */
+export interface TableList {
+  tables: string[];
+}
+
+export type TableRecord = Record<string, unknown>;
+
+/** POST /v1/tables/{tenant}/{namespace}/{table}/query. */
+export interface RecordList {
+  records: TableRecord[];
+  scanned_segments: number;
+  pruned_segments: number;
+}
