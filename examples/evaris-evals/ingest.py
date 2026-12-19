@@ -367,6 +367,7 @@ def span(
 def sample_spans(
     sample: dict[str, Any],
     log: dict[str, Any],
+    tenant: str,
     namespace: str,
     source: str,
     created_fallback: str | None,
@@ -432,7 +433,7 @@ def sample_spans(
 
     spans = [
         span(
-            tenant=TENANT,
+            tenant=tenant,
             namespace=namespace,
             trace_id=trace_id,
             span_id="sample-root",
@@ -517,7 +518,7 @@ def sample_spans(
             model_name_text = str(model or raw_model or "model")
             spans.append(
                 span(
-                    tenant=TENANT,
+                    tenant=tenant,
                     namespace=namespace,
                     trace_id=trace_id,
                     span_id=f"model-{slug(str(event.get('uuid') or len(spans)))}",
@@ -566,7 +567,7 @@ def sample_spans(
             attributes["inspect.parent_id"] = str(info["parent_event"])
         spans.append(
             span(
-                tenant=TENANT,
+                tenant=tenant,
                 namespace=namespace,
                 trace_id=trace_id,
                 span_id=info["span_id"],
@@ -587,7 +588,7 @@ def sample_spans(
 
 
 def run_spans_for_empty_eval(
-    log: dict[str, Any], namespace: str, source: str
+    log: dict[str, Any], tenant: str, namespace: str, source: str
 ) -> list[dict[str, Any]]:
     spec = log.get("eval", {}) if isinstance(log.get("eval"), dict) else {}
     task = spec.get("task") or "eval"
@@ -602,7 +603,7 @@ def run_spans_for_empty_eval(
     )
     return [
         span(
-            tenant=TENANT,
+            tenant=tenant,
             namespace=namespace,
             trace_id="eval-run",
             span_id="eval-run-root",
@@ -709,10 +710,10 @@ def main() -> int:
         spans: list[dict[str, Any]] = []
         for sample in log.get("samples", []) or []:
             spans.extend(
-                sample_spans(sample, log, namespace, source_name, created)
+                sample_spans(sample, log, args.tenant, namespace, source_name, created)
             )
         if not spans:
-            spans = run_spans_for_empty_eval(log, namespace, source_name)
+            spans = run_spans_for_empty_eval(log, args.tenant, namespace, source_name)
         if spans:
             written = post_json(
                 args.server,
