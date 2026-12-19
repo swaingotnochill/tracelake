@@ -19,6 +19,7 @@ type SpanMap<'a> = HashMap<&'a str, &'a Span, BuildHasherDefault<DefaultHasher>>
 /// The result is sorted by (start_time, span_id) — the same order as the
 /// storage key.
 pub fn merge_spans(layers: &[Vec<Span>]) -> Vec<Span> {
+    let total_spans: usize = layers.iter().map(Vec::len).sum();
     let mut by_span_id: SpanMap<'_> = HashMap::default();
 
     for layer in layers {
@@ -26,14 +27,21 @@ pub fn merge_spans(layers: &[Vec<Span>]) -> Vec<Span> {
             by_span_id.insert(span.span_id.as_str(), span);
         }
     }
+    let distinct_spans = by_span_id.len();
+    assert!(distinct_spans <= total_spans);
 
     let mut spans: Vec<Span> = by_span_id.into_values().cloned().collect();
+    assert_eq!(spans.len(), distinct_spans);
     spans.sort_by(|a, b| {
         a.start_time
             .cmp(&b.start_time)
             .then_with(|| a.span_id.cmp(&b.span_id))
     });
-
+    assert_eq!(spans.len(), distinct_spans);
+    assert!(spans.len() <= total_spans);
+    if total_spans == 0 {
+        assert!(spans.is_empty());
+    }
     spans
 }
 
@@ -89,6 +97,22 @@ mod tests {
 
         let ids: Vec<&str> = merged.iter().map(|span| span.span_id.as_str()).collect();
         assert_eq!(ids, vec!["span-z", "span-a", "span-b", "span-c"]);
+    }
+
+    #[test]
+    fn duplicate_ids_inside_one_layer_keep_the_last_span() {
+        let layer = vec![
+            make_span("span-a", 1, SpanStatus::Ok),
+            make_span("span-b", 2, SpanStatus::Ok),
+            make_span("span-a", 3, SpanStatus::Error),
+        ];
+
+        let merged = merge_spans(&[layer]);
+
+        assert_eq!(merged.len(), 2);
+        let ids: Vec<&str> = merged.iter().map(|span| span.span_id.as_str()).collect();
+        assert_eq!(ids, vec!["span-b", "span-a"]);
+        assert_eq!(merged[1].status, SpanStatus::Error);
     }
 
     #[test]

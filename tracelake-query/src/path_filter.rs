@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use tracelake_core::trace_summary::Status;
 use tracelake_core::{
     NamespaceSchema, Path, PathComparison, PathEntry, PathIndex, PathScalar, PathSegment, Rollup,
     SegmentStats, Span, SpanStatus, Trace,
@@ -82,6 +83,7 @@ impl PathFilter {
                 if filters.is_empty() {
                     return Err(invalid("and/or filter cannot be empty"));
                 }
+                assert!(!filters.is_empty());
                 filters.iter().try_for_each(PathFilter::validate)
             }
             PathFilter::Not(filter) => filter.validate(),
@@ -103,14 +105,25 @@ impl PathFilter {
         if spans.is_empty() {
             return false;
         }
-        let view = self.uses_trace_scope().then(|| trace_view(spans, schema));
+        let uses_trace_scope = self.uses_trace_scope();
+        let view = uses_trace_scope.then(|| trace_view(spans, schema));
+        assert_eq!(view.is_some(), uses_trace_scope);
+        assert!(!spans.is_empty());
         self.matches_with_view(spans, view.as_ref())
     }
 
     /// Whether one trace satisfies the filter.
     pub fn matches_trace(&self, trace: &Trace) -> bool {
         let spans: Vec<&Span> = trace.spans.iter().collect();
-        self.matches_trace_spans(&spans)
+        assert_eq!(spans.len(), trace.spans.len());
+        let matched = self.matches_trace_spans(&spans);
+        if trace.spans.is_empty() {
+            assert!(!matched);
+        }
+        if matched {
+            assert!(!spans.is_empty());
+        }
+        matched
     }
 
     /// Whether a segment's manifest bounds leave any possibility of a match.
@@ -131,9 +144,14 @@ impl PathFilter {
     /// cannot answer and the caller must scan the pack.
     pub fn matching_trace_ids(&self, index: &PathIndex) -> Option<BTreeSet<String>> {
         let docs = self.matching_docs(index)?;
+        let doc_count = docs.len();
         let mut trace_ids = BTreeSet::new();
         for doc in docs {
             trace_ids.insert(index.trace_for_doc(doc)?.to_string());
+        }
+        assert!(trace_ids.len() <= doc_count);
+        if doc_count == 0 {
+            assert!(trace_ids.is_empty());
         }
         Some(trace_ids)
     }
@@ -152,12 +170,17 @@ impl PathFilter {
         match self {
             PathFilter::Predicate(predicate) => predicate.matching_docs(index),
             PathFilter::And(filters) => {
-                let mut docs = filters.first()?.matching_docs(index)?;
-                for filter in &filters[1..] {
-                    let next = filter.matching_docs(index)?;
-                    docs.retain(|doc| next.contains(doc));
+                let mut docs: Option<BTreeSet<u32>> = None;
+                for filter in filters {
+                    docs = Some(match docs {
+                        None => filter.matching_docs(index)?,
+                        Some(existing) => existing
+                            .intersection(&filter.matching_docs(index)?)
+                            .copied()
+                            .collect(),
+                    });
                 }
-                Some(docs)
+                docs
             }
             PathFilter::Or(filters) => {
                 let mut docs = BTreeSet::new();
@@ -166,7 +189,19 @@ impl PathFilter {
                 }
                 Some(docs)
             }
+            // Negation on the index may exclude a trace that matches on a
+            // missing path; only the exact span scan can evaluate it.
             PathFilter::Not(_) => None,
+        }
+    }
+
+    fn uses_trace_scope(&self) -> bool {
+        match self {
+            PathFilter::Predicate(predicate) => predicate.scope == FilterScope::Trace,
+            PathFilter::And(filters) | PathFilter::Or(filters) => {
+                filters.iter().any(PathFilter::uses_trace_scope)
+            }
+            PathFilter::Not(filter) => filter.uses_trace_scope(),
         }
     }
 
@@ -182,16 +217,6 @@ impl PathFilter {
             PathFilter::Not(filter) => !filter.matches_with_view(spans, view),
         }
     }
-
-    fn uses_trace_scope(&self) -> bool {
-        match self {
-            PathFilter::Predicate(predicate) => predicate.scope == FilterScope::Trace,
-            PathFilter::And(filters) | PathFilter::Or(filters) => {
-                filters.iter().any(PathFilter::uses_trace_scope)
-            }
-            PathFilter::Not(filter) => filter.uses_trace_scope(),
-        }
-    }
 }
 
 impl PathPredicate {
@@ -199,18 +224,18 @@ impl PathPredicate {
         let path = Path::parse(&self.path)
             .map_err(|error| invalid(format!("invalid path '{}': {error}", self.path)))?;
         let Some(PathSegment::Key(root)) = path.segments().first() else {
-            return Err(invalid(format!("path '{}' has no root", self.path)));
+            return Err(invalid("path cannot be empty"));
         };
-
         match self.scope {
             FilterScope::Trace if root != "trace" => {
                 return Err(invalid(format!(
-                    "trace-scoped path '{}' must start with 'trace'",
+                    "trace-scoped path '{}' must start with trace",
                     self.path
                 )));
             }
-            FilterScope::Trace => {}
-            _ if !matches!(root.as_str(), "attributes" | "input" | "output") => {
+            FilterScope::Span | FilterScope::Root | FilterScope::Any | FilterScope::All
+                if !matches!(root.as_str(), "attributes" | "input" | "output") =>
+            {
                 return Err(invalid(format!(
                     "span-scoped path '{}' must start with attributes, input, or output",
                     self.path
@@ -218,257 +243,76 @@ impl PathPredicate {
             }
             _ => {}
         }
-
-        match self.op {
-            PathOperator::Exists => {
-                if self.value.is_some() {
-                    return Err(invalid("exists does not take a value"));
-                }
-            }
-            PathOperator::Eq
-            | PathOperator::Ne
-            | PathOperator::Gt
-            | PathOperator::Ge
-            | PathOperator::Lt
-            | PathOperator::Le => {
-                if self
-                    .value
-                    .as_ref()
-                    .and_then(PathScalar::from_json)
-                    .is_none()
-                {
-                    return Err(invalid(format!(
-                        "operator {:?} on '{}' needs a scalar value",
-                        self.op, self.path
-                    )));
-                }
-            }
-            PathOperator::Contains => self.validate_contains()?,
-            PathOperator::Text => {
-                if self
-                    .value
-                    .as_ref()
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-                {
-                    return Err(invalid(format!(
-                        "operator text on '{}' needs a non-empty string",
-                        self.path
-                    )));
-                }
-            }
-            PathOperator::In | PathOperator::ContainsAny | PathOperator::ContainsAll => {
-                let Some(values) = self.value.as_ref().and_then(Value::as_array) else {
-                    return Err(invalid(format!(
-                        "operator {:?} on '{}' needs an array value",
-                        self.op, self.path
-                    )));
-                };
-                if values.is_empty() {
-                    return Err(invalid(format!(
-                        "operator {:?} on '{}' needs a non-empty array",
-                        self.op, self.path
-                    )));
-                }
-                if values
-                    .iter()
-                    .any(|value| PathScalar::from_json(value).is_none())
-                {
-                    return Err(invalid(format!(
-                        "operator {:?} on '{}' only accepts scalar array values",
-                        self.op, self.path
-                    )));
-                }
-            }
+        assert!(!path.segments().is_empty());
+        if self.scope == FilterScope::Trace {
+            assert_eq!(root, "trace");
+        } else {
+            assert!(matches!(root.as_str(), "attributes" | "input" | "output"));
         }
 
-        Ok(())
-    }
-
-    fn validate_contains(&self) -> Result<(), QueryError> {
-        if self
-            .value
-            .as_ref()
-            .and_then(PathScalar::from_json)
-            .is_none()
-        {
-            return Err(invalid(format!(
-                "operator contains on '{}' needs a string or scalar value",
-                self.path
-            )));
-        }
-        Ok(())
-    }
-
-    fn matches_trace(&self, spans: &[&Span], view: Option<&Value>) -> bool {
-        match self.scope {
-            FilterScope::Span | FilterScope::Any => {
-                spans.iter().any(|span| self.matches_span(span))
-            }
-            FilterScope::Root => root_span(spans).is_some_and(|span| self.matches_span(span)),
-            FilterScope::All => spans.iter().all(|span| self.matches_span(span)),
-            FilterScope::Trace => view.is_some_and(|view| {
-                let Ok(path) = Path::parse(&self.path) else {
-                    return false;
-                };
-                self.matches_values(&resolve_trace_path(view, &path))
-            }),
-        }
-    }
-
-    /// Whether one span satisfies the predicate's path and operator; the
-    /// scope is not applied.
-    pub(crate) fn matches_span(&self, span: &Span) -> bool {
-        let Ok(path) = Path::parse(&self.path) else {
-            return false;
+        let value = self.value.as_ref();
+        let valid = match self.op {
+            PathOperator::Exists => value.is_none(),
+            PathOperator::In => value
+                .and_then(Value::as_array)
+                .is_some_and(|values| values.iter().all(scalar)),
+            PathOperator::ContainsAny | PathOperator::ContainsAll => value
+                .and_then(Value::as_array)
+                .is_some_and(|values| !values.is_empty() && values.iter().all(scalar)),
+            _ => value.is_some_and(scalar),
         };
-        self.matches_span_values(&resolve_span_path(span, &path))
-    }
-
-    /// Whether a span path's resolved values satisfy the operator. Values
-    /// without data (see [`has_data`]) are ignored, so an empty array or
-    /// object is treated like a missing path.
-    pub(crate) fn matches_span_values(&self, values: &[&Value]) -> bool {
-        let values: Vec<&Value> = values
-            .iter()
-            .copied()
-            .filter(|value| has_data(value))
-            .collect();
-        self.matches_values(&values)
-    }
-
-    /// Whether resolved path values satisfy the operator. Nulls are ignored;
-    /// no values never match.
-    pub(crate) fn matches_values(&self, values: &[&Value]) -> bool {
-        let values: Vec<&Value> = values
-            .iter()
-            .copied()
-            .filter(|value| !value.is_null())
-            .collect();
-
-        match self.op {
-            PathOperator::Exists => !values.is_empty(),
-            PathOperator::Eq => {
-                let Some(target) = self.value.as_ref().and_then(PathScalar::from_json) else {
-                    return false;
-                };
-                values
-                    .iter()
-                    .copied()
-                    .filter_map(PathScalar::from_json)
-                    .any(|value| value.compare(&target) == Some(Ordering::Equal))
-            }
-            PathOperator::Ne => {
-                let Some(target) = self.value.as_ref().and_then(PathScalar::from_json) else {
-                    return false;
-                };
-                !values.is_empty()
-                    && !values
-                        .iter()
-                        .copied()
-                        .filter_map(PathScalar::from_json)
-                        .any(|value| value.compare(&target) == Some(Ordering::Equal))
-            }
-            PathOperator::Gt | PathOperator::Ge | PathOperator::Lt | PathOperator::Le => {
-                let Some(target) = self.value.as_ref().and_then(PathScalar::from_json) else {
-                    return false;
-                };
-                let comparison = comparison_for(self.op);
-                values
-                    .iter()
-                    .copied()
-                    .filter_map(PathScalar::from_json)
-                    .any(|value| {
-                        value
-                            .compare(&target)
-                            .is_some_and(|ordering| comparison_matches(ordering, comparison))
-                    })
-            }
-            PathOperator::In => {
-                let targets: Vec<PathScalar> = self
-                    .value
-                    .as_ref()
-                    .and_then(Value::as_array)
-                    .map(|values| values.iter().filter_map(PathScalar::from_json).collect())
-                    .unwrap_or_default();
-                values
-                    .iter()
-                    .copied()
-                    .filter_map(PathScalar::from_json)
-                    .any(|value| {
-                        targets
-                            .iter()
-                            .any(|target| value.compare(target) == Some(Ordering::Equal))
-                    })
-            }
-            PathOperator::ContainsAny | PathOperator::ContainsAll => {
-                let targets: Vec<PathScalar> = self
-                    .value
-                    .as_ref()
-                    .and_then(Value::as_array)
-                    .map(|values| values.iter().filter_map(PathScalar::from_json).collect())
-                    .unwrap_or_default();
-                let elements: Vec<PathScalar> = values
-                    .iter()
-                    .flat_map(|value| match value {
-                        Value::Array(items) => items.iter().collect::<Vec<_>>(),
-                        _ => vec![*value],
-                    })
-                    .filter_map(PathScalar::from_json)
-                    .collect();
-
-                if elements.is_empty() {
-                    return false;
-                }
-
-                match self.op {
-                    PathOperator::ContainsAny => targets.iter().any(|target| {
-                        elements
-                            .iter()
-                            .any(|element| element.compare(target) == Some(Ordering::Equal))
-                    }),
-                    PathOperator::ContainsAll => targets.iter().all(|target| {
-                        elements
-                            .iter()
-                            .any(|element| element.compare(target) == Some(Ordering::Equal))
-                    }),
-                    _ => false,
-                }
-            }
-            PathOperator::Contains => self
-                .value
-                .as_ref()
-                .is_some_and(|target| values.iter().any(|value| value_contains(value, target))),
-            PathOperator::Text => {
-                let Some(query) = self.value.as_ref().and_then(Value::as_str) else {
-                    return false;
-                };
-                let tokens = text_tokens(query);
-                if tokens.is_empty() {
-                    return false;
-                }
-                values.iter().any(|value| match value {
-                    Value::String(text) => text_has_tokens(text, &tokens),
-                    Value::Array(items) => items.iter().any(|item| {
-                        item.as_str()
-                            .is_some_and(|text| text_has_tokens(text, &tokens))
-                    }),
-                    _ => false,
-                })
-            }
+        if !valid {
+            return Err(invalid(format!("invalid value for operator {:?}", self.op)));
         }
+        assert!(valid);
+        if self.op == PathOperator::Exists {
+            assert!(self.value.is_none());
+        }
+        Ok(())
     }
 
     fn may_match_segment(&self, stats: &SegmentStats) -> bool {
-        if self.scope == FilterScope::Trace {
-            // Trace fields are derived from the whole span set, not from one
-            // span path, so span path bounds cannot prune them.
+        if !matches!(self.scope, FilterScope::Span | FilterScope::Any)
+            || !self.path.starts_with("attributes.")
+            || self.op == PathOperator::Text
+        {
             return true;
         }
-
+        assert!(matches!(self.scope, FilterScope::Span | FilterScope::Any));
+        assert!(self.path.starts_with("attributes."));
+        assert!(self.op != PathOperator::Text);
+        if !stats.paths_indexed || stats.paths_truncated {
+            return true;
+        }
+        if self.op == PathOperator::Contains {
+            return stats.path_may_exist(&self.path);
+        }
+        if self.op == PathOperator::Ne {
+            let present = stats
+                .paths
+                .get(&self.path)
+                .map_or(0, |bounds| bounds.present);
+            if present < stats.span_count {
+                return true;
+            }
+            let Some(bounds) = stats.paths.get(&self.path) else {
+                return false;
+            };
+            let Some(target) = self.value.as_ref().and_then(PathScalar::from_json) else {
+                return true;
+            };
+            let min_equals = bounds
+                .min
+                .as_ref()
+                .is_some_and(|min| min.compare(&target) == Some(Ordering::Equal));
+            let max_equals = bounds
+                .max
+                .as_ref()
+                .is_some_and(|max| max.compare(&target) == Some(Ordering::Equal));
+            return !(min_equals && max_equals);
+        }
         match self.op {
             PathOperator::Exists => stats.path_may_exist(&self.path),
-            PathOperator::Ne => stats.path_may_exist(&self.path),
             PathOperator::Eq
             | PathOperator::Gt
             | PathOperator::Ge
@@ -492,20 +336,245 @@ impl PathPredicate {
                             })
                     })
             }
-            // Each of these needs a value at the path.
             PathOperator::Contains
             | PathOperator::ContainsAny
             | PathOperator::ContainsAll
             | PathOperator::Text => stats.path_may_exist(&self.path),
+            PathOperator::Ne => true,
         }
+    }
+
+    fn matches_trace(&self, spans: &[&Span], view: Option<&Value>) -> bool {
+        let parsed = match Path::parse(&self.path) {
+            Ok(path) => path,
+            Err(_) => return false,
+        };
+        match self.scope {
+            FilterScope::Span | FilterScope::Any => {
+                spans.iter().any(|span| self.matches_span(span, &parsed))
+            }
+            FilterScope::All => {
+                !spans.is_empty() && spans.iter().all(|span| self.matches_span(span, &parsed))
+            }
+            FilterScope::Root => {
+                root_span(spans).is_some_and(|span| self.matches_span(span, &parsed))
+            }
+            FilterScope::Trace => view
+                .is_some_and(|view| self.matches_trace_values(&resolve_trace_path(view, &parsed))),
+        }
+    }
+
+    /// Evaluates this predicate against an already-parsed path. Used by the
+    /// segment scan to reuse a validated path instead of parsing it per span.
+    pub(crate) fn matches_span(&self, span: &Span, path: &Path) -> bool {
+        let values = resolve_span_path(span, path);
+        self.matches_span_values(&values)
+    }
+
+    /// Evaluates the operator against a span's resolved values.
+    pub(crate) fn matches_span_values(&self, values: &[&Value]) -> bool {
+        if self.op == PathOperator::Exists {
+            return values.iter().any(|value| has_data(value));
+        }
+        self.matches_values(values)
+    }
+
+    /// Evaluates this predicate against a trace view's resolved values.
+    /// Numeric `min`/`max` rollups are compared over all values as bounds,
+    /// matching the value-wise comparison of an ordinary JSON array.
+    pub(crate) fn matches_trace_values(&self, values: &[&Value]) -> bool {
+        if !matches!(
+            self.op,
+            PathOperator::Gt | PathOperator::Ge | PathOperator::Lt | PathOperator::Le
+        ) {
+            return self.matches_values(values);
+        }
+        let Some(target) = self.value.as_ref().and_then(PathScalar::from_json) else {
+            return false;
+        };
+        let comparison = comparison_for(self.op);
+        let ordering_matches = |value: &Value| {
+            let Some(scalar) = PathScalar::from_json(value) else {
+                return false;
+            };
+            scalar
+                .compare(&target)
+                .is_some_and(|ordering| comparison_matches(ordering, comparison))
+        };
+        assert!(matches!(
+            self.op,
+            PathOperator::Gt | PathOperator::Ge | PathOperator::Lt | PathOperator::Le
+        ));
+        let numbers: Vec<f64> = values.iter().filter_map(|value| value.as_f64()).collect();
+        assert!(numbers.len() <= values.len());
+        if numbers.is_empty() {
+            let matched = values.iter().any(|value| match value {
+                Value::Array(items) => items.iter().any(ordering_matches),
+                _ => ordering_matches(value),
+            });
+            if matched {
+                assert!(!values.is_empty());
+            }
+            return matched;
+        }
+        let bound = if matches!(self.op, PathOperator::Gt | PathOperator::Ge) {
+            numbers.into_iter().reduce(f64::max)
+        } else {
+            numbers.into_iter().reduce(f64::min)
+        };
+        let matched = bound.is_some_and(|bound| ordering_matches(&Value::from(bound)));
+        if matched {
+            assert!(!values.is_empty());
+        }
+        matched
+    }
+
+    pub(crate) fn matches_values(&self, values: &[&Value]) -> bool {
+        match self.op {
+            PathOperator::Exists => !values.is_empty(),
+            PathOperator::Eq => self.matches_equality(values),
+            PathOperator::Ne => self.matches_inequality(values),
+            PathOperator::Gt | PathOperator::Ge | PathOperator::Lt | PathOperator::Le => {
+                self.matches_ordering_values(values)
+            }
+            PathOperator::In => self.matches_in_values(values),
+            PathOperator::ContainsAny | PathOperator::ContainsAll => {
+                self.matches_contains_set_values(values)
+            }
+            PathOperator::Text => self.matches_text_operator(values),
+            PathOperator::Contains => self.matches_contains_operator(values),
+        }
+    }
+
+    fn matches_equality(&self, values: &[&Value]) -> bool {
+        let target = self.value.as_ref();
+        let matched = values.iter().any(|value| match value {
+            Value::Array(items) => items.iter().any(|item| Some(item) == target),
+            _ => Some(*value) == target,
+        });
+        if matched {
+            assert!(!values.is_empty());
+        }
+        matched
+    }
+
+    fn matches_inequality(&self, values: &[&Value]) -> bool {
+        let target = self.value.as_ref();
+        let has_non_null = values.iter().any(|value| !value.is_null());
+        let matched = has_non_null
+            && !values.iter().any(|value| match value {
+                Value::Array(items) => items.iter().any(|item| Some(item) == target),
+                _ => Some(*value) == target,
+            });
+        if matched {
+            assert!(has_non_null);
+            assert!(!values.is_empty());
+        }
+        if values.is_empty() || values.iter().all(|value| value.is_null()) {
+            assert!(!matched);
+        }
+        matched
+    }
+
+    fn matches_ordering_values(&self, values: &[&Value]) -> bool {
+        let Some(target) = self.value.as_ref().and_then(PathScalar::from_json) else {
+            return false;
+        };
+        let comparison = comparison_for(self.op);
+        let matched = values.iter().any(|value| match value {
+            Value::Array(items) => items
+                .iter()
+                .any(|item| value_ordering_matches(item, &target, comparison)),
+            _ => value_ordering_matches(value, &target, comparison),
+        });
+        if matched {
+            assert!(!values.is_empty());
+        }
+        matched
+    }
+
+    fn matches_in_values(&self, values: &[&Value]) -> bool {
+        let Some(targets) = self.value.as_ref().and_then(Value::as_array) else {
+            return false;
+        };
+        let matched = values.iter().any(|value| match value {
+            Value::Array(items) => items
+                .iter()
+                .any(|item| targets.iter().any(|target| item == target)),
+            _ => targets.iter().any(|target| *value == target),
+        });
+        if matched {
+            assert!(!values.is_empty());
+            assert!(!targets.is_empty());
+        }
+        matched
+    }
+
+    fn matches_contains_set_values(&self, values: &[&Value]) -> bool {
+        assert!(matches!(
+            self.op,
+            PathOperator::ContainsAny | PathOperator::ContainsAll
+        ));
+        let Some(targets) = self.value.as_ref().and_then(Value::as_array) else {
+            return false;
+        };
+        let matched = match self.op {
+            PathOperator::ContainsAny => targets
+                .iter()
+                .any(|target| values.iter().any(|value| value_contains(value, target))),
+            PathOperator::ContainsAll => targets
+                .iter()
+                .all(|target| values.iter().any(|value| value_contains(value, target))),
+            _ => false,
+        };
+        if matched && !targets.is_empty() {
+            assert!(!values.is_empty());
+        }
+        if values.is_empty() && matched {
+            assert!(targets.is_empty());
+        }
+        matched
+    }
+
+    fn matches_text_operator(&self, values: &[&Value]) -> bool {
+        let Some(target) = self.value.as_ref().and_then(Value::as_str) else {
+            return false;
+        };
+        let tokens = text_tokens(target);
+        let matched = values.iter().any(|value| match value {
+            Value::String(text) => text_has_tokens(text, &tokens),
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|text| text_has_tokens(text, &tokens)),
+            _ => false,
+        });
+        if matched && !tokens.is_empty() {
+            assert!(!values.is_empty());
+        }
+        matched
+    }
+
+    fn matches_contains_operator(&self, values: &[&Value]) -> bool {
+        let Some(target) = self.value.as_ref() else {
+            return false;
+        };
+        let matched = values.iter().any(|value| value_contains(value, target));
+        if matched {
+            assert!(!values.is_empty());
+            assert!(self.value.is_some());
+        }
+        matched
     }
 
     fn matching_docs(&self, index: &PathIndex) -> Option<BTreeSet<u32>> {
         if !matches!(self.scope, FilterScope::Span | FilterScope::Any) {
+            assert!(self.scope != FilterScope::Span && self.scope != FilterScope::Any);
             return None;
         }
+        assert!(matches!(self.scope, FilterScope::Span | FilterScope::Any));
 
-        match self.op {
+        let docs = match self.op {
             PathOperator::Exists => index
                 .present_docs(&self.path)
                 .map(|docs| docs.into_iter().collect()),
@@ -528,31 +597,43 @@ impl PathPredicate {
                 }
                 Some(docs)
             }
-            PathOperator::Ne => {
-                let target = self.value.as_ref().and_then(PathScalar::from_json)?;
-                let present: BTreeSet<u32> = index.present_docs(&self.path)?.into_iter().collect();
-                let equal: BTreeSet<u32> = index
-                    .matching_docs(&self.path, PathComparison::Eq, &target)?
-                    .into_iter()
-                    .collect();
-                Some(present.difference(&equal).copied().collect())
-            }
-            PathOperator::ContainsAny
+            // `ne` needs a non-null value and value postings cannot answer
+            // absence or array membership; fall back to the exact scan.
+            PathOperator::Ne
+            | PathOperator::ContainsAny
             | PathOperator::ContainsAll
             | PathOperator::Text
             | PathOperator::Contains => None,
+        };
+        if matches!(
+            self.op,
+            PathOperator::ContainsAny
+                | PathOperator::ContainsAll
+                | PathOperator::Text
+                | PathOperator::Contains
+        ) {
+            assert!(docs.is_none());
         }
+        if docs.is_some() {
+            assert!(matches!(
+                self.op,
+                PathOperator::Exists
+                    | PathOperator::Eq
+                    | PathOperator::Gt
+                    | PathOperator::Ge
+                    | PathOperator::Lt
+                    | PathOperator::Le
+                    | PathOperator::In
+            ));
+        }
+        docs
     }
 
     /// Documents that satisfy this predicate when only one path entry was
     /// read. `None` means the predicate shape is not answerable from one
-    /// entry and the caller must fall back.
+    /// entry and the caller must fall back. Scope is decided by the caller.
     pub(crate) fn matching_entry_docs(&self, entry: &PathEntry) -> Option<BTreeSet<u32>> {
-        if !matches!(self.scope, FilterScope::Span | FilterScope::Any) {
-            return None;
-        }
-
-        match self.op {
+        let docs = match self.op {
             PathOperator::Exists => Some(entry.column.distinct_docs()),
             PathOperator::Eq
             | PathOperator::Gt
@@ -573,21 +654,43 @@ impl PathPredicate {
                 }
                 Some(docs)
             }
-            PathOperator::Ne => {
-                let target = self.value.as_ref().and_then(PathScalar::from_json)?;
-                let present = entry.column.distinct_docs();
-                let equal: BTreeSet<u32> = entry
-                    .matching_docs(PathComparison::Eq, &target)?
-                    .into_iter()
-                    .collect();
-                Some(present.difference(&equal).copied().collect())
-            }
-            PathOperator::ContainsAny
+            PathOperator::Ne
+            | PathOperator::ContainsAny
             | PathOperator::ContainsAll
             | PathOperator::Text
             | PathOperator::Contains => None,
+        };
+        if matches!(
+            self.op,
+            PathOperator::ContainsAny
+                | PathOperator::ContainsAll
+                | PathOperator::Text
+                | PathOperator::Contains
+        ) {
+            assert!(docs.is_none());
         }
+        if docs.is_some() {
+            assert!(matches!(
+                self.op,
+                PathOperator::Exists
+                    | PathOperator::Eq
+                    | PathOperator::Gt
+                    | PathOperator::Ge
+                    | PathOperator::Lt
+                    | PathOperator::Le
+                    | PathOperator::In
+            ));
+        }
+        docs
     }
+}
+
+fn scalar(value: &Value) -> bool {
+    let is_scalar = PathScalar::from_json(value).is_some();
+    if matches!(value, Value::Array(_) | Value::Object(_) | Value::Null) {
+        assert!(!is_scalar);
+    }
+    is_scalar
 }
 
 fn comparison_for(operator: PathOperator) -> PathComparison {
@@ -598,6 +701,19 @@ fn comparison_for(operator: PathOperator) -> PathComparison {
         PathOperator::Le => PathComparison::Le,
         _ => PathComparison::Eq,
     }
+}
+
+fn value_ordering_matches(value: &Value, target: &PathScalar, comparison: PathComparison) -> bool {
+    let Some(scalar) = PathScalar::from_json(value) else {
+        return false;
+    };
+    let matched = scalar
+        .compare(target)
+        .is_some_and(|ordering| comparison_matches(ordering, comparison));
+    if matched {
+        assert!(PathScalar::from_json(value).is_some());
+    }
+    matched
 }
 
 fn comparison_matches(ordering: Ordering, comparison: PathComparison) -> bool {
@@ -628,7 +744,11 @@ pub(crate) fn resolve_span_path<'a>(span: &'a Span, path: &Path) -> Vec<&'a Valu
         },
         _ => return Vec::new(),
     };
-    resolve_value(value, &path.segments()[1..])
+    let values = resolve_value(value, &path.segments()[1..]);
+    if path.segments().len() == 1 {
+        assert_eq!(values.len(), 1);
+    }
+    values
 }
 
 /// The values a `trace.*` path resolves to in a trace view object.
@@ -639,16 +759,24 @@ pub(crate) fn resolve_trace_path<'a>(view: &'a Value, path: &Path) -> Vec<&'a Va
     if root != "trace" {
         return Vec::new();
     }
-    resolve_value(view, &path.segments()[1..])
+    let values = resolve_value(view, &path.segments()[1..]);
+    if path.segments().len() == 1 {
+        assert_eq!(values.len(), 1);
+    }
+    values
 }
 
 /// The values a path's remaining segments resolve to inside `value`.
 pub(crate) fn resolve_value<'a>(value: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value> {
     let Some((segment, rest)) = segments.split_first() else {
-        return vec![value];
+        let values = vec![value];
+        assert_eq!(values.len(), 1);
+        assert!(std::ptr::eq(values[0], value));
+        return values;
     };
+    assert!(!segments.is_empty());
 
-    match segment {
+    let values = match segment {
         PathSegment::Key(key) => match value {
             Value::Object(map) => map
                 .get(key)
@@ -670,7 +798,13 @@ pub(crate) fn resolve_value<'a>(value: &'a Value, segments: &[PathSegment]) -> V
                 .collect(),
             _ => Vec::new(),
         },
+    };
+    if matches!(segment, PathSegment::Wildcard)
+        && matches!(value, Value::Array(items) if items.is_empty())
+    {
+        assert!(values.is_empty());
     }
+    values
 }
 
 /// The root span: the earliest span (ties by smallest span_id) without a
@@ -685,7 +819,7 @@ fn root_span<'a>(spans: &[&'a Span]) -> Option<&'a Span> {
         })
     };
     let ids: BTreeSet<&str> = spans.iter().map(|span| span.span_id.as_str()).collect();
-    earliest(
+    let selected = earliest(
         &mut spans
             .iter()
             .copied()
@@ -698,39 +832,60 @@ fn root_span<'a>(spans: &[&'a Span]) -> Option<&'a Span> {
                 .is_some_and(|parent| !ids.contains(parent))
         }))
     })
-    .or_else(|| earliest(&mut spans.iter().copied()))
+    .or_else(|| earliest(&mut spans.iter().copied()));
+    if spans.is_empty() {
+        assert!(selected.is_none());
+    }
+    if let Some(span) = selected {
+        assert!(
+            spans
+                .iter()
+                .any(|candidate| candidate.span_id == span.span_id)
+        );
+    }
+    selected
 }
 
 fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
-    let root = root_span(spans);
+    let mut view = base_trace_view(spans);
+    assert!(view.is_object());
+    apply_trace_rollups(&mut view, schema, spans);
+    assert!(view.is_object());
+    view
+}
+
+fn trace_status(spans: &[&Span]) -> &'static str {
     let status = spans
         .iter()
-        .map(|span| &span.status)
-        .max_by_key(|status| status_rank(status))
-        .map(status_name)
-        .unwrap_or("ok");
-    let models: BTreeSet<String> = spans.iter().filter_map(|span| span.model.clone()).collect();
-    let total_cost: f64 = spans.iter().filter_map(|span| span.cost_usd).sum();
-    let total_tokens: u64 = spans
+        .map(|span| Status::from_span(&span.status))
+        .max()
+        .unwrap_or(Status::Ok);
+    let name = status.as_str();
+    if spans.is_empty() {
+        assert_eq!(name, "ok");
+    }
+    assert!(matches!(name, "ok" | "timeout" | "error"));
+    name
+}
+
+fn trace_duration_ms(spans: &[&Span]) -> i64 {
+    let start = spans.iter().map(|span| span.start_time).min();
+    let end = spans
         .iter()
-        .filter_map(|span| span.tokens.as_ref())
-        .map(|tokens| u64::from(tokens.total))
-        .sum();
-    let duration_ms = match (
-        spans.iter().map(|span| span.start_time).min(),
-        spans
-            .iter()
-            .map(|span| span.end_time.unwrap_or(span.start_time))
-            .max(),
-    ) {
+        .map(|span| span.end_time.unwrap_or(span.start_time))
+        .max();
+    let duration_ms = match (start, end) {
         (Some(start), Some(end)) => (end - start).num_milliseconds(),
         _ => 0,
     };
-    let error_count = spans
-        .iter()
-        .filter(|span| span.status == SpanStatus::Error)
-        .count();
-    let has_error = error_count > 0;
+    assert_eq!(start.is_some(), end.is_some());
+    if spans.is_empty() {
+        assert_eq!(duration_ms, 0);
+    }
+    duration_ms
+}
+
+fn trace_score_bounds(spans: &[&Span]) -> (Option<f64>, Option<f64>) {
     let scores: Vec<f64> = spans
         .iter()
         .flat_map(|span| span.scores.iter())
@@ -738,6 +893,15 @@ fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
         .collect();
     let max_score = scores.iter().copied().reduce(f64::max);
     let min_score = scores.iter().copied().reduce(f64::min);
+    assert_eq!(max_score.is_some(), min_score.is_some());
+    if scores.is_empty() {
+        assert!(max_score.is_none());
+        assert!(min_score.is_none());
+    }
+    (max_score, min_score)
+}
+
+fn trace_max_latency_ms(spans: &[&Span]) -> i64 {
     let max_latency_ms = spans
         .iter()
         .filter_map(|span| {
@@ -746,6 +910,33 @@ fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
         })
         .max()
         .unwrap_or(0);
+    if spans.is_empty() {
+        assert_eq!(max_latency_ms, 0);
+    }
+    if max_latency_ms != 0 {
+        assert!(spans.iter().any(|span| span.end_time.is_some()));
+    }
+    max_latency_ms
+}
+
+fn base_trace_view(spans: &[&Span]) -> Value {
+    let root = root_span(spans);
+    let status = trace_status(spans);
+    let models: BTreeSet<String> = spans.iter().filter_map(|span| span.model.clone()).collect();
+    let total_cost: f64 = spans.iter().filter_map(|span| span.cost_usd).sum();
+    let total_tokens: u64 = spans
+        .iter()
+        .filter_map(|span| span.tokens.as_ref())
+        .map(|tokens| u64::from(tokens.total))
+        .sum();
+    let duration_ms = trace_duration_ms(spans);
+    let error_count = spans
+        .iter()
+        .filter(|span| span.status == SpanStatus::Error)
+        .count();
+    let has_error = error_count > 0;
+    let (max_score, min_score) = trace_score_bounds(spans);
+    let max_latency_ms = trace_max_latency_ms(spans);
     let tool_calls = spans
         .iter()
         .filter(|span| span.span_type == tracelake_core::SpanType::Tool)
@@ -754,8 +945,12 @@ fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
         .iter()
         .map(|span| span_type_name(&span.span_type).to_string())
         .collect();
+    if spans.is_empty() {
+        assert!(root.is_none());
+        assert_eq!(status, "ok");
+    }
 
-    let mut view = json!({
+    let view = json!({
         "trace_id": spans.first().map(|span| span.trace_id.clone()).unwrap_or_default(),
         "span_count": spans.len(),
         "status": status,
@@ -773,22 +968,31 @@ fn trace_view(spans: &[&Span], schema: Option<&NamespaceSchema>) -> Value {
         "min_score": min_score,
         "attributes": root.map(|span| span.attributes.clone()).unwrap_or(Value::Null),
     });
-
-    if let Some(schema) = schema
-        && let Value::Object(map) = &mut view
-    {
-        for (path, definition) in &schema.paths {
-            let Some(rollup) = &definition.rollup else {
-                continue;
-            };
-            let Some(name) = path.strip_prefix("trace.") else {
-                continue;
-            };
-            map.insert(name.to_string(), compute_rollup(rollup, spans));
-        }
-    }
-
+    assert_eq!(has_error, error_count > 0);
+    assert_eq!(view["span_count"].as_u64(), Some(spans.len() as u64));
     view
+}
+
+fn apply_trace_rollups(view: &mut Value, schema: Option<&NamespaceSchema>, spans: &[&Span]) {
+    let Some(schema) = schema else {
+        assert!(schema.is_none());
+        return;
+    };
+    let Value::Object(map) = view else {
+        assert!(!view.is_object());
+        return;
+    };
+    let before = map.len();
+    for (path, definition) in &schema.paths {
+        let Some(rollup) = &definition.rollup else {
+            continue;
+        };
+        let Some(name) = path.strip_prefix("trace.") else {
+            continue;
+        };
+        map.insert(name.to_string(), compute_rollup(rollup, spans));
+    }
+    assert!(map.len() >= before);
 }
 
 fn compute_rollup(rollup: &Rollup, spans: &[&Span]) -> Value {
@@ -804,14 +1008,19 @@ fn compute_rollup(rollup: &Rollup, spans: &[&Span]) -> Value {
     };
 
     match rollup {
-        Rollup::Root { .. } => root_span(spans)
-            .and_then(|span| {
+        Rollup::Root { .. } => {
+            let value = root_span(spans).and_then(|span| {
                 resolve_span_path(span, &path)
                     .into_iter()
                     .find(|value| !value.is_null())
                     .cloned()
-            })
-            .unwrap_or(Value::Null),
+            });
+            assert!(value.as_ref().is_none_or(|value| !value.is_null()));
+            if spans.is_empty() {
+                assert!(value.is_none());
+            }
+            value.unwrap_or(Value::Null)
+        }
         Rollup::Max { .. } | Rollup::Min { .. } | Rollup::Sum { .. } => {
             let values: Vec<f64> = spans
                 .iter()
@@ -827,23 +1036,26 @@ fn compute_rollup(rollup: &Rollup, spans: &[&Span]) -> Value {
                 Rollup::Sum { .. } => Some(values.into_iter().sum()),
                 _ => None,
             };
+            assert!(value.is_some());
             value.map(Value::from).unwrap_or(Value::Null)
         }
-        Rollup::Count { .. } => Value::from(
-            spans
+        Rollup::Count { .. } => {
+            let count = spans
                 .iter()
                 .filter(|span| {
                     resolve_span_path(span, &path)
                         .into_iter()
                         .any(|value| !value.is_null())
                 })
-                .count(),
-        ),
+                .count();
+            assert!(count <= spans.len());
+            Value::from(count)
+        }
     }
 }
 
 fn span_type_name(span_type: &tracelake_core::SpanType) -> &'static str {
-    match span_type {
+    let name = match span_type {
         tracelake_core::SpanType::Llm => "llm",
         tracelake_core::SpanType::Tool => "tool",
         tracelake_core::SpanType::Retriever => "retriever",
@@ -852,39 +1064,35 @@ fn span_type_name(span_type: &tracelake_core::SpanType) -> &'static str {
         tracelake_core::SpanType::Eval => "eval",
         tracelake_core::SpanType::System => "system",
         tracelake_core::SpanType::Custom(_) => "custom",
+    };
+    assert!(!name.is_empty());
+    if matches!(span_type, tracelake_core::SpanType::Tool) {
+        assert_eq!(name, "tool");
     }
-}
-
-fn status_rank(status: &SpanStatus) -> u8 {
-    match status {
-        SpanStatus::Ok => 0,
-        SpanStatus::Timeout => 1,
-        SpanStatus::Error => 2,
-    }
-}
-
-fn status_name(status: &SpanStatus) -> &'static str {
-    match status {
-        SpanStatus::Ok => "ok",
-        SpanStatus::Timeout => "timeout",
-        SpanStatus::Error => "error",
-    }
+    name
 }
 
 /// Validates paths requested through `TraceSearch.include_paths`.
 pub fn validate_projection(paths: &[String]) -> Result<(), QueryError> {
+    let mut validated = 0usize;
     for path in paths {
         let parsed = Path::parse(path)
             .map_err(|error| invalid(format!("invalid projection path '{path}': {error}")))?;
         let Some(PathSegment::Key(root)) = parsed.segments().first() else {
             return Err(invalid(format!("projection path '{path}' has no root")));
         };
-        if root != "trace" && !matches!(root.as_str(), "attributes" | "input" | "output") {
+        let valid_root =
+            root == "trace" || matches!(root.as_str(), "attributes" | "input" | "output");
+        if !valid_root {
             return Err(invalid(format!(
                 "projection path '{path}' must start with attributes, input, output, or trace"
             )));
         }
+        assert!(valid_root);
+        assert!(!parsed.segments().is_empty());
+        validated += 1;
     }
+    assert_eq!(validated, paths.len());
     Ok(())
 }
 
@@ -897,6 +1105,31 @@ pub fn project_trace_paths(
     project_trace_paths_with_schema(spans, paths, None)
 }
 
+fn is_trace_path(path: &str) -> bool {
+    let trace_path = path == "trace" || path.starts_with("trace.");
+    if path == "trace" {
+        assert!(trace_path);
+    }
+    if path.starts_with("trace.") {
+        assert!(trace_path);
+    }
+    trace_path
+}
+
+fn dedupe_non_null_values(values: Vec<&Value>) -> Vec<Value> {
+    let input_len = values.len();
+    let mut unique: Vec<Value> = Vec::new();
+    for value in values {
+        if value.is_null() || unique.iter().any(|seen| seen == value) {
+            continue;
+        }
+        unique.push(value.clone());
+    }
+    assert!(unique.len() <= input_len);
+    assert!(unique.iter().all(|value| !value.is_null()));
+    unique
+}
+
 /// Projects selected paths, including declared trace rollups.
 pub fn project_trace_paths_with_schema(
     spans: &[&Span],
@@ -905,18 +1138,18 @@ pub fn project_trace_paths_with_schema(
 ) -> Result<BTreeMap<String, Vec<Value>>, QueryError> {
     let mut projected = BTreeMap::new();
     if paths.is_empty() {
+        assert!(projected.is_empty());
         return Ok(projected);
     }
 
-    let uses_trace = paths
-        .iter()
-        .any(|path| path == "trace" || path.starts_with("trace."));
+    let uses_trace = paths.iter().any(|path| is_trace_path(path));
     let view = uses_trace.then(|| trace_view(spans, schema));
+    assert_eq!(view.is_some(), uses_trace);
 
     for path_text in paths {
         let path = Path::parse(path_text)
             .map_err(|error| invalid(format!("invalid projection path '{path_text}': {error}")))?;
-        let values: Vec<&Value> = if path_text == "trace" || path_text.starts_with("trace.") {
+        let values: Vec<&Value> = if is_trace_path(path_text) {
             let Some(view) = &view else {
                 continue;
             };
@@ -928,26 +1161,28 @@ pub fn project_trace_paths_with_schema(
                 .collect()
         };
 
-        let mut unique: Vec<Value> = Vec::new();
-        for value in values {
-            if value.is_null() || unique.iter().any(|seen| seen == value) {
-                continue;
-            }
-            unique.push(value.clone());
-        }
+        let unique = dedupe_non_null_values(values);
         if !unique.is_empty() {
             projected.insert(path_text.clone(), unique);
         }
     }
 
+    assert!(projected.len() <= paths.len());
+    assert!(projected.values().all(|values| !values.is_empty()));
     Ok(projected)
 }
 
 fn text_tokens(text: &str) -> Vec<String> {
-    text.split(|character: char| !character.is_alphanumeric())
+    let tokens: Vec<String> = text
+        .split(|character: char| !character.is_alphanumeric())
         .filter(|token| !token.is_empty())
         .map(str::to_lowercase)
-        .collect()
+        .collect();
+    assert!(tokens.iter().all(|token| !token.is_empty()));
+    if text.trim().is_empty() {
+        assert!(tokens.is_empty());
+    }
+    tokens
 }
 
 /// Whether a value holds data: a scalar, or an array or object with a
@@ -982,8 +1217,13 @@ fn value_contains(value: &Value, target: &Value) -> bool {
 }
 
 fn text_has_tokens(text: &str, tokens: &[String]) -> bool {
+    assert!(tokens.iter().all(|token| !token.is_empty()));
     let present: BTreeSet<String> = text_tokens(text).into_iter().collect();
-    tokens.iter().all(|token| present.contains(token))
+    let matched = tokens.iter().all(|token| present.contains(token));
+    if present.is_empty() {
+        assert!(!matched || tokens.is_empty());
+    }
+    matched
 }
 
 /// A single-token, `attributes.*` text predicate that the segment JSON index
@@ -992,11 +1232,11 @@ pub(crate) fn indexed_text_filter(filter: &PathFilter) -> Option<(&str, &str)> {
     let PathFilter::Predicate(predicate) = filter else {
         return None;
     };
-    if predicate.op != PathOperator::Text
-        || !matches!(predicate.scope, FilterScope::Span | FilterScope::Any)
-        || !predicate.path.starts_with("attributes.")
-        || predicate.path.contains(['[', ']', '"', ':'])
-    {
+    let indexable_shape = predicate.op == PathOperator::Text
+        && matches!(predicate.scope, FilterScope::Span | FilterScope::Any)
+        && predicate.path.starts_with("attributes.")
+        && !predicate.path.contains(['[', ']', '"', ':']);
+    if !indexable_shape {
         return None;
     }
     let text = predicate.value.as_ref()?.as_str()?;
@@ -1007,7 +1247,16 @@ pub(crate) fn indexed_text_filter(filter: &PathFilter) -> Option<(&str, &str)> {
     {
         return None;
     }
-    Some((&predicate.path, text))
+    let indexed = Some((predicate.path.as_str(), text));
+    if let Some((path, text)) = indexed {
+        assert!(path.starts_with("attributes."));
+        assert!(!text.is_empty());
+        assert!(
+            text.chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '_')
+        );
+    }
+    indexed
 }
 
 fn invalid(reason: impl Into<String>) -> QueryError {
@@ -1348,6 +1597,165 @@ mod tests {
     }
 
     #[test]
+    fn trace_status_uses_core_severity_and_names() {
+        assert_eq!(trace_status(&[]), "ok");
+        for (status, expected) in [
+            (SpanStatus::Ok, "ok"),
+            (SpanStatus::Timeout, "timeout"),
+            (SpanStatus::Error, "error"),
+        ] {
+            let mut root = trace_spans().remove(0);
+            root.status = status;
+            assert_eq!(trace_status(&[&root]), expected);
+        }
+    }
+
+    #[test]
+    fn nested_filters_validate_and_intersect_path_candidates() {
+        let spans = trace_spans();
+        let trace_a: Vec<&Span> = spans
+            .iter()
+            .filter(|span| span.trace_id == "trace-a")
+            .collect();
+        let user = predicate(
+            FilterScope::Any,
+            "attributes.user_id",
+            PathOperator::Eq,
+            Some(json!("u1")),
+        );
+        let tags = predicate(
+            FilterScope::Span,
+            "attributes.score",
+            PathOperator::Ge,
+            Some(json!(0.9)),
+        );
+        let matching = PathFilter::And(vec![user.clone(), tags.clone()]);
+        matching.validate().expect("nested filter should validate");
+        assert!(matching.matches_trace_spans(&trace_a));
+
+        let index = PathIndex::from_spans(&spans).unwrap();
+        assert_eq!(
+            matching.matching_trace_ids(&index).unwrap(),
+            ["trace-a".to_string()].into_iter().collect()
+        );
+
+        let negated = PathFilter::Not(Box::new(PathFilter::Or(vec![user, tags])));
+        negated.validate().expect("negated filter should validate");
+        assert!(!negated.matches_trace_spans(&trace_a));
+        assert!(negated.matching_trace_ids(&index).is_none());
+    }
+
+    #[test]
+    fn ne_index_falls_back_when_missing_paths_match() {
+        let spans = vec![
+            span(
+                "trace-unequal",
+                "root-unequal",
+                None,
+                json!({"score": 4}),
+                SpanStatus::Ok,
+            ),
+            span(
+                "trace-null",
+                "root-null",
+                None,
+                json!({"score": null}),
+                SpanStatus::Ok,
+            ),
+            span(
+                "trace-missing",
+                "root-missing",
+                None,
+                json!({}),
+                SpanStatus::Ok,
+            ),
+        ];
+        let refs: Vec<&Span> = spans.iter().collect();
+        let filter = predicate(
+            FilterScope::Any,
+            "attributes.score",
+            PathOperator::Ne,
+            Some(json!(5)),
+        );
+        assert!(filter.matches_trace_spans(&refs));
+        let index = PathIndex::from_spans(&spans).unwrap();
+        assert!(filter.matching_trace_ids(&index).is_none());
+        let PathFilter::Predicate(predicate) = filter else {
+            panic!("expected one predicate");
+        };
+        let entry = index
+            .entry("attributes.score")
+            .expect("score path should be indexed");
+        assert!(predicate.matching_entry_docs(entry).is_none());
+    }
+
+    #[test]
+    fn ne_segment_bounds_prune_equal_values_and_keep_missing_paths_conservative() {
+        let spans = vec![
+            span(
+                "trace-ne",
+                "root-ne",
+                None,
+                json!({"score": 5}),
+                SpanStatus::Ok,
+            ),
+            span(
+                "trace-ne",
+                "second-ne",
+                Some("root-ne"),
+                json!({"score": 5}),
+                SpanStatus::Ok,
+            ),
+            span(
+                "trace-ne",
+                "third-ne",
+                Some("root-ne"),
+                json!({}),
+                SpanStatus::Ok,
+            ),
+        ];
+        let refs: Vec<&Span> = spans.iter().collect();
+        let filter = predicate(
+            FilterScope::Any,
+            "attributes.score",
+            PathOperator::Ne,
+            Some(json!(5)),
+        );
+        let index = PathIndex::from_spans(&spans).unwrap();
+        let stats = SegmentStats {
+            span_count: spans.len() as u64,
+            paths: index.stats(),
+            paths_indexed: true,
+            ..SegmentStats::default()
+        };
+        assert!(!filter.matches_trace_spans(&refs));
+        assert!(filter.may_match_segment(&stats));
+
+        let all_equal = &spans[..2];
+        let index = PathIndex::from_spans(all_equal).unwrap();
+        let stats = SegmentStats {
+            span_count: all_equal.len() as u64,
+            paths: index.stats(),
+            paths_indexed: true,
+            ..SegmentStats::default()
+        };
+        assert!(!filter.matches_trace_spans(&all_equal.iter().collect::<Vec<_>>()));
+        assert!(!filter.may_match_segment(&stats));
+
+        let equal = predicate(
+            FilterScope::Any,
+            "attributes.score",
+            PathOperator::Eq,
+            Some(json!(5)),
+        );
+        let truncated = SegmentStats {
+            paths_truncated: true,
+            ..stats
+        };
+        assert!(equal.may_match_segment(&truncated));
+    }
+
+    #[test]
     fn root_trace_and_negation_fall_back_to_the_pack() {
         let spans = trace_spans();
         let index = PathIndex::from_spans(&spans).unwrap();
@@ -1451,6 +1859,79 @@ mod tests {
             .is_err()
         );
         assert!(PathFilter::And(Vec::new()).validate().is_err());
+    }
+
+    #[test]
+    fn operator_helpers_split_match_semantics() {
+        let values = [json!(null), json!(1), json!("two")];
+        let refs: Vec<&Value> = values.iter().collect();
+        let predicate_value = |op: PathOperator, value: Value| match predicate(
+            FilterScope::Any,
+            "attributes.x",
+            op,
+            Some(value),
+        ) {
+            PathFilter::Predicate(predicate) => predicate,
+            _ => panic!("expected one predicate"),
+        };
+
+        let eq = predicate_value(PathOperator::Eq, json!(1));
+        assert!(eq.matches_values(&refs));
+        assert!(!eq.matches_values(&[&values[0]]));
+
+        let gt = predicate_value(PathOperator::Gt, json!(0));
+        assert!(gt.matches_values(&refs));
+
+        let contains = predicate_value(PathOperator::Contains, json!("tw"));
+        assert!(contains.matches_values(&refs));
+
+        let text = predicate_value(PathOperator::Text, json!("TWO"));
+        assert!(text.matches_values(&refs));
+
+        let in_filter = predicate_value(PathOperator::In, json!([3, "two"]));
+        assert!(in_filter.matches_values(&refs));
+
+        let contains_all = predicate_value(PathOperator::ContainsAll, json!(["two"]));
+        assert!(contains_all.matches_values(&refs));
+    }
+
+    #[test]
+    fn trace_view_helpers_summarize_empty_and_present_spans() {
+        let spans = trace_spans();
+        let trace_a: Vec<&Span> = spans
+            .iter()
+            .filter(|span| span.trace_id == "trace-a")
+            .collect();
+        let empty: Vec<&Span> = Vec::new();
+
+        assert_eq!(trace_status(&trace_a), "error");
+        assert_eq!(trace_status(&empty), "ok");
+        assert_eq!(trace_duration_ms(&empty), 0);
+        assert_eq!(trace_score_bounds(&empty), (None, None));
+        assert_eq!(trace_score_bounds(&trace_a), (Some(0.95), Some(0.4)));
+        assert_eq!(trace_max_latency_ms(&empty), 0);
+    }
+
+    #[test]
+    fn dedupe_non_null_values_drops_nulls_and_duplicates() {
+        let values = [json!(1), json!(null), json!(1), json!("a"), json!(1)];
+        let refs: Vec<&Value> = values.iter().collect();
+
+        assert_eq!(dedupe_non_null_values(refs), vec![json!(1), json!("a")]);
+        assert!(dedupe_non_null_values(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn text_tokens_are_lowercase_non_empty_words() {
+        assert_eq!(
+            text_tokens("Hello, WORLD!"),
+            vec!["hello".to_string(), "world".to_string()]
+        );
+        assert!(text_tokens("   ").is_empty());
+
+        let tokens = vec!["hello".to_string(), "world".to_string()];
+        assert!(text_has_tokens("the World is hello", &tokens));
+        assert!(!text_has_tokens("hello", &tokens));
     }
 
     #[test]

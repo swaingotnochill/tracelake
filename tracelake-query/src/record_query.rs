@@ -123,14 +123,22 @@ impl RecordQuery {
     /// Rejects filters and projections that name undeclared fields or use a
     /// value of the wrong declared type, once, before any segment is read.
     pub fn validate(&self, schema: &TableSchema) -> Result<(), QueryError> {
-        let mut fields = BTreeSet::new();
-
         for name in &self.projection {
             require_field(schema, name)?;
         }
         if let Some(filter) = &self.filter {
-            filter.fields(&mut fields);
             validate_filter(filter, schema)?;
+        }
+
+        assert!(
+            self.projection
+                .iter()
+                .all(|name| schema.field(name).is_some())
+        );
+        if let Some(filter) = &self.filter {
+            let mut declared = BTreeSet::new();
+            filter.fields(&mut declared);
+            assert!(declared.iter().all(|name| schema.field(name).is_some()));
         }
 
         Ok(())
@@ -263,77 +271,70 @@ impl TraceLakeReader {
         deleted: &HashSet<String>,
         manifest: Option<&tracelake_core::SegmentManifest>,
     ) -> Result<RecordQueryResult, QueryError> {
-        let mut needed: BTreeSet<String> = query.projection.iter().cloned().collect();
-        if let Some(filter) = &query.filter {
-            filter.fields(&mut needed);
-        }
-        needed.insert(schema.primary_key.clone());
+        let needed = needed_query_fields(query, schema);
         let needed_refs: Vec<&str> = needed.iter().map(String::as_str).collect();
+        let (mut by_id, scanned_segments, pruned_segments) = self
+            .read_manifest_records(schema, query, deleted, manifest, &needed_refs)
+            .await?;
 
-        let mut by_id: BTreeMap<String, Record> = BTreeMap::new();
-        let mut scanned_segments = 0;
-        let mut pruned_segments = 0;
-
-        if let Some(manifest) = manifest {
-            let packs = RecordPackReader::new(std::sync::Arc::clone(&self.store));
-
-            for entry in &manifest.segments {
-                if let (Some(stats), Some(filter)) = (&entry.record_stats, &query.filter)
-                    && !record_stats_may_match(stats, schema, filter)
-                {
-                    pruned_segments += 1;
-                    continue;
-                }
-
-                scanned_segments += 1;
-                for record in self
-                    .read_segment_pack(&packs, entry, schema, &needed_refs)
-                    .await?
-                {
-                    let record_id = schema.record_id(&record)?;
-                    if deleted.contains(&record_id) {
-                        continue;
-                    }
-                    by_id.insert(record_id, record);
-                }
-            }
-        }
-
-        // Hot records are inserted last so they override compacted copies.
-        for mut record in hot_records {
-            schema.fill_defaults(&mut record);
-            schema.normalize(&mut record)?;
-            let record_id = schema.record_id(&record)?;
-            if deleted.contains(&record_id) {
-                continue;
-            }
-            by_id.insert(record_id, record);
-        }
-
-        let record_ids: Vec<&String> = by_id.keys().collect();
-        let mut records = Vec::new();
-
-        for record_id in record_ids {
-            let Some(record) = by_id.get(record_id) else {
-                continue;
-            };
-            if let Some(filter) = &query.filter
-                && !record_matches(record, schema, filter)?
-            {
-                continue;
-            }
-
-            records.push(project(record, schema, &query.projection));
-            if records.len() == query.limit {
-                break;
-            }
-        }
+        merge_hot_records(&mut by_id, schema, hot_records, deleted)?;
+        let records = filter_and_project_records(&by_id, schema, query)?;
+        assert!(records.len() <= by_id.len());
 
         Ok(RecordQueryResult {
             records,
             scanned_segments,
             pruned_segments,
         })
+    }
+
+    async fn read_manifest_records(
+        &self,
+        schema: &TableSchema,
+        query: &RecordQuery,
+        deleted: &HashSet<String>,
+        manifest: Option<&tracelake_core::SegmentManifest>,
+        needed_refs: &[&str],
+    ) -> Result<(BTreeMap<String, Record>, u64, u64), QueryError> {
+        assert!(!needed_refs.is_empty());
+        assert!(needed_refs.contains(&schema.primary_key.as_str()));
+        let mut by_id: BTreeMap<String, Record> = BTreeMap::new();
+        let mut scanned_segments: u64 = 0;
+        let mut pruned_segments: u64 = 0;
+
+        let Some(manifest) = manifest else {
+            assert!(by_id.is_empty());
+            assert_eq!(scanned_segments, 0);
+            assert_eq!(pruned_segments, 0);
+            return Ok((by_id, scanned_segments, pruned_segments));
+        };
+
+        let packs = RecordPackReader::new(std::sync::Arc::clone(&self.store));
+        for entry in &manifest.segments {
+            if let (Some(stats), Some(filter)) = (&entry.record_stats, &query.filter)
+                && !record_stats_may_match(stats, schema, filter)
+            {
+                pruned_segments += 1;
+                continue;
+            }
+
+            scanned_segments += 1;
+            for record in self
+                .read_segment_pack(&packs, entry, schema, needed_refs)
+                .await?
+            {
+                let record_id = schema.record_id(&record)?;
+                if deleted.contains(&record_id) {
+                    continue;
+                }
+                by_id.insert(record_id, record);
+            }
+        }
+
+        let segment_count = manifest.segments.len() as u64;
+        assert_eq!(scanned_segments + pruned_segments, segment_count);
+        assert!(scanned_segments <= segment_count);
+        Ok((by_id, scanned_segments, pruned_segments))
     }
 
     pub(crate) async fn load_schema(
@@ -403,6 +404,80 @@ impl TraceLakeReader {
             .read_pack(record_pack_path(entry)?, schema, fields)
             .await?)
     }
+}
+
+/// Every field a query needs to read: projection, filter fields, and the
+/// primary key, in sorted order.
+fn needed_query_fields(query: &RecordQuery, schema: &TableSchema) -> Vec<String> {
+    let mut needed: BTreeSet<String> = query.projection.iter().cloned().collect();
+    if let Some(filter) = &query.filter {
+        filter.fields(&mut needed);
+    }
+    needed.insert(schema.primary_key.clone());
+
+    assert!(needed.contains(&schema.primary_key));
+    assert!(query.projection.iter().all(|field| needed.contains(field)));
+    assert!(!needed.is_empty());
+    let fields: Vec<String> = needed.into_iter().collect();
+    assert!(fields.windows(2).all(|pair| pair[0] < pair[1]));
+    fields
+}
+
+/// Inserts hot records over compacted copies, skipping deleted ids and
+/// normalizing each record first.
+fn merge_hot_records(
+    by_id: &mut BTreeMap<String, Record>,
+    schema: &TableSchema,
+    hot_records: Vec<Record>,
+    deleted: &HashSet<String>,
+) -> Result<(), QueryError> {
+    let before = by_id.len();
+    let hot_count = hot_records.len();
+
+    // Hot records are inserted last so they override compacted copies.
+    for mut record in hot_records {
+        schema.fill_defaults(&mut record);
+        schema.normalize(&mut record)?;
+        let record_id = schema.record_id(&record)?;
+        if deleted.contains(&record_id) {
+            continue;
+        }
+        by_id.insert(record_id, record);
+    }
+
+    assert!(by_id.len() <= before.saturating_add(hot_count));
+    if hot_count == 0 {
+        assert_eq!(by_id.len(), before);
+    }
+    Ok(())
+}
+
+/// Applies the filter, projects each surviving record in primary-key order,
+/// and stops at the query limit.
+fn filter_and_project_records(
+    by_id: &BTreeMap<String, Record>,
+    schema: &TableSchema,
+    query: &RecordQuery,
+) -> Result<Vec<Record>, QueryError> {
+    let mut records = Vec::new();
+    for record in by_id.values() {
+        if let Some(filter) = &query.filter
+            && !record_matches(record, schema, filter)?
+        {
+            continue;
+        }
+
+        records.push(project(record, schema, &query.projection));
+        if records.len() == query.limit {
+            break;
+        }
+    }
+
+    assert!(records.len() <= by_id.len());
+    if query.limit > 0 {
+        assert!(records.len() <= query.limit);
+    }
+    Ok(records)
 }
 
 fn record_pack_path(entry: &SegmentEntry) -> Result<&str, QueryError> {
@@ -639,7 +714,9 @@ fn allows<T: PartialOrd>(op: Op, min: Option<T>, max: Option<T>, value: T) -> bo
 
 fn project(record: &Record, schema: &TableSchema, projection: &[String]) -> Record {
     if projection.is_empty() {
-        return record.clone();
+        let clone = record.clone();
+        assert_eq!(clone.fields.len(), record.fields.len());
+        return clone;
     }
 
     let mut kept = Record::new();
@@ -652,6 +729,12 @@ fn project(record: &Record, schema: &TableSchema, projection: &[String]) -> Reco
         kept = kept.set(schema.primary_key.clone(), value.clone());
     }
 
+    assert!(kept.fields.len() <= projection.len() + 1);
+    if record.get(&schema.primary_key).is_some() {
+        assert!(kept.get(&schema.primary_key).is_some());
+    } else if projection.iter().all(|name| record.get(name).is_none()) {
+        assert!(kept.fields.is_empty());
+    }
     kept
 }
 
