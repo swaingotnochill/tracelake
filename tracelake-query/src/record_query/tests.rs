@@ -408,6 +408,98 @@ async fn or_filters_match_any_branch_and_absent_fields_never_match() {
     assert_eq!(result.records.len(), 2);
 }
 
+#[test]
+fn needed_query_fields_are_sorted_and_complete() {
+    let schema = schema();
+    let query = RecordQuery {
+        filter: Some(RecordFilter::and(vec![
+            RecordFilter::eq("task", json!("gsm8k")),
+            RecordFilter::ge("score", json!(0.5)),
+        ])),
+        projection: vec!["notes".to_string()],
+        limit: 10,
+    };
+
+    let fields = needed_query_fields(&query, &schema);
+
+    let expected: std::collections::BTreeSet<String> = ["notes", "task", "score", "sample_id"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        fields,
+        expected.into_iter().collect::<Vec<String>>(),
+        "fields are sorted and unique"
+    );
+    assert!(fields.contains(&schema.primary_key));
+    assert!(fields.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn project_keeps_the_primary_key_and_requested_fields() {
+    let schema = schema();
+    let original = record("sample-a", "math", 0.5);
+
+    let projected = project(&original, &schema, &["score".to_string()]);
+    assert_eq!(projected.get("sample_id"), Some(&json!("sample-a")));
+    assert_eq!(projected.get("score"), Some(&json!(0.5)));
+    assert!(projected.get("task").is_none());
+    assert!(projected.get("notes").is_none());
+
+    assert_eq!(project(&original, &schema, &[]), original);
+    let missing = project(&original, &schema, &["not_declared".to_string()]);
+    assert_eq!(missing.get("sample_id"), Some(&json!("sample-a")));
+    assert_eq!(missing.fields.len(), 1);
+}
+
+#[test]
+fn filter_and_project_records_orders_and_caps_by_primary_key() {
+    let schema = schema();
+    let mut by_id = BTreeMap::new();
+    for row in [
+        record("sample-b", "math", 0.8),
+        record("sample-a", "math", 0.9),
+        record("sample-c", "gsm8k", 0.9),
+    ] {
+        let id = schema.record_id(&row).expect("record id");
+        by_id.insert(id, row);
+    }
+    let query = RecordQuery {
+        filter: Some(RecordFilter::ge("score", json!(0.5))),
+        projection: vec!["score".to_string()],
+        limit: 2,
+    };
+
+    let records = filter_and_project_records(&by_id, &schema, &query).expect("records");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].get("sample_id"), Some(&json!("sample-a")));
+    assert_eq!(records[1].get("sample_id"), Some(&json!("sample-b")));
+}
+
+#[test]
+fn merge_hot_records_overrides_copies_and_skips_deleted_ids() {
+    let schema = schema();
+    let mut by_id = BTreeMap::new();
+    by_id.insert("sample-a".to_string(), record("sample-a", "gsm8k", 0.1));
+    by_id.insert("sample-b".to_string(), record("sample-b", "gsm8k", 0.2));
+    let deleted: HashSet<String> = ["sample-b".to_string()].into_iter().collect();
+
+    merge_hot_records(
+        &mut by_id,
+        &schema,
+        vec![
+            record("sample-a", "math", 0.99),
+            record("sample-b", "math", 0.98),
+        ],
+        &deleted,
+    )
+    .expect("hot records merge");
+
+    assert_eq!(by_id.len(), 2);
+    assert_eq!(by_id["sample-a"].get("score"), Some(&json!(0.99)));
+    assert_eq!(by_id["sample-b"].get("score"), Some(&json!(0.2)));
+}
+
 fn bench_schema() -> TableSchema {
     TableSchema::builder("bench_samples")
         .field("sample_id", FieldType::String)

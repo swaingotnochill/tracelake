@@ -19,8 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use tracelake_core::{
-    EvalScore, NamespaceSchema, Path, PathComparison, PathEntry, PathScalar, PathSegment, Span,
-    SpanStatus, SpanType, SummaryTable, TokenUsage,
+    EvalScore, NamespaceSchema, Path, PathEntry, PathSegment, Span, SpanStatus, SpanType,
+    SummaryTable, TokenUsage,
 };
 
 use super::cache::Bits;
@@ -360,50 +360,13 @@ pub fn entry_spans(
     if !index_can_answer(predicate) {
         return None;
     }
-    let docs = entry_docs(predicate, entry)?;
+    let docs = match predicate.op {
+        PathOperator::Contains => contains_docs(predicate.value.as_ref()?, entry),
+        _ => predicate.matching_entry_docs(entry),
+    }?;
     let mut bits = Bits::new(span_count);
     docs.into_iter().for_each(|doc| bits.set(doc as usize));
     Some(bits)
-}
-
-fn entry_docs(predicate: &PathPredicate, entry: &PathEntry) -> Option<BTreeSet<u32>> {
-    let scalar = || predicate.value.as_ref().and_then(PathScalar::from_json);
-    let compare = |comparison, target: &PathScalar| {
-        entry
-            .matching_docs(comparison, target)
-            .map(|docs| docs.into_iter().collect::<BTreeSet<u32>>())
-    };
-    match predicate.op {
-        PathOperator::Exists => Some(entry.column.distinct_docs()),
-        PathOperator::Eq => compare(PathComparison::Eq, &scalar()?),
-        PathOperator::Gt => compare(PathComparison::Gt, &scalar()?),
-        PathOperator::Ge => compare(PathComparison::Ge, &scalar()?),
-        PathOperator::Lt => compare(PathComparison::Lt, &scalar()?),
-        PathOperator::Le => compare(PathComparison::Le, &scalar()?),
-        PathOperator::Ne => {
-            let equal = compare(PathComparison::Eq, &scalar()?)?;
-            Some(
-                entry
-                    .column
-                    .distinct_docs()
-                    .difference(&equal)
-                    .copied()
-                    .collect(),
-            )
-        }
-        PathOperator::In => {
-            let mut docs = BTreeSet::new();
-            for target in predicate.value.as_ref()?.as_array()? {
-                docs.extend(compare(
-                    PathComparison::Eq,
-                    &PathScalar::from_json(target)?,
-                )?);
-            }
-            Some(docs)
-        }
-        PathOperator::Contains => contains_docs(predicate.value.as_ref()?, entry),
-        PathOperator::ContainsAny | PathOperator::ContainsAll | PathOperator::Text => None,
-    }
 }
 
 /// `contains` over a scalar column: a string column holds the text; a

@@ -36,14 +36,24 @@ pub enum StoreError {
 
 impl StoreKind {
     fn parse(value: &str) -> Result<Self, StoreError> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "local" => Ok(StoreKind::Local),
-            "s3" => Ok(StoreKind::S3),
-            "gcs" => Ok(StoreKind::Gcs),
-            other => Err(StoreError::UnknownKind {
-                value: other.to_string(),
-            }),
-        }
+        let normalized = value.trim().to_ascii_lowercase();
+        let kind = match normalized.as_str() {
+            "local" => StoreKind::Local,
+            "s3" => StoreKind::S3,
+            "gcs" => StoreKind::Gcs,
+            other => {
+                return Err(StoreError::UnknownKind {
+                    value: other.to_string(),
+                });
+            }
+        };
+        assert_eq!(kind.as_str(), normalized);
+        assert!(!normalized.is_empty());
+        assert!(matches!(
+            kind,
+            StoreKind::Local | StoreKind::S3 | StoreKind::Gcs
+        ));
+        Ok(kind)
     }
 
     fn as_str(self) -> &'static str {
@@ -101,40 +111,72 @@ impl StoreSettings {
             });
         }
 
-        Ok(Self {
+        let settings = Self {
             kind,
             bucket,
             region,
             endpoint,
             data_dir,
             prefix,
-        })
+        };
+        assert_eq!(settings.kind, kind);
+        if kind != StoreKind::Local {
+            assert!(
+                settings
+                    .bucket
+                    .as_deref()
+                    .is_some_and(|bucket| !bucket.is_empty())
+            );
+        } else {
+            assert_eq!(settings.kind, StoreKind::Local);
+        }
+        Ok(settings)
+    }
+
+    fn leaf_path(&self, leaf: &str) -> String {
+        assert!(!leaf.is_empty());
+        assert!(!leaf.starts_with('/'));
+        let path = match self.kind {
+            StoreKind::Local => leaf.to_string(),
+            StoreKind::S3 | StoreKind::Gcs => self.scoped(leaf),
+        };
+        assert!(!path.is_empty());
+        assert!(!path.starts_with('/'));
+        path
     }
 
     /// Hot-store path inside the selected store.
     pub fn hot_path(&self) -> String {
-        match self.kind {
-            StoreKind::Local => "hot".to_string(),
-            StoreKind::S3 | StoreKind::Gcs => self.scoped("hot"),
-        }
+        let path = self.leaf_path("hot");
+        assert!(!path.is_empty());
+        assert!(path == "hot" || path.ends_with("/hot"));
+        path
     }
 
     /// Segment path inside the selected store.
     pub fn segment_path(&self) -> String {
-        match self.kind {
-            StoreKind::Local => "segments".to_string(),
-            StoreKind::S3 | StoreKind::Gcs => self.scoped("segments"),
-        }
+        let path = self.leaf_path("segments");
+        assert!(!path.is_empty());
+        assert!(path == "segments" || path.ends_with("/segments"));
+        path
     }
 
     /// The directory a local store is rooted at; `None` for a remote store.
     /// Manifests in a local store are published through lock files, which
     /// need the directory itself and not only the object store over it.
     pub fn local_root(&self) -> Option<&std::path::Path> {
-        match self.kind {
-            StoreKind::Local => Some(&self.data_dir),
+        let root = match self.kind {
+            StoreKind::Local => Some(self.data_dir.as_path()),
             StoreKind::S3 | StoreKind::Gcs => None,
+        };
+        assert_eq!(root.is_some(), self.kind == StoreKind::Local);
+        if let Some(root) = root {
+            assert_eq!(root, self.data_dir.as_path());
         }
+        if root.is_none() {
+            assert!(self.kind != StoreKind::Local);
+        }
+        root
     }
 
     /// Opens the selected store. Local creates its directory; remote stores use
@@ -144,10 +186,14 @@ impl StoreSettings {
             StoreKind::Local => {
                 std::fs::create_dir_all(&self.data_dir)?;
                 let store = LocalFileSystem::new_with_prefix(&self.data_dir)?;
-                Ok(Arc::new(store))
+                let store: Arc<dyn ObjectStore> = Arc::new(store);
+                assert_eq!(self.kind, StoreKind::Local);
+                assert!(Arc::strong_count(&store) == 1);
+                Ok(store)
             }
             StoreKind::S3 => {
                 let bucket = self.bucket()?;
+                assert!(!bucket.is_empty());
                 let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
 
                 if let Some(region) = &self.region {
@@ -160,21 +206,28 @@ impl StoreSettings {
                         .with_virtual_hosted_style_request(false);
                 }
 
-                Ok(Arc::new(builder.build()?))
+                let store: Arc<dyn ObjectStore> = Arc::new(builder.build()?);
+                assert_eq!(self.kind, StoreKind::S3);
+                assert!(Arc::strong_count(&store) == 1);
+                Ok(store)
             }
             StoreKind::Gcs => {
                 let bucket = self.bucket()?;
-                Ok(Arc::new(
+                assert!(!bucket.is_empty());
+                let store: Arc<dyn ObjectStore> = Arc::new(
                     GoogleCloudStorageBuilder::from_env()
                         .with_bucket_name(bucket)
                         .build()?,
-                ))
+                );
+                assert_eq!(self.kind, StoreKind::Gcs);
+                assert!(Arc::strong_count(&store) == 1);
+                Ok(store)
             }
         }
     }
 
     pub fn describe(&self) -> String {
-        match self.kind {
+        let description = match self.kind {
             StoreKind::Local => format!("local:{}", self.data_dir.display()),
             StoreKind::S3 => format!(
                 "s3:{} prefix:{} region:{}",
@@ -187,7 +240,10 @@ impl StoreSettings {
                 self.bucket.as_deref().unwrap_or_default(),
                 self.prefix
             ),
-        }
+        };
+        assert!(!description.is_empty());
+        assert!(description.starts_with(self.kind.as_str()));
+        description
     }
 
     fn bucket(&self) -> Result<String, StoreError> {
@@ -198,12 +254,18 @@ impl StoreSettings {
     }
 
     fn scoped(&self, leaf: &str) -> String {
+        assert!(!leaf.is_empty());
+        assert!(!leaf.starts_with('/'));
         let prefix = self.prefix.trim_matches('/');
-        if prefix.is_empty() {
+        let path = if prefix.is_empty() {
             leaf.to_string()
         } else {
             format!("{prefix}/{leaf}")
-        }
+        };
+        assert!(!path.is_empty());
+        assert!(!path.starts_with('/'));
+        assert_eq!(prefix.is_empty(), path == leaf);
+        path
     }
 }
 

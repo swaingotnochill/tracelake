@@ -309,6 +309,17 @@ mod tests {
             PathLookup::Absent
         ));
 
+        let unequal = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::Any,
+            path: "attributes.score".to_string(),
+            op: PathOperator::Ne,
+            value: Some(json!(5)),
+        });
+        assert!(matches!(
+            reader.lookup_path(segment, &unequal).await.unwrap(),
+            PathLookup::Unsupported
+        ));
+
         let composed = PathFilter::And(vec![greater, missing]);
         assert!(matches!(
             reader.lookup_path(segment, &composed).await.unwrap(),

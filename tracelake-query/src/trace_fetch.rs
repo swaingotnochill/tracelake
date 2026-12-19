@@ -73,7 +73,8 @@ pub enum QueryError {
     SpanDecode(serde_json::Error),
 
     #[error(
-        "compaction replaced segment files {attempts} times while this read followed them; try again"
+        "compaction replaced segment files {attempts} times while this read followed them; \
+         try again"
     )]
     Overtaken { attempts: usize },
 }
@@ -102,10 +103,12 @@ impl QueryError {
 
 /// Most attempts of one read that compaction keeps overtaking.
 const MAX_READ_ATTEMPTS: usize = 5;
+const _: () = assert!(MAX_READ_ATTEMPTS > 0);
 
 /// How many namespaces may keep a hot text index. Beyond this the cache is
 /// cleared, which bounds memory when a process serves many namespaces.
 const MAX_CACHED_HOT_INDEXES: usize = 32;
+const _: () = assert!(MAX_CACHED_HOT_INDEXES > 0);
 
 pub(crate) struct HotTextState {
     pub version: u64,
@@ -144,8 +147,10 @@ impl HotTextCache {
 
         if entries.len() >= MAX_CACHED_HOT_INDEXES {
             entries.clear();
+            assert!(entries.is_empty());
         }
         entries.insert(key, state);
+        assert!(entries.len() <= MAX_CACHED_HOT_INDEXES);
     }
 
     pub(crate) fn record_build(&self) {
@@ -246,12 +251,15 @@ impl TraceLakeReader {
         Read: Future<Output = Result<T, QueryError>>,
     {
         let mut missing: Option<String> = None;
-        for _ in 0..MAX_READ_ATTEMPTS {
+        for attempt in 0..MAX_READ_ATTEMPTS {
+            assert!(attempt < MAX_READ_ATTEMPTS);
             let taken = self.take_unseparated(&mut take).await?;
             match read(taken).await {
                 Err(error) if error.is_missing_object() => {
                     let path = error.missing_object().map(str::to_string);
+                    assert!(path.is_some());
                     if path == missing {
+                        assert_eq!(path, missing);
                         return Err(error);
                     }
                     missing = path;
@@ -259,6 +267,7 @@ impl TraceLakeReader {
                 other => return other,
             }
         }
+        assert!(missing.is_some());
         Err(QueryError::Overtaken {
             attempts: MAX_READ_ATTEMPTS,
         })
@@ -273,14 +282,16 @@ impl TraceLakeReader {
     where
         Take: Future<Output = Result<Taken, QueryError>>,
     {
-        for _ in 1..MAX_READ_ATTEMPTS {
+        for attempt in 1..MAX_READ_ATTEMPTS {
+            assert!(attempt < MAX_READ_ATTEMPTS);
             let epoch = self.db.compaction_epoch();
             let taken = take().await?;
             if self.db.compaction_epoch() == epoch {
                 return Ok(taken);
             }
         }
-        take().await
+        let taken = take().await?;
+        Ok(taken)
     }
 
     /// The hot store's part of some traces of one namespace: each trace's
@@ -307,8 +318,14 @@ impl TraceLakeReader {
                     .await?;
                 spans.insert(*trace_id, hot);
             }
+            assert!(spans.len() <= trace_ids.len());
+            assert!(spans.keys().all(|id| trace_ids.contains(id)));
             let tombstones = self.db.scan_trace_tombstones(tenant_id, namespace).await?;
-            return Ok((spans, hot_tombstone_ids(tombstones)));
+            let deleted = hot_tombstone_ids(tombstones);
+            if trace_ids.is_empty() {
+                assert!(spans.is_empty());
+            }
+            return Ok((spans, deleted));
         }
         let hot = self.db.hot_namespace(tenant_id, namespace).await?;
         for trace_id in trace_ids {
@@ -316,7 +333,10 @@ impl TraceLakeReader {
                 spans.insert(*trace_id, trace.spans()?);
             }
         }
-        let deleted = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        assert!(spans.len() <= trace_ids.len());
+        assert!(spans.keys().all(|id| trace_ids.contains(id)));
+        let deleted: HashSet<String> = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        assert!(deleted.len() <= hot.tombstones.len());
         Ok((spans, deleted))
     }
 
@@ -328,10 +348,15 @@ impl TraceLakeReader {
     ) -> Result<HashSet<String>, QueryError> {
         if self.db.is_read_only() {
             let tombstones = self.db.scan_trace_tombstones(tenant_id, namespace).await?;
-            return Ok(hot_tombstone_ids(tombstones));
+            let count = tombstones.len();
+            let deleted = hot_tombstone_ids(tombstones);
+            assert!(deleted.len() <= count);
+            return Ok(deleted);
         }
         let hot = self.db.hot_namespace(tenant_id, namespace).await?;
-        Ok(hot.tombstones.iter().map(|t| t.id.clone()).collect())
+        let deleted: HashSet<String> = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        assert!(deleted.len() <= hot.tombstones.len());
+        Ok(deleted)
     }
 
     /// Every hot span of one namespace, in key order, and the ids of the
@@ -345,14 +370,20 @@ impl TraceLakeReader {
         if self.db.is_read_only() {
             let spans = self.db.get_namespace_spans(tenant_id, namespace).await?;
             let tombstones = self.db.scan_trace_tombstones(tenant_id, namespace).await?;
-            return Ok((spans, hot_tombstone_ids(tombstones)));
+            let count = tombstones.len();
+            let deleted = hot_tombstone_ids(tombstones);
+            assert!(deleted.len() <= count);
+            return Ok((spans, deleted));
         }
         let hot = self.db.hot_namespace(tenant_id, namespace).await?;
-        let mut spans = Vec::with_capacity(hot.span_count());
+        let declared_spans = hot.span_count();
+        let mut spans = Vec::with_capacity(declared_spans);
         for trace in &hot.traces {
             spans.extend(trace.spans()?);
         }
-        let deleted = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        assert!(spans.len() <= declared_spans);
+        let deleted: HashSet<String> = hot.tombstones.iter().map(|t| t.id.clone()).collect();
+        assert!(deleted.len() <= hot.tombstones.len());
         Ok((spans, deleted))
     }
 
@@ -374,7 +405,10 @@ impl TraceLakeReader {
         let mut traces = self
             .get_traces_of(tenant_id, namespace, &[trace_id])
             .await?;
-        Ok(traces.remove(trace_id).map(|spans| Trace {
+        assert!(traces.len() <= 1);
+        let spans = traces.remove(trace_id);
+        assert!(traces.is_empty());
+        Ok(spans.map(|spans| Trace {
             tenant_id: tenant_id.to_string(),
             namespace: namespace.to_string(),
             trace_id: trace_id.to_string(),
@@ -409,7 +443,14 @@ impl TraceLakeReader {
         trace_ids: &[String],
     ) -> Result<HashMap<String, Vec<Span>>, QueryError> {
         let trace_ids: Vec<&str> = trace_ids.iter().map(String::as_str).collect();
-        self.get_traces_of(tenant_id, namespace, &trace_ids).await
+        let traces = self.get_traces_of(tenant_id, namespace, &trace_ids).await?;
+        assert!(
+            traces
+                .keys()
+                .all(|id| trace_ids.iter().any(|wanted| wanted == id))
+        );
+        assert!(traces.values().all(|spans| !spans.is_empty()));
+        Ok(traces)
     }
 
     async fn get_traces_of(
@@ -418,23 +459,30 @@ impl TraceLakeReader {
         namespace: &str,
         trace_ids: &[&str],
     ) -> Result<HashMap<String, Vec<Span>>, QueryError> {
+        let mut validated = 0usize;
         for trace_id in trace_ids {
             trace_prefix(tenant_id, namespace, trace_id)?;
+            validated += 1;
         }
-        self.read_beside_compaction(
-            || async move {
-                let hot = self.hot_traces(tenant_id, namespace, trace_ids).await?;
-                let manifest =
-                    read_manifest(&self.store, &self.base_path, tenant_id, namespace).await?;
-                Ok((hot, manifest))
-            },
-            |((hot, hot_deleted), manifest)| async move {
-                let deleted = deleted_ids(hot_deleted, manifest.as_ref());
-                self.merge_traces(trace_ids, hot, &deleted, manifest.as_ref())
-                    .await
-            },
-        )
-        .await
+        assert_eq!(validated, trace_ids.len());
+        let traces = self
+            .read_beside_compaction(
+                || async move {
+                    let hot = self.hot_traces(tenant_id, namespace, trace_ids).await?;
+                    let manifest =
+                        read_manifest(&self.store, &self.base_path, tenant_id, namespace).await?;
+                    Ok((hot, manifest))
+                },
+                |((hot, hot_deleted), manifest)| async move {
+                    let deleted = deleted_ids(hot_deleted, manifest.as_ref());
+                    self.merge_traces(trace_ids, hot, &deleted, manifest.as_ref())
+                        .await
+                },
+            )
+            .await?;
+        assert!(traces.keys().all(|id| trace_ids.contains(&id.as_str())));
+        assert!(traces.values().all(|spans| !spans.is_empty()));
+        Ok(traces)
     }
 
     /// Merges the hot spans of the wanted traces with their spans in the
@@ -451,6 +499,8 @@ impl TraceLakeReader {
             .copied()
             .filter(|trace_id| !deleted.contains(*trace_id))
             .collect();
+        assert!(wanted.len() <= trace_ids.len());
+        assert!(wanted.iter().all(|trace_id| !deleted.contains(*trace_id)));
 
         let mut layers: HashMap<&str, Vec<Vec<Span>>> = HashMap::new();
         for entry in manifest.iter().flat_map(|manifest| &manifest.segments) {
@@ -476,6 +526,16 @@ impl TraceLakeReader {
             if !spans.is_empty() {
                 traces.insert(trace_id.to_string(), spans);
             }
+        }
+        assert!(traces.len() <= trace_ids.len());
+        assert!(
+            traces
+                .keys()
+                .all(|id| trace_ids.contains(&id.as_str()) && !deleted.contains(id))
+        );
+        assert!(traces.values().all(|spans| !spans.is_empty()));
+        if trace_ids.is_empty() {
+            assert!(traces.is_empty());
         }
         Ok(traces)
     }
@@ -506,6 +566,13 @@ impl TraceLakeReader {
                 kind: SegmentFileKind::TracePack.extension(),
             },
         )?;
+        assert_eq!(pack_file.kind, SegmentFileKind::TracePack);
+        assert!(
+            entry
+                .files
+                .iter()
+                .any(|file| file.kind == SegmentFileKind::TracePack)
+        );
 
         Ok(self
             .packs
@@ -520,6 +587,8 @@ pub(crate) fn deleted_ids(
     hot: HashSet<String>,
     manifest: Option<&SegmentManifest>,
 ) -> HashSet<String> {
+    let hot_count = hot.len();
+    let manifest_count: usize = manifest.iter().map(|manifest| manifest.deleted.len()).sum();
     let mut ids = hot;
     ids.extend(
         manifest
@@ -527,17 +596,29 @@ pub(crate) fn deleted_ids(
             .flat_map(|manifest| &manifest.deleted)
             .map(|tombstone| tombstone.id.clone()),
     );
+    assert!(ids.len() >= hot_count);
+    assert!(ids.len() <= hot_count.saturating_add(manifest_count));
     ids
 }
 
 /// The ids of hot tombstones scanned with their storage keys.
 pub(crate) fn hot_tombstone_ids(hot: Vec<(Vec<u8>, Tombstone)>) -> HashSet<String> {
-    hot.into_iter().map(|(_, tombstone)| tombstone.id).collect()
+    let input_len = hot.len();
+    let ids: HashSet<String> = hot.into_iter().map(|(_, tombstone)| tombstone.id).collect();
+    assert!(ids.len() <= input_len);
+    if input_len == 0 {
+        assert!(ids.is_empty());
+    }
+    ids
 }
 
 /// Finds one file of a kind in a segment entry.
 fn segment_file(entry: &SegmentEntry, kind: SegmentFileKind) -> Option<&SegmentFile> {
-    entry.files.iter().find(|file| file.kind == kind)
+    let file = entry.files.iter().find(|file| file.kind == kind);
+    if let Some(file) = file {
+        assert_eq!(file.kind, kind);
+    }
+    file
 }
 
 #[cfg(test)]
@@ -754,7 +835,10 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(answer, Err(QueryError::Overtaken { attempts }) if attempts == MAX_READ_ATTEMPTS),
+            matches!(
+                answer,
+                Err(QueryError::Overtaken { attempts }) if attempts == MAX_READ_ATTEMPTS
+            ),
             "{answer:?}"
         );
         assert_eq!(reads.load(Ordering::SeqCst), MAX_READ_ATTEMPTS);

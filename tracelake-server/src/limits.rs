@@ -10,6 +10,10 @@ pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default number of concurrent read requests allowed per tenant.
 pub const DEFAULT_TENANT_CONCURRENCY: usize = 16;
 
+/// Upper bound on tenant entries a limiter keeps before clearing its map.
+const MAX_TRACKED_TENANTS_PER_LIMITER: usize = 4096;
+const _: () = assert!(MAX_TRACKED_TENANTS_PER_LIMITER > 0);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub query_timeout: Duration,
@@ -44,6 +48,21 @@ struct RateBucket {
     last: Instant,
 }
 
+/// Clears a tenant map before a new tenant would push it past `limit`.
+fn clear_entries_if_full<V>(entries: &mut HashMap<String, V>, limit: usize, has_new_tenant: bool) {
+    assert!(limit > 0);
+    let before = entries.len();
+    if has_new_tenant && before >= limit {
+        entries.clear();
+        assert!(entries.is_empty());
+    }
+    if has_new_tenant {
+        assert!(entries.len() < limit);
+    } else {
+        assert_eq!(entries.len(), before);
+    }
+}
+
 /// Per-tenant concurrency and a timeout applied to read requests. One process
 /// owns its own limits; a second process has its own caps.
 pub struct TenantLimiter {
@@ -54,6 +73,7 @@ pub struct TenantLimiter {
 
 impl TenantLimiter {
     pub fn new(limits: Limits) -> Self {
+        assert!(limits.max_reads_per_second == 0 || f64::from(limits.max_reads_per_second) >= 1.0);
         Self {
             limits,
             tenants: Mutex::new(HashMap::new()),
@@ -82,12 +102,15 @@ impl TenantLimiter {
             return Err(LimitError::RateLimited);
         }
         let semaphore = self.semaphore(tenant);
-        let permit = semaphore
+        let permit = Arc::clone(&semaphore)
             .try_acquire_owned()
             .map_err(|_| LimitError::Busy)?;
+        assert!(self.limits.max_concurrent_per_tenant > 0);
+        assert!(semaphore.available_permits() <= self.limits.max_concurrent_per_tenant);
 
         let result = tokio::time::timeout(self.limits.query_timeout, future).await;
         drop(permit);
+        assert!(semaphore.available_permits() <= self.limits.max_concurrent_per_tenant);
 
         result.map_err(|_| LimitError::Timeout)
     }
@@ -98,25 +121,37 @@ impl TenantLimiter {
             return true;
         }
 
+        assert!(rate > 0.0);
         let now = Instant::now();
         let mut rates = match self.rates.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let bucket = rates.entry(tenant.to_string()).or_insert(RateBucket {
-            tokens: rate,
-            last: now,
-        });
-        let elapsed = now.duration_since(bucket.last).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
-        bucket.last = now;
+        let has_new_tenant = !rates.contains_key(tenant);
+        clear_entries_if_full(&mut rates, MAX_TRACKED_TENANTS_PER_LIMITER, has_new_tenant);
+        let accepted = {
+            let bucket = rates.entry(tenant.to_string()).or_insert(RateBucket {
+                tokens: rate,
+                last: now,
+            });
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            assert!(elapsed >= 0.0);
+            bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
+            bucket.last = now;
+            assert!(bucket.tokens >= 0.0);
+            assert!(bucket.tokens <= rate);
 
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+            if bucket.tokens >= 1.0 {
+                bucket.tokens -= 1.0;
+                assert!(bucket.tokens >= 0.0);
+                true
+            } else {
+                assert!(bucket.tokens < 1.0);
+                false
+            }
+        };
+        assert!(rates.len() <= MAX_TRACKED_TENANTS_PER_LIMITER);
+        accepted
     }
 
     fn semaphore(&self, tenant: &str) -> Arc<Semaphore> {
@@ -125,10 +160,20 @@ impl TenantLimiter {
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        tenants
+        let has_new_tenant = !tenants.contains_key(tenant);
+        clear_entries_if_full(
+            &mut tenants,
+            MAX_TRACKED_TENANTS_PER_LIMITER,
+            has_new_tenant,
+        );
+        let semaphore = tenants
             .entry(tenant.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.limits.max_concurrent_per_tenant)))
-            .clone()
+            .clone();
+        assert!(tenants.len() <= MAX_TRACKED_TENANTS_PER_LIMITER);
+        assert!(tenants.contains_key(tenant));
+        assert!(Arc::strong_count(&semaphore) >= 1);
+        semaphore
     }
 }
 
@@ -148,6 +193,9 @@ impl SpanRateLimiter {
     /// bucket of `burst` spans, 0 for one second's worth.
     pub fn new(spans_per_second: u32, burst: u32) -> Self {
         let burst = if burst == 0 { spans_per_second } else { burst };
+        assert!(spans_per_second == 0 || burst > 0);
+        assert!(f64::from(spans_per_second).is_finite());
+        assert!(spans_per_second == 0 || f64::from(spans_per_second) >= 1.0);
         Self {
             spans_per_second: f64::from(spans_per_second),
             burst: f64::from(burst),
@@ -163,12 +211,23 @@ impl SpanRateLimiter {
 
     fn take_at(&self, spans_by_tenant: &[(&str, usize)], now: Instant) -> Result<(), Duration> {
         if self.spans_per_second <= 0.0 {
+            assert_eq!(self.spans_per_second, 0.0);
             return Ok(());
         }
+        assert!(self.spans_per_second >= 1.0);
+        assert!(self.burst > 0.0);
         let mut buckets = match self.buckets.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let has_new_tenant = spans_by_tenant
+            .iter()
+            .any(|(tenant, _)| !buckets.contains_key(*tenant));
+        clear_entries_if_full(
+            &mut buckets,
+            MAX_TRACKED_TENANTS_PER_LIMITER,
+            has_new_tenant,
+        );
         let mut wait_seconds: f64 = 0.0;
         for (tenant, spans) in spans_by_tenant {
             let bucket = self.refilled(&mut buckets, tenant, now);
@@ -177,14 +236,23 @@ impl SpanRateLimiter {
                 wait_seconds = wait_seconds.max((needed - bucket.tokens) / self.spans_per_second);
             }
         }
+        assert!(wait_seconds >= 0.0);
+        assert!(wait_seconds.is_finite());
         if wait_seconds > 0.0 {
+            assert!(wait_seconds > 0.0);
             return Err(Duration::from_secs_f64(wait_seconds));
         }
         for (tenant, spans) in spans_by_tenant {
             if let Some(bucket) = buckets.get_mut(*tenant) {
                 bucket.tokens -= *spans as f64;
+                assert!(bucket.tokens <= self.burst);
             }
         }
+        if buckets.len() > MAX_TRACKED_TENANTS_PER_LIMITER {
+            buckets.clear();
+            assert!(buckets.is_empty());
+        }
+        assert!(buckets.len() <= MAX_TRACKED_TENANTS_PER_LIMITER);
         Ok(())
     }
 
@@ -201,8 +269,12 @@ impl SpanRateLimiter {
             last: now,
         });
         let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        assert!(elapsed >= 0.0);
+        assert!(bucket.tokens <= self.burst);
         bucket.tokens = (bucket.tokens + elapsed * self.spans_per_second).min(self.burst);
         bucket.last = now;
+        assert!(bucket.tokens <= self.burst);
+        assert!(bucket.last == now);
         bucket
     }
 }
@@ -357,6 +429,20 @@ mod tests {
             Ok(()),
             "a kept its spans"
         );
+    }
+
+    #[test]
+    fn tenant_maps_clear_when_a_new_tenant_exceeds_the_cap() {
+        let mut entries = HashMap::new();
+        entries.insert("a".to_string(), 1u8);
+        entries.insert("b".to_string(), 2u8);
+
+        clear_entries_if_full(&mut entries, 2, false);
+        assert_eq!(entries.len(), 2);
+
+        clear_entries_if_full(&mut entries, 2, true);
+        assert!(entries.is_empty());
+        assert!(entries.len() < 2);
     }
 
     #[test]
