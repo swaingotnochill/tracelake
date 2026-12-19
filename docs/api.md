@@ -28,6 +28,9 @@ A request with no token, or an unknown token, returns 401. A token for another
 tenant, a read token on a write route, or a tenant token on `/v1/compact`
 returns 403.
 
+The viewer under `/ui`, `/health`, and `/health/live` are public and skip the
+token check so probes and static assets can load.
+
 ## Limits
 
 | Limit | Default | Configuration |
@@ -36,24 +39,41 @@ returns 403.
 | Query timeout | 30 s | `TRACELAKE_QUERY_TIMEOUT_MS` |
 | Concurrent reads per tenant | 16 | `TRACELAKE_TENANT_CONCURRENCY` |
 | Reads and ingest per tenant per second | disabled | `TRACELAKE_TENANT_RATE` |
-| Search results | 100 | request `limit` |
-| Aggregate groups | 100 | request `limit` |
-| Record results | 100 | request `limit` |
+| Search results | 100 | request `limit`, maximum 1000 |
+| Aggregate groups | 100 | request `limit`, maximum 1000 |
+| Record results | 100 | request `limit`, maximum 1000 |
 
 The timeout and the concurrency cap apply to trace fetch, search, record query,
 record aggregate, and span aggregate. Ingest is rate-capped but not
 concurrency-capped. A request over the concurrency or rate cap returns 429. A
 request past the timeout returns 504.
 
-`limit` has no hard maximum. A public deployment should add one at the proxy or
-in the handler.
+A `limit` over 1000 returns 400.
+
+## Health
+
+```
+GET /health
+```
+
+Readiness probe. Returns 200 with `{"status":"ok","version":"0.1.0","read_only":false}`
+once the hot store has loaded. Returns 503 with `status` set to `starting` or
+`unavailable` while the hot store is loading or if its load failed. The version
+is the server package version.
+
+```
+GET /health/live
+```
+
+Liveness probe. Returns 200 with `{"status":"ok","version":"0.1.0","read_only":false}`
+while the HTTP process is answering. Both probes skip bearer authentication.
 
 ## Errors
 
 | Code | Meaning |
 |---|---|
 | 200 | Success |
-| 400 | Invalid identifier, key, filter, schema, or query |
+| 400 | Invalid identifier, key, filter, schema, query, or limit |
 | 401 | Missing or wrong bearer token |
 | 403 | Token is for another tenant, or a read token tried to write |
 | 404 | Trace, record, or schema not found |
@@ -62,14 +82,9 @@ in the handler.
 | 415 | Missing or wrong `content-type` |
 | 422 | JSON parsed but a field is missing or has the wrong type |
 | 429 | Tenant at its concurrency or rate cap |
-| 500 | Internal error. The trace and span query paths redact the detail; ingest and table paths return it. |
-| 503 | The process is read-only, or the database is read-only |
+| 500 | Internal error. Every path returns `{"error":"internal error"}` and logs the detail to stderr. |
+| 503 | The process is read-only, the database is read-only, or the hot store is still loading |
 | 504 | Query exceeded its timeout |
-
-Trace fetch, search, span aggregate, and compaction return
-`{"error":"internal error"}` on a 500. Ingest and table endpoints currently
-return the underlying error text, which can name an internal path. That is a
-known redaction gap.
 
 ## Ingest spans
 
@@ -434,6 +449,16 @@ PUT /v1/tables/{tenant_id}/{namespace}/{table}/schema
 `field_type` is `string`, `i64`, `f64`, `bool`, `json`, or `timestamp`.
 `timestamp` is an integer count of nanoseconds since the Unix epoch.
 
+### List tables
+
+```
+GET /v1/tables/{tenant_id}/{namespace}
+```
+
+Response: `{"tables":["inspect_ai_samples"]}`. The list is the registered
+schema directories of the namespace, sorted. An empty namespace returns an
+empty list.
+
 The body must include `version`, but the registry ignores its value and assigns
 the next version. The `table` field must match the path.
 
@@ -542,9 +567,8 @@ POST /v1/tables/{tenant_id}/{namespace}/{table}/aggregate
 ```
 
 The body and response match span aggregation, without a `filter`. A body with a
-filter is rejected; the current handler classifies that rejection as an
-internal error and returns 500, although 400 is the intended status. Records
-with a tombstone are excluded, including from old column files.
+filter returns 400 because path filters are supported for span aggregation
+only. Records with a tombstone are excluded, including from old column files.
 
 ## Ingest evals
 
@@ -580,15 +604,22 @@ POST /v1/evals
 ```
 
 `log` is an inspect-ai eval log in JSON form, as produced by
-`inspect log dump`. The endpoint registers `inspect_ai_samples` if it does not
-exist, then writes one row per sample.
+`inspect log dump`. The endpoint registers or evolves `inspect_ai_samples` to
+the current schema, then writes one row per sample. An empty `samples` list is
+accepted and writes zero rows, so cancelled runs still have a namespace.
 
-`sample_id` is `{id}@{epoch}`. `status` is `error` when the sample has an error,
-otherwise `success`. The typed `score` column uses the first scorer by name.
-Inspect pass, fail, and partial sentinels (`C`, `I`, `P`) map to 1.0, 0.0, and
-0.5. The full scorer map stays in the `scores` JSON column.
+`sample_id` is `{eval_id}:{id}@{epoch}` so two eval runs with the same sample
+ids keep both rows. `sample_label` is the original `{id}@{epoch}`. `status` is
+`error` when the sample has an error, otherwise `success`. The typed `score`
+column uses the first scorer by name. Inspect pass, fail, and partial sentinels
+(`C`, `I`, `P`) map to 1.0, 0.0, and 0.5. The full scorer map stays in the
+`scores` JSON column.
 
 Response: `{"written": 1, "table": "inspect_ai_samples"}`.
+
+To load Evaris eval runs, including zstd-compressed `.eval` archives, use
+`examples/evaris-evals/ingest.py`; see [deploy.md](deploy.md#load-evaris-eval-logs)
+and [examples/evaris-evals/README.md](../examples/evaris-evals/README.md).
 
 ## Retention
 
@@ -600,12 +631,10 @@ POST /v1/retention
 {"tenant_id": "acme", "namespace": "prod", "before": "2026-09-01T00:00:00Z"}
 ```
 
-Deletes every trace whose latest span starts before `before`. Writes tombstones
-so compacted copies stay hidden. Response: `{"deleted_traces": 12}`.
-
-Retention scans the hot store. A trace that exists only in compacted segments is
-not found by the scan, so retention applies to hot data. Delete such a trace by
-id instead.
+Deletes every trace whose latest span, hot or compacted, starts before
+`before`. Writes tombstones so compacted copies stay hidden until compaction
+rewrites them. Response: `{"deleted_traces": 12}`. A trace with any span at or
+after `before` is kept whole. A read-only process returns 503.
 
 ## Compact
 
@@ -789,6 +818,15 @@ Each row holds one key per `group_by` field and one key per metric alias.
 | `TRACELAKE_COMPACT_MAX_SEGMENTS` | `8` | Segments per pass; `0` is unbounded |
 | `TRACELAKE_SEGMENT_TIER` | `hot` | Tier on new segments: `hot`, `warm`, or `cold` |
 | `TRACELAKE_PACK_CACHE` | unset | Local cache for hot and warm pack blocks |
+| `TRACELAKE_UI_DIR` | `tracelake-ui/dist` | Directory of the built web viewer |
+| `TRACELAKE_OTLP_TENANT` | unset | Default OTLP tenant when a resource names none |
+| `TRACELAKE_OTLP_NAMESPACE` | unset | Default OTLP namespace when a resource names none |
+| `TRACELAKE_OTLP_SPANS_PER_SECOND` | `0` | OTLP spans per second per tenant; `0` disables |
+| `TRACELAKE_OTLP_BURST_SPANS` | `0` | OTLP burst per tenant; `0` means one second's worth |
+| `TRACELAKE_MANIFEST_LEASE_MS` | `30000` | Local store manifest lock lease |
+| `TRACELAKE_ORPHAN_GRACE_MS` | `900000` | Local store age before deleting unreferenced files |
+| `TRACELAKE_SEARCH_TABLE_CACHE_BYTES` | `536870912` | Search summary table cache |
+| `TRACELAKE_SEARCH_VALUES_CACHE_BYTES` | `268435456` | Decoded attribute value cache |
 
 S3 and GCS use the provider credential chain (`AWS_*` or `GOOGLE_*`). The server
 does not read access keys from its own settings.

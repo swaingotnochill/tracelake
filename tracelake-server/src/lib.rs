@@ -1,6 +1,7 @@
 //! HTTP API: ingest, compaction, trace fetch, and search endpoints.
 
 pub mod cli;
+pub mod health_handler;
 pub mod ingest_handler;
 pub mod limits;
 pub mod namespace_handler;
@@ -36,6 +37,9 @@ pub const DEFAULT_COMPACT_MAX_SPANS: usize = 100_000;
 
 /// Default segments per compaction pass.
 pub const DEFAULT_COMPACT_MAX_SEGMENTS: usize = 8;
+
+/// Hard upper bound on aggregate and record query result limits.
+pub const MAX_RESULT_LIMIT: usize = 1_000;
 
 /// Shared server state: the hot store, the segment store, and the reader
 /// that merges them. Cloned per request; every clone shares the same
@@ -502,6 +506,10 @@ const NAMESPACE_LIST_ROUTE: &str = "/v1/namespaces";
 /// Root of the web viewer. Its files are public: the viewer asks the user for
 /// a token and sends it on its own `/v1` calls.
 const UI_ROUTE: &str = "/ui";
+/// Readiness probe for orchestrators; public so probes need no token.
+const HEALTH_ROUTE: &str = "/health";
+/// Liveness probe for orchestrators; public so probes need no token.
+const HEALTH_LIVE_ROUTE: &str = "/health/live";
 /// Tells a client what its token may do; it names no tenant, so any valid token may ask.
 const WHOAMI_ROUTE: &str = "/v1/whoami";
 
@@ -512,6 +520,12 @@ const WHOAMI_ROUTE: &str = "/v1/whoami";
 fn is_ui_path(path: &str) -> bool {
     path.strip_prefix(UI_ROUTE)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Whether a path skips the bearer token check: the viewer and the two
+/// health probes.
+fn is_public_path(path: &str) -> bool {
+    is_ui_path(path) || path == HEALTH_ROUTE || path == HEALTH_LIVE_ROUTE
 }
 
 /// Read-shaped POST routes. Every other non-GET request needs a write grant.
@@ -589,7 +603,7 @@ async fn require_token(
     let Some(auth) = &state.auth else {
         return Ok(next.run(request).await);
     };
-    if is_ui_path(request.uri().path()) {
+    if is_public_path(request.uri().path()) {
         return Ok(next.run(request).await);
     }
 
@@ -767,6 +781,11 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route(
             NAMESPACE_LIST_ROUTE,
             axum::routing::get(namespace_handler::get_namespaces),
+        )
+        .route(HEALTH_ROUTE, axum::routing::get(health_handler::get_health))
+        .route(
+            HEALTH_LIVE_ROUTE,
+            axum::routing::get(health_handler::get_live),
         )
         .route(WHOAMI_ROUTE, axum::routing::get(get_whoami))
         .route(UI_ROUTE, axum::routing::get(ui_handler::get_ui_index))
@@ -1933,13 +1952,7 @@ mod tests {
         assert_eq!(body["records"][0]["trace_id"], "trace-1");
         assert!(body["records"][0].get("input").is_none());
 
-        let (status, body) = call(
-            app.clone(),
-            "GET",
-            "/v1/tables/tenantid-1/evals",
-            None,
-        )
-        .await;
+        let (status, body) = call(app.clone(), "GET", "/v1/tables/tenantid-1/evals", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["tables"], json!(["inspect_ai_samples"]));
 
@@ -2047,8 +2060,16 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let records = body["records"].as_array().expect("records");
         assert_eq!(records.len(), 4);
-        assert!(records.iter().any(|row| row["sample_id"] == "eval-1:1@1" && row["sample_label"] == "1@1"));
-        assert!(records.iter().any(|row| row["sample_id"] == "eval-2:1@1" && row["sample_label"] == "1@1"));
+        assert!(
+            records
+                .iter()
+                .any(|row| row["sample_id"] == "eval-1:1@1" && row["sample_label"] == "1@1")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|row| row["sample_id"] == "eval-2:1@1" && row["sample_label"] == "1@1")
+        );
     }
 
     #[tokio::test]
@@ -4446,5 +4467,113 @@ mod tests {
         ] {
             assert!(!is_ui_path(path), "{path}");
         }
+    }
+
+    #[test]
+    fn health_probes_are_public_and_only_their_exact_paths() {
+        for path in ["/health", "/health/live"] {
+            assert!(is_public_path(path), "{path}");
+        }
+        for path in ["/health/", "/healthz", "/health/ready", "/v1/health"] {
+            assert!(!is_public_path(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn health_reports_ready_after_the_hot_store_loads_and_bypasses_auth() {
+        let state = test_state().await;
+        state.db.hot_loaded().await.expect("hot store should load");
+        let app = build_router(state.with_api_token(Some("admin".to_string())));
+
+        let (status, headers, body) = call_raw(app.clone(), "GET", "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header(&headers, "content-type"), "application/json");
+        let body: Value = serde_json::from_slice(&body).expect("health body is JSON");
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(body["read_only"], false);
+
+        let (status, _, body) = call_raw(app.clone(), "GET", "/health/live", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_slice(&body).expect("live body is JSON");
+        assert_eq!(body["status"], "ok");
+
+        let (status, _, _) = call_raw(app, "GET", "/v1/namespaces", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn aggregate_and_record_limits_are_capped() {
+        let app = build_router(test_state().await);
+
+        for uri in [
+            "/v1/spans/aggregate",
+            "/v1/tables/tenantid-1/default/findings/query",
+            "/v1/tables/tenantid-1/default/findings/aggregate",
+        ] {
+            let (status, body) = call(
+                app.clone(),
+                "POST",
+                uri,
+                Some(json!({
+                    "tenant_id": "tenantid-1",
+                    "namespace": "default",
+                    "metrics": ["count"],
+                    "limit": 1001
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+            assert_eq!(body["error"], "limit must be at most 1000", "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn record_aggregate_rejects_a_filter_as_bad_request() {
+        let app = build_router(test_state().await);
+        let (status, body) = call(
+            app.clone(),
+            "PUT",
+            "/v1/tables/tenantid-1/default/findings/schema",
+            Some(json!({
+                "version": 1,
+                "table": "findings",
+                "primary_key": "finding_id",
+                "fields": [
+                    {
+                        "name": "finding_id",
+                        "field_type": "string",
+                        "required": true
+                    }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (status, body) = call(
+            app,
+            "POST",
+            "/v1/tables/tenantid-1/default/findings/aggregate",
+            Some(json!({
+                "metrics": ["count"],
+                "filter": {
+                    "predicate": {
+                        "scope": "any",
+                        "path": "attributes.user_id",
+                        "op": "eq",
+                        "value": "u1"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("path filters")),
+            "{body}"
+        );
     }
 }

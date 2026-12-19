@@ -1,7 +1,9 @@
 # Gap analysis: TraceLake against SmithDB and Brainstore
 
 Written at the alpha milestone on 2026-10-31. Sources are the vendor
-architecture posts listed at the end.
+architecture posts listed at the end. This is a dated assessment; current state,
+closed gaps, and deployment instructions are in
+[release.md](../release.md) and [deploy.md](../deploy.md).
 
 ## What each system is
 

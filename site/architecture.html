@@ -14,6 +14,7 @@
 <li><a href="overview.html">Project overview</a></li>
 <li><a href="development.html">Development guide</a></li>
 <li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="evaris-evals.html">Evaris evals</a></li>
 <li><a href="schema-tour.html">Schema tour</a></li>
 <li><a href="tracelake-gen.html">Synthetic traces</a></li>
 </ul>
@@ -31,6 +32,7 @@
 <p class="nav-section">Operations</p><ul>
 <li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="deploy.html">Deploy</a></li>
 <li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
 </ul>
@@ -69,7 +71,7 @@
         │        └── tracelake-compact ── segment files and manifests
         │
         └── tracelake-core ── span and record types, keys, packs, stats, bloom</code></pre>
-<table><thead><tr><th>Crate</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>tracelake-core</code></td><td>Data types, key encoding, trace pack, record pack, path grammar and index, segment manifest, bloom filter, CRC</td></tr><tr><td><code>tracelake-ingest</code></td><td>SlateDB handle, span and record writes, deletes, tombstones, inspect-ai adapter</td></tr><tr><td><code>tracelake-compact</code></td><td>Compaction, trace and record segment writers, Parquet columns, Tantivy text index, path index, schema stores, manifest publication</td></tr><tr><td><code>tracelake-query</code></td><td>Trace fetch, search, path filters, span and record aggregation, record queries, hot/cold merge</td></tr><tr><td><code>tracelake-server</code></td><td>HTTP routes, auth, limits, object store selection, background compaction</td></tr><tr><td><code>tracelake-bench</code></td><td>Synthetic corpus, benchmark phases, oracles, scorecard</td></tr><tr><td><code>schema-tour</code></td><td>End-to-end example with two span schemas and two record tables</td></tr></tbody></table>
+<table><thead><tr><th>Crate</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>tracelake-core</code></td><td>Data types, key encoding, trace pack, record pack, path grammar and index, segment manifest, bloom filter, CRC</td></tr><tr><td><code>tracelake-ingest</code></td><td>SlateDB handle, span and record writes, deletes, tombstones, inspect-ai adapter</td></tr><tr><td><code>tracelake-compact</code></td><td>Compaction, trace and record segment writers, Parquet columns, Tantivy text index, path index, schema stores, manifest publication</td></tr><tr><td><code>tracelake-query</code></td><td>Trace fetch, search, path filters, span and record aggregation, record queries, hot/cold merge</td></tr><tr><td><code>tracelake-server</code></td><td>HTTP routes, health probes, auth, limits, object store selection, background compaction</td></tr><tr><td><code>tracelake-bench</code></td><td>Synthetic corpus, benchmark phases, oracles, scorecard</td></tr><tr><td><code>schema-tour</code></td><td>End-to-end example with two span schemas and two record tables</td></tr></tbody></table>
 <p>The server is the only binary that matters at runtime. The library crates are usable on their own: the benchmark and the schema tour call them directly.</p>
 <h2 id="write-path">Write path</h2>
 <pre><code>client
@@ -89,7 +91,7 @@
 <p>A pass publishes at most <code>TRACELAKE_COMPACT_MAX_SEGMENTS</code> segments. Work left over is picked up by the next pass. A single trace larger than the span limit stays in one segment.</p>
 <p>Record compaction is a parallel path with the same shape: watermark, one segment per table, manifest publish, hot-key delete, tombstone rewrite. It has no per-pass segment bound today.</p>
 <p>The watermark is the last storage key in the published chunk. It is stored in the manifest. A late span whose key falls below the watermark stays in the hot store and is served from there. That is a known limit, not a silent loss.</p>
-<p>Manifest publication carries a generation and an owner. A publisher must present the generation it read. S3 and the in-memory store use a conditional PUT, so a stale writer is rejected. A local filesystem does not implement conditional update, so the publisher falls back to a plain PUT and one writer per directory remains the supported topology.</p>
+<p>Manifest publication carries a generation and an owner. A publisher must present the generation it read. S3 and the in-memory store use a conditional PUT, so a stale writer is rejected. A local filesystem has no conditional PUT, so each directory is published through a lease lock file, an advisory directory lock, and staged file names; see <a href="durability.html">durability.md</a>. SlateDB still allows one writer per hot store, so one writer per data directory or bucket prefix is the supported topology.</p>
 <h2 id="read-paths">Read paths</h2>
 <h3 id="fetch-one-trace">Fetch one trace</h3>
 <pre><code>GET /v1/traces/{tenant}/{namespace}/{trace_id}
@@ -140,7 +142,7 @@
 <p><strong>The hot and cold paths merge at read time.</strong> Recent writes stay in SlateDB until compaction. Queries read both sources and deduplicate by span id or primary key. Hot wins, then newer segments. There is no separate freshness service and no wait for compaction.</p>
 <p><strong>JSON for payloads, fixed columns for decisions.</strong> Prompts and tool outputs are semi-structured and often large. They stay as JSON in the pack and in the text index. Anything a query filters, groups, or sorts on is lifted into a fixed column or a typed path entry.</p>
 <h2 id="what-it-does-not-do">What it does not do</h2>
-<ul><li>No SQL surface. Queries are typed structs and JSON.</li><li>No vector or embedding index.</li><li>No multi-region replication.</li><li>No user accounts or attribute-based access control. Tenant tokens with read and write roles are optional.</li><li>No OTLP or client SDK. Clients speak the JSON API.</li><li>No cross-process writer coordination on a local filesystem.</li><li>No automatic tiering to cheaper storage. The tier is recorded on the segment; moving the files is an operator task.</li></ul>
+<ul><li>No SQL surface. Queries are typed structs and JSON.</li><li>No vector or embedding index.</li><li>No multi-region replication.</li><li>No user accounts or attribute-based access control. Tenant tokens with read and write roles are optional.</li><li>No client SDK. Spans arrive over the JSON API or OTLP/HTTP; tables and evals use the JSON API.</li><li>No cross-process multi-writer coordination. One writer owns the hot store; read-only replicas can serve reads beside it.</li><li>No automatic tiering to cheaper storage. The tier is recorded on the segment; moving the files is an operator task.</li></ul>
 <h2 id="failure-modes">Failure modes</h2>
 <table><thead><tr><th>Failure</th><th>Effect</th></tr></thead><tbody><tr><td>Compaction crashes after writing files, before manifest publish</td><td>Orphan files. No reader sees the segment. The next pass writes a new segment.</td></tr><tr><td>Compaction crashes after manifest publish, before hot-key delete</td><td>Both copies exist. The watermark skips the hot keys on the next pass; reads deduplicate.</td></tr><tr><td>Two writers publish one namespace</td><td>The conditional PUT rejects the stale generation on S3 and in-memory stores. On a local filesystem, the last writer wins; do not run two writers.</td></tr><tr><td>Hot store is lost</td><td>Published segments remain readable. Spans that were only in the hot store are lost.</td></tr><tr><td>Segment file is corrupted</td><td>The pack CRC, block CRC, or container CRC rejects it. The query returns an error; it does not return partial rows.</td></tr><tr><td>Late span below the watermark</td><td>It stays in the hot store and remains readable there. It is not copied into a segment.</td></tr></tbody></table>
 <h2 id="where-to-read-next">Where to read next</h2>

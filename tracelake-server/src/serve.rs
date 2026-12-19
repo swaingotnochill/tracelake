@@ -178,9 +178,40 @@ async fn serve(config: ServerConfig) {
         .await
         .expect("server address should bind");
     print_banner(&config, &settings);
-    axum::serve(listener, build_router(state))
+    let router = build_router(state.clone());
+    if let Err(error) = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .expect("server should serve");
+    {
+        eprintln!("server stopped with error: {error}");
+    }
+    if let Err(error) = state.db.close().await {
+        eprintln!("closing hot store failed: {error}");
+    }
+}
+
+/// Resolves on Ctrl-C or SIGTERM so orchestrators can drain requests and
+/// close the hot store before the process exits.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("Ctrl-C handler should install");
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler should install")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+    eprintln!("shutdown signal received; draining requests and closing the hot store");
 }
 
 async fn build_state(
@@ -284,6 +315,8 @@ fn print_banner(config: &ServerConfig, settings: &StoreSettings) {
         "  GET  /v1/namespaces/{{tenant_id}}/{{namespace}}/schema   paths, models, tags, span types, score names"
     );
     println!("  GET  /v1/namespaces[?tenant_id=...]             list namespaces that hold data");
+    println!("  GET  /health                                    readiness probe (200 when ready)");
+    println!("  GET  /health/live                               liveness probe");
     println!(
         "  GET  /ui                                        web viewer, served from {}",
         config.ui_dir.display()

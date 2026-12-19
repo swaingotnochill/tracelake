@@ -38,9 +38,18 @@ python3 examples/evaris-evals/ingest.py --server http://127.0.0.1:8080 \
   --eval ../evaris/tests/fixtures/eval-logs/support-refund-smoke.eval
 ```
 
-Direct `.eval` parsing uses the Python `zstandard` package when installed, or
-falls back to the `zstd` command line tool. Standard zip entries are read with
-Python's `zipfile`.
+Direct `.eval` parsing uses Python's stdlib `compression.zstd` when available,
+then the Python `zstandard` package, then the `zstd` command line tool.
+Standard zip entries are read with Python's `zipfile`.
+
+When the server has `TRACELAKE_API_TOKEN` or tenant tokens configured, pass
+`--api-token <token>` or set `TRACELAKE_API_TOKEN` in the environment. The
+connector sends it as a bearer token on both `/v1/evals` and `/v1/spans`.
+
+Trace ids default to `sample-<eval_id>-<id>-epoch-<epoch>` (or the sample's
+`metadata.trace_id` when present), so two runs of the same task keep distinct
+traces even if they share a namespace. Each run is loaded into its own
+namespace named from the task and creation time.
 
 The default input is the extracted Evaris fixtures under
 `../evaris/tests/integration/.logs/eval_extracts` plus

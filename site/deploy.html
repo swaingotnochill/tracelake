@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deploy - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="evaris-evals.html">Evaris evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+<li><a href="tracelake-gen.html">Synthetic traces</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="otlp.html">OTLP ingest</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
+<li><a class="active" href="deploy.html">Deploy</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="deploy-tracelake">Deploy TraceLake</h1>
+<p>This page is the shortest path from a checkout to a running TraceLake database with its web viewer, for one machine or a public HTTPS endpoint. The API and security details live in <a href="api.html">api.md</a> and <a href="release.html">release.md</a>.</p>
+<p>One process is the writer for one data directory or bucket prefix. It serves the JSON API, OTLP/HTTP ingest, and the viewer at <code>/ui</code>. Read-only replicas can run beside it with <code>TRACELAKE_READ_ONLY=1</code>. Object storage is the source of truth for <code>s3</code> and <code>gcs</code>; for <code>local</code> the data volume is the source of truth.</p>
+<h2 id="quick-start-with-docker-compose">Quick start with Docker Compose</h2>
+<pre><code class="language-bash">docker compose up --build -d
+curl -fsS http://127.0.0.1:8080/health</code></pre>
+<p>Open <code>http://127.0.0.1:8080/ui</code>. The database lives in the named volume <code>tracelake-data</code> at <code>/data</code> inside the container. The port is bound to loopback by default, so this is safe on a developer machine without a token.</p>
+<p>Ingest and read back a span:</p>
+<pre><code class="language-bash">curl -sS http://127.0.0.1:8080/v1/spans \
+  -H 'content-type: application/json' \
+  -d '{"spans":[{"tenant_id":"acme","namespace":"prod","trace_id":"t-1","span_id":"s-1","parent_span_id":null,"span_type":"llm","name":"completion","start_time":"2026-10-01T12:00:00Z","end_time":null,"status":"ok","input":{"prompt":"hello"},"output":null,"tokens":null,"cost_usd":null,"model":"gpt-4o","provider":"openai","error":null}]}'
+
+curl -sS http://127.0.0.1:8080/v1/traces/acme/prod/t-1</code></pre>
+<p>Stop the writer with <code>docker compose down</code>; the volume stays until <code>docker compose down -v</code>.</p>
+<h2 id="run-the-container-directly">Run the container directly</h2>
+<pre><code class="language-bash">docker build -t tracelake:local .
+
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -v tracelake-data:/data \
+  tracelake:local</code></pre>
+<p>The image builds the web viewer and the server, runs as a non-root user, and checks <code>GET /health</code> every 30 seconds. Its defaults are:</p>
+<table><thead><tr><th>Variable</th><th>Image default</th></tr></thead><tbody><tr><td><code>TRACELAKE_ADDR</code></td><td><code>0.0.0.0:8080</code></td></tr><tr><td><code>TRACELAKE_DATA_DIR</code></td><td><code>/data</code></td></tr><tr><td><code>TRACELAKE_UI_DIR</code></td><td><code>/app/ui</code></td></tr></tbody></table>
+<h2 id="expose-it-with-auth-and-tls">Expose it with auth and TLS</h2>
+<p>Set an admin bearer token before binding a public interface. Tenant-scoped tokens use <code>tenant:token</code> for read and write, or <code>tenant:token:read</code> for reads.</p>
+<pre><code class="language-bash">export TRACELAKE_API_TOKEN="$(openssl rand -hex 32)"
+export TRACELAKE_BIND=0.0.0.0
+export TRACELAKE_PORT=8080
+docker compose up --build -d</code></pre>
+<p>Clients send <code>Authorization: Bearer $TRACELAKE_API_TOKEN</code>. The viewer asks for the token and stores it in the browser only.</p>
+<p>TraceLake does not terminate TLS itself. Put a reverse proxy in front of it. With Caddy on the same Compose network, map a domain and use <a href="../deploy/Caddyfile.example">deploy/Caddyfile.example</a>:</p>
+<pre><code class="language-bash">docker network create tracelake-edge
+docker network connect --alias tracelake tracelake-edge tracelake-tracelake-1
+
+TRACELAKE_DOMAIN=traces.example.com \
+docker run --rm -d --name tracelake-caddy \
+  --network tracelake-edge \
+  -p 80:80 -p 443:443 \
+  -e TRACELAKE_DOMAIN \
+  -v "$PWD/deploy/Caddyfile.example:/etc/caddy/Caddyfile:ro" \
+  -v caddy-data:/data -v caddy-config:/config \
+  caddy:2</code></pre>
+<p>On a platform with managed TLS, terminate TLS at the load balancer or point the platform's domain at the container's <code>8080</code> port. Keep the writer at one replica. Run readers at <code>TRACELAKE_READ_ONLY=1</code> behind the load balancer if read traffic needs more than one process.</p>
+<h2 id="run-with-s3-or-gcs">Run with S3 or GCS</h2>
+<p>For S3, set the bucket and region and use the provider credential chain (<code>AWS_*</code>, workload identity, or instance role). Compose forwards <code>AWS_*</code> from the host environment when set. <code>TRACELAKE_ENDPOINT</code> selects an S3-compatible endpoint such as MinIO.</p>
+<pre><code class="language-bash">TRACELAKE_STORE=s3 \
+TRACELAKE_BUCKET=tracelake \
+TRACELAKE_REGION=us-east-1 \
+TRACELAKE_PREFIX=tracelake \
+TRACELAKE_API_TOKEN="$TRACELAKE_API_TOKEN" \
+docker compose up --build -d</code></pre>
+<p>For GCS, set <code>TRACELAKE_STORE=gcs</code> and <code>TRACELAKE_BUCKET</code> and use <code>GOOGLE_*</code> credentials. The code path is configuration-tested; a live GCS run is still on the release checklist in <a href="release.html">release.md</a>.</p>
+<p>With remote storage the container can be replaced without copying a volume. The local disk only holds disposable caches unless <code>TRACELAKE_PACK_CACHE</code> or SlateDB's local state is mounted. Keep the same <code>TRACELAKE_PREFIX</code> for every writer and reader of one database, and run one writer per prefix.</p>
+<h2 id="health-shutdown-and-updates">Health, shutdown, and updates</h2>
+<ul><li><code>GET /health</code> is the readiness probe. It answers 200 once the hot store has loaded and 503 while it is starting or after a load failure. It needs no token.</li><li><code>GET /health/live</code> answers 200 while the HTTP process is alive. It needs no token.</li><li><code>SIGTERM</code> and Ctrl-C stop accepting requests, drain in-flight requests, and close the hot store so acknowledged writes are durable. Give the container a normal stop timeout (<code>docker stop -t 30</code> or the platform default) rather than killing it.</li><li>The startup log prints the listen address, store, limits, read-only flag, and compaction interval.</li></ul>
+<p>Update by replacing the image and restarting the writer. A data-format change may require stopping the writer and taking a backup first; see the upgrade steps in <a href="release.html">release.md</a>. A hot-store backup is consistent only while the writer is stopped or flushed. A segment backup is consistent at any time.</p>
+<h2 id="load-evaris-eval-logs">Load Evaris eval logs</h2>
+<p>The Evaris connector in <code>examples/evaris-evals/ingest.py</code> reads extracted Inspect eval runs and zstd-compressed <code>.eval</code> archives, translates each sample into <code>inspect_ai_samples</code> rows and a trace tree, and posts both to the server. It uses the <code>zstd</code> command line tool or the Python <code>zstandard</code> package for <code>.eval</code> archives whose zip entries use zstd compression.</p>
+<pre><code class="language-bash">TRACELAKE_API_TOKEN="$TRACELAKE_API_TOKEN" \
+python3 examples/evaris-evals/ingest.py \
+  --server http://127.0.0.1:8080 \
+  --eval ../evaris/tests/fixtures/eval-logs/support-refund-smoke.eval</code></pre>
+<p>Each eval run gets its own namespace under tenant <code>evaris</code>. Open the viewer at <code>/ui</code>, choose that namespace, and use the Traces and Tables tabs. The connector also accepts <code>--api-token</code> or <code>TRACELAKE_API_TOKEN</code> for a secured server. See <a href="evaris-evals.html">examples/evaris-evals/README.md</a>.</p>
+<h2 id="container-publishing">Container publishing</h2>
+<p><code>.github/workflows/release.yml</code> builds and pushes a container image to <code>ghcr.io/&amp;lt;owner&amp;gt;/&amp;lt;repo&amp;gt;</code> for every tag matching <code>v*</code>, and on manual dispatch with a <code>sha-&amp;lt;commit&amp;gt;</code> tag. Until the first tag is pushed, build locally with the commands above. The image is a normal OCI container and runs on Fly.io, Render, Railway, AWS App Runner, ECS, Kubernetes, or any host with Docker; attach a persistent volume for <code>local</code> storage or provide S3/GCS credentials for remote storage.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

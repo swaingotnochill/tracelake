@@ -12,8 +12,8 @@ use tracelake_query::{AggregateRequest, AggregateResult, QueryError};
 
 use crate::limits::LimitError;
 
-use crate::AppState;
 use crate::ingest_handler::ErrorBody;
+use crate::{AppState, MAX_RESULT_LIMIT};
 
 /// Fetches one full trace: hot spans merged with compacted segments.
 pub async fn get_trace(
@@ -102,6 +102,7 @@ pub async fn post_span_aggregate(
     State(state): State<AppState>,
     Json(body): Json<SpanAggregateBody>,
 ) -> Result<(StatusCode, Json<AggregateResult>), (StatusCode, Json<ErrorBody>)> {
+    validate_result_limit(body.request.limit)?;
     let result = state
         .limits
         .run(
@@ -236,6 +237,19 @@ fn validate_namespace(
                 }),
             )
         })
+}
+
+/// Refuses a result limit above the server's hard maximum.
+pub(crate) fn validate_result_limit(limit: usize) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+    if limit > MAX_RESULT_LIMIT {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: format!("limit must be at most {MAX_RESULT_LIMIT}"),
+            }),
+        ));
+    }
+    Ok(())
 }
 
 /// Maps a rejected request: too many in flight, or the timeout elapsed.

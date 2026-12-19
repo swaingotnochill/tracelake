@@ -59,7 +59,7 @@ HTTP (axum)
 | `tracelake-ingest` | SlateDB handle, span and record writes, deletes, tombstones, inspect-ai adapter |
 | `tracelake-compact` | Compaction, trace and record segment writers, Parquet columns, Tantivy text index, path index, schema stores, manifest publication |
 | `tracelake-query` | Trace fetch, search, path filters, span and record aggregation, record queries, hot/cold merge |
-| `tracelake-server` | HTTP routes, auth, limits, object store selection, background compaction |
+| `tracelake-server` | HTTP routes, health probes, auth, limits, object store selection, background compaction |
 | `tracelake-bench` | Synthetic corpus, benchmark phases, oracles, scorecard |
 | `schema-tour` | End-to-end example with two span schemas and two record tables |
 
@@ -127,9 +127,11 @@ store and is served from there. That is a known limit, not a silent loss.
 
 Manifest publication carries a generation and an owner. A publisher must present
 the generation it read. S3 and the in-memory store use a conditional PUT, so a
-stale writer is rejected. A local filesystem does not implement conditional
-update, so the publisher falls back to a plain PUT and one writer per directory
-remains the supported topology.
+stale writer is rejected. A local filesystem has no conditional PUT, so each
+directory is published through a lease lock file, an advisory directory lock,
+and staged file names; see [durability.md](durability.md). SlateDB still allows
+one writer per hot store, so one writer per data directory or bucket prefix is
+the supported topology.
 
 ## Read paths
 
@@ -248,8 +250,10 @@ column or a typed path entry.
 - No multi-region replication.
 - No user accounts or attribute-based access control. Tenant tokens with read
   and write roles are optional.
-- No OTLP or client SDK. Clients speak the JSON API.
-- No cross-process writer coordination on a local filesystem.
+- No client SDK. Spans arrive over the JSON API or OTLP/HTTP; tables and evals
+  use the JSON API.
+- No cross-process multi-writer coordination. One writer owns the hot store;
+  read-only replicas can serve reads beside it.
 - No automatic tiering to cheaper storage. The tier is recorded on the segment;
   moving the files is an operator task.
 

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evaris evals - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a class="active" href="evaris-evals.html">Evaris evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+<li><a href="tracelake-gen.html">Synthetic traces</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="otlp.html">OTLP ingest</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="deploy.html">Deploy</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="evaris-eval-logs-in-tracelake">Evaris eval logs in TraceLake</h1>
+<p>This example loads the Evaris Inspect eval fixtures into a local TraceLake server as both:</p>
+<ul><li><code>inspect_ai_samples</code> rows through <code>POST /v1/evals</code></li><li>browseable traces through <code>POST /v1/spans</code>, one trace per eval sample with the sample root and nested Inspect event/model spans</li></ul>
+<p>Each eval run gets its own namespace under tenant <code>evaris</code>, named <code>&amp;lt;task&amp;gt;-&amp;lt;MM-DD-HHMM&amp;gt;</code> (for example <code>support-refund-06-12-1610</code>). The eval table also keys rows by eval and sample (<code>{eval_id}:{id}@{epoch}</code> in <code>sample_id</code>, with the original <code>{id}@{epoch}</code> in <code>sample_label</code>), so different runs can be loaded into one namespace without overwriting each other's rows.</p>
+<h2 id="run">Run</h2>
+<p>Start the server and UI:</p>
+<pre><code class="language-bash">cargo build -p tracelake-server
+TRACELAKE_UI_DIR="$PWD/tracelake-ui/dist" \
+TRACELAKE_DATA_DIR="$PWD/tracelake-data/evaris" \
+cargo run -p tracelake-server</code></pre>
+<p>Load the extracted Evaris fixtures and the inspect-ai example:</p>
+<pre><code class="language-bash">python3 examples/evaris-evals/ingest.py --server http://127.0.0.1:8080</code></pre>
+<p>Load a zstd-compressed <code>.eval</code> archive directly, and optionally a whole directory of them:</p>
+<pre><code class="language-bash">python3 examples/evaris-evals/ingest.py --server http://127.0.0.1:8080 \
+  --eval ../evaris/tests/fixtures/eval-logs/support-refund-smoke.eval</code></pre>
+<p>Direct <code>.eval</code> parsing uses Python's stdlib <code>compression.zstd</code> when available, then the Python <code>zstandard</code> package, then the <code>zstd</code> command line tool. Standard zip entries are read with Python's <code>zipfile</code>.</p>
+<p>When the server has <code>TRACELAKE_API_TOKEN</code> or tenant tokens configured, pass <code>--api-token &amp;lt;token&amp;gt;</code> or set <code>TRACELAKE_API_TOKEN</code> in the environment. The connector sends it as a bearer token on both <code>/v1/evals</code> and <code>/v1/spans</code>.</p>
+<p>Trace ids default to <code>sample-&amp;lt;eval_id&amp;gt;-&amp;lt;id&amp;gt;-epoch-&amp;lt;epoch&amp;gt;</code> (or the sample's <code>metadata.trace_id</code> when present), so two runs of the same task keep distinct traces even if they share a namespace. Each run is loaded into its own namespace named from the task and creation time.</p>
+<p>The default input is the extracted Evaris fixtures under <code>../evaris/tests/integration/.logs/eval_extracts</code> plus <code>examples/inspect-ai-evals/evals.json</code>. Override with <code>--extracts-dir</code>, <code>--eval</code>, or <code>--example-log</code>.</p>
+<p>Then open <code>http://127.0.0.1:8080/ui</code> and choose a namespace under <code>evaris</code>. The sidebar's namespace page has <strong>Traces</strong> and <strong>Tables</strong> tabs. Traces shows each sample trace: the root eval span carries the task, model, sample id/epoch, target, input, output, score, error, and Inspect metadata, with the event/model child spans below it. Tables shows <code>inspect_ai_samples</code> rows with per-row JSON details (input, target, output, scores) and links to each sample's trace.</p>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

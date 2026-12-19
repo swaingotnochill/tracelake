@@ -25,14 +25,23 @@ directory is the source of truth.
 
 ## Quick start
 
-Run the server:
+Run the server and viewer with Docker Compose:
+
+```bash
+docker compose up --build -d
+curl -fsS http://127.0.0.1:8080/health
+```
+
+Open `http://127.0.0.1:8080/ui`. Data is kept in the `tracelake-data` volume.
+For a source checkout without Docker:
 
 ```bash
 cargo run --release -p tracelake-server
 ```
 
-It listens on `http://127.0.0.1:8080` and writes to `./tracelake-data`. Ingest a
-span:
+It listens on `http://127.0.0.1:8080` and writes to `./tracelake-data`. The
+deployment guide covers auth, TLS, S3/GCS, health probes, and upgrades at
+[docs/deploy.md](docs/deploy.md). Ingest a span:
 
 ```bash
 curl -sS http://127.0.0.1:8080/v1/spans \
@@ -133,6 +142,7 @@ the provider chain. The full configuration table is in the
 | [Schemas](docs/schemas.md) | Span path inference, declarations, rollups, and typed tables |
 | [Durability](docs/durability.md) | Publishing, locks, and recovery after a crash |
 | [Benchmarks](docs/benchmarks.md) | Harness, datasets, measured runs, and reporting rules |
+| [Deploy](docs/deploy.md) | Docker Compose, HTTPS, auth, S3/GCS, health probes, and Evaris eval loading |
 | [Release](docs/release.md) | Versioning, deployment, security posture, and the checklist |
 | [Chaos tests](docs/chaos.md) | Crash harness, failpoints, invariants, and reports |
 
@@ -140,9 +150,11 @@ The evidence trail is separate: [verification.md](docs/verification.md) records
 the proof and property coverage, and [docs/research](docs/research/README.md)
 holds dated decision records.
 
-Two runnable examples: the [schema tour](examples/schema-tour/README.md) covers
-two span schemas and two record tables, and
-[inspect-ai evals](examples/inspect-ai-evals/README.md) loads a real eval log.
+Three runnable examples: the [schema tour](examples/schema-tour/README.md)
+covers two span schemas and two record tables,
+[inspect-ai evals](examples/inspect-ai-evals/README.md) loads a real eval log,
+and the [Evaris connector](examples/evaris-evals/README.md) imports Inspect
+`.eval` archives (including zstd-compressed archives) as eval rows and traces.
 
 A static site is generated from the same Markdown:
 
@@ -207,9 +219,10 @@ inspect-ai eval ingest, deletes, retention, background compaction, fenced
 manifests, crash-safe manifest locking and orphan cleanup, read-only serving,
 optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, and the web viewer.
 
-Known gaps: GCS is configuration-tested only; some filtered aggregation paths
-read whole packs; no multi-region replication or vector search. The full list
-and release criteria are in [docs/release.md](docs/release.md).
+Known gaps: GCS is configuration-tested only; late keys below the compaction
+watermark stay hot; some filtered aggregation paths read whole packs; no
+multi-region replication or vector search. The full list and release criteria
+are in [docs/release.md](docs/release.md).
 
 Chaos tests:
 

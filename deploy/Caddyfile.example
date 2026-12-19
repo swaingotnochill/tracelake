@@ -1,0 +1,3 @@
+{$TRACELAKE_DOMAIN:localhost} {
+	reverse_proxy tracelake:8080
+}

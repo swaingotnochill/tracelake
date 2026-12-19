@@ -171,6 +171,16 @@ fn ingest_error_response(error: &IngestError) -> (StatusCode, Json<ErrorBody>) {
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        eprintln!("internal error: {error}");
+        return (
+            status,
+            Json(ErrorBody {
+                error: "internal error".to_string(),
+            }),
+        );
+    }
+
     (
         status,
         Json(ErrorBody {

@@ -14,6 +14,7 @@
 <li><a href="overview.html">Project overview</a></li>
 <li><a href="development.html">Development guide</a></li>
 <li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="evaris-evals.html">Evaris evals</a></li>
 <li><a href="schema-tour.html">Schema tour</a></li>
 <li><a href="tracelake-gen.html">Synthetic traces</a></li>
 </ul>
@@ -31,6 +32,7 @@
 <p class="nav-section">Operations</p><ul>
 <li><a href="benchmarks.html">Benchmarks</a></li>
 <li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="deploy.html">Deploy</a></li>
 <li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
 </ul>
@@ -48,7 +50,7 @@
 <main>
 <article>
 <h1 id="gap-analysis-tracelake-against-smithdb-and-brainstore">Gap analysis: TraceLake against SmithDB and Brainstore</h1>
-<p>Written at the alpha milestone on 2026-10-31. Sources are the vendor architecture posts listed at the end.</p>
+<p>Written at the alpha milestone on 2026-10-31. Sources are the vendor architecture posts listed at the end. This is a dated assessment; current state, closed gaps, and deployment instructions are in <a href="release.html">release.md</a> and <a href="deploy.html">deploy.md</a>.</p>
 <h2 id="what-each-system-is">What each system is</h2>
 <p>SmithDB is LangChain's data layer for LangSmith. It is an object-storage-backed LSM with a Vortex columnar format, Apache DataFusion for analytics, a small Postgres metastore for segment metadata, and stateless ingestion, query, and compaction services. It reports sub-100 ms trace loads and sub-second full-text search.</p>
 <p>Brainstore is Braintrust's engine. Every write appends to a write-ahead log on object storage, and continuous compaction turns segments into a row store, a Tantivy inverted index, a column store, vector indexes, and bloom filters. It reports under 50 ms hot and under 500 ms cold full-text search, and it treats semi-structured fields as first class instead of shredding JSON into a fixed schema.</p>

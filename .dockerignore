@@ -1,0 +1,14 @@
+.git
+.github
+target
+tracelake-data
+chaos
+todo
+docs
+site
+tracelake-ui/node_modules
+tracelake-ui/dist
+tracelake-ui/e2e
+examples/inspect-ai-evals/.venv
+examples/evaris-evals/__pycache__
+**/__pycache__

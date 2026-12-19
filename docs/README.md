@@ -7,7 +7,7 @@ text, and path files serve search and aggregation.
 
 The project is at version 0.1.0 and has no tagged release. Start with the
 architecture if you are evaluating it, the API if you are integrating, and the
-release page if you are deploying it.
+deploy guide if you are running it.
 
 ## Read in this order
 
@@ -21,6 +21,7 @@ release page if you are deploying it.
 | [Schemas](schemas.md) | Reference | Span path inference, declarations, rollups, and typed tables |
 | [Durability](durability.md) | Explanation | Publishing, locks, and recovery after a crash |
 | [Benchmarks](benchmarks.md) | Reference and explanation | The harness, measured runs, and what is not measured |
+| [Deploy](deploy.md) | How-to | Docker Compose, a public HTTPS endpoint, health checks, and Evaris eval loading |
 | [Release](release.md) | How-to and reference | Versioning, deployment, security posture, and the release checklist |
 | [Chaos tests](chaos.md) | Reference | Crash harness, failpoints, invariants, and reports |
 
@@ -43,12 +44,14 @@ migrates segments when a type changes.
 ## Run it
 
 ```bash
-cargo run --release -p tracelake-server
+docker compose up --build -d
 ```
 
-The server listens on `127.0.0.1:8080` and writes to `./tracelake-data`. Ingest
-a span with the example in the [API guide](api.md#example-session), then fetch
-it back.
+The server listens on `127.0.0.1:8080` and keeps data in the Compose volume.
+For a source checkout, `cargo run --release -p tracelake-server` listens on the
+same address and writes to `./tracelake-data`. Ingest a span with the example
+in the [deploy guide](deploy.md#quick-start-with-docker-compose), then fetch it
+back. The full deployment steps are in [deploy.md](deploy.md).
 
 Build, test, and benchmark:
 

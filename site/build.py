@@ -24,6 +24,7 @@ PAGES = [
     ("README.md", "overview.html", "Project overview", "Guides"),
     ("AGENTS.md", "development.html", "Development guide", "Guides"),
     ("examples/inspect-ai-evals/README.md", "evals.html", "inspect-ai evals", "Guides"),
+    ("examples/evaris-evals/README.md", "evaris-evals.html", "Evaris evals", "Guides"),
     ("examples/schema-tour/README.md", "schema-tour.html", "Schema tour", "Guides"),
     ("tracelake-gen/README.md", "tracelake-gen.html", "Synthetic traces", "Guides"),
     ("docs/api.md", "api.html", "HTTP API", "Reference"),
@@ -35,6 +36,7 @@ PAGES = [
     ("docs/internals.md", "internals.html", "Internals", "Architecture"),
     ("docs/benchmarks.md", "benchmarks.html", "Benchmarks", "Operations"),
     ("docs/chaos.md", "chaos.html", "Chaos tests", "Operations"),
+    ("docs/deploy.md", "deploy.html", "Deploy", "Operations"),
     ("docs/release.md", "release.html", "Release", "Operations"),
     ("docs/verification.md", "verification.html", "Verification", "Operations"),
     ("docs/research/README.md", "research.html", "Research notes", "Research"),
@@ -57,6 +59,8 @@ def page_link(url: str, source: str) -> str:
 
     if target.rstrip("/") == "examples/inspect-ai-evals":
         return f"evals.html{suffix}"
+    if target.rstrip("/") == "examples/evaris-evals":
+        return f"evaris-evals.html{suffix}"
     if not target.endswith(".md"):
         return url
 

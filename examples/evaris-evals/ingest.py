@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import struct
@@ -48,12 +49,17 @@ SPAN_TYPES = {
 }
 
 
-def post_json(server: str, path: str, body: dict[str, Any]) -> Any:
+def post_json(
+    server: str, path: str, body: dict[str, Any], token: str | None = None
+) -> Any:
     data = json.dumps(body).encode()
+    headers = {"content-type": "application/json"}
+    if token:
+        headers["authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         f"{server.rstrip('/')}{path}",
         data=data,
-        headers={"content-type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -205,7 +211,7 @@ def error_text(value: Any) -> str | None:
     return str(value)
 
 
-def trace_id_for(sample: dict[str, Any]) -> str:
+def trace_id_for(sample: dict[str, Any], eval_id: str | None = None) -> str:
     metadata = sample.get("metadata")
     if isinstance(metadata, dict):
         existing = metadata.get("trace_id")
@@ -213,7 +219,8 @@ def trace_id_for(sample: dict[str, Any]) -> str:
             return existing
     sample_id = slug(str(sample.get("id", "sample")))
     epoch = sample.get("epoch", 1)
-    return f"sample-{sample_id}-epoch-{epoch}"
+    run = slug(str(eval_id)) if eval_id else "run"
+    return f"sample-{run}-{sample_id}-epoch-{epoch}"
 
 
 def eval_log_body(
@@ -234,7 +241,7 @@ def eval_log_body(
     samples = []
     for sample in log.get("samples", []) or []:
         metadata = dict(sample.get("metadata") or {})
-        metadata["trace_id"] = trace_id_for(sample)
+        metadata["trace_id"] = trace_id_for(sample, spec.get("eval_id"))
         if source:
             metadata.setdefault("evaris_source", source)
         scores = {}
@@ -367,7 +374,7 @@ def sample_spans(
     spec = log.get("eval", {}) if isinstance(log.get("eval"), dict) else {}
     eval_status = log.get("status") or spec.get("status") or "unknown"
     task = spec.get("task") or "eval"
-    trace_id = trace_id_for(sample)
+    trace_id = trace_id_for(sample, spec.get("eval_id"))
     start, end = root_times(sample, log, created_fallback)
     error = error_text(sample.get("error"))
     status = "error" if error else "ok"
@@ -671,6 +678,11 @@ def main() -> int:
         help="An inspect-ai .eval archive, or a directory of .eval archives, to load",
     )
     parser.add_argument("--tenant", default=TENANT)
+    parser.add_argument(
+        "--api-token",
+        default=os.environ.get("TRACELAKE_API_TOKEN"),
+        help="Bearer token for a secured TraceLake server (default: TRACELAKE_API_TOKEN)",
+    )
     args = parser.parse_args()
 
     sources = load_sources(args.extracts_dir, args.example_log, args.evals)
@@ -691,6 +703,7 @@ def main() -> int:
             args.server,
             "/v1/evals",
             {"tenant_id": args.tenant, "namespace": namespace, "log": body},
+            args.api_token,
         )
         records = int(result.get("written", 0))
         spans: list[dict[str, Any]] = []
@@ -705,6 +718,7 @@ def main() -> int:
                 args.server,
                 "/v1/spans",
                 {"spans": spans},
+                args.api_token,
             )
             total_spans += int(written.get("written", len(spans)))
             total_traces += len({item["trace_id"] for item in spans})

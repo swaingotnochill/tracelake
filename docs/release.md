@@ -1,9 +1,10 @@
 # Release
 
-TraceLake is at version 0.1.0. There is no tagged release, no published crate,
-and no container image. The `main` branch is the release. This document states
-what that means, what a release must prove, and what an operator must know
-before running it.
+TraceLake is at version 0.1.0. There is no tagged release and no published
+crate. The `main` branch is the release. A container image can be built locally
+from the root `Dockerfile`, and `.github/workflows/release.yml` publishes one to
+`ghcr.io/<owner>/<repo>` on `v*` tags. This document states what that means,
+what a release must prove, and what an operator must know before running it.
 
 ## Current state
 
@@ -13,16 +14,18 @@ before running it.
 | Stage | Alpha |
 | Tag | None |
 | Branch | `main` |
-| Artifact | `tracelake-server` binary, built from source |
+| Artifact | `tracelake-server` binary and OCI image built from the root `Dockerfile` |
 | Crates.io | Not published |
-| Container | None |
+| Container | Root `Dockerfile`; published on `v*` tags by `release.yml` |
 | License | Apache-2.0 |
 
-The root `tracelake` package is a workspace placeholder. Its binary prints a
-greeting. The runnable server is the `tracelake-server` package:
+Both `cargo install --path tracelake-server` and `cargo install --path .` install
+a runnable server; the root `tracelake` binary forwards to the same entry point
+as `tracelake-server`. The quickest deployment is Docker Compose; see
+[deploy.md](deploy.md):
 
 ```bash
-cargo run --release -p tracelake-server
+docker compose up --build -d
 ```
 
 ## What works
@@ -40,26 +43,23 @@ cargo run --release -p tracelake-server
 | Typed tables | Register a schema, write records, query and aggregate |
 | Schema evolution | Add, drop, and change field types with migration |
 | inspect-ai evals | `POST /v1/evals` |
-| Delete and retention | Trace and record tombstones, cutoff retention over hot traces |
+| Evaris eval archives | `examples/evaris-evals/ingest.py` reads extracted logs and zstd-compressed `.eval` archives |
+| Delete and retention | Trace and record tombstones, cutoff retention over hot and compacted traces |
 | Background compaction | `TRACELAKE_COMPACT_INTERVAL_MS`, plus `POST /v1/compact` |
 | Read-only serving | `TRACELAKE_READ_ONLY=1` |
+| OTLP ingest | `POST /otlp/v1/traces`, protobuf or JSON |
 | Object storage | Local, S3, and GCS through `object_store` |
 | Auth | Optional admin token and tenant-scoped read or write tokens |
-| Limits | Request size, query timeout, per-tenant concurrency and rate |
+| Limits | Request size, query timeout, per-tenant concurrency and rate, result limit cap |
+| Operations | `/health` and `/health/live` probes, graceful SIGTERM/Ctrl-C shutdown, Docker image |
 
 ## What is not ready
 
 These are known gaps, not hidden risks:
 
-- **Retention only scans hot data.** `POST /v1/retention` walks the hot store
-  and deletes traces whose latest span is before the cutoff. A trace that exists
-  only in compacted segments is not found. Delete such a trace by id.
 - **Late keys below the watermark stay hot.** A span written after its trace's
   compaction window remains readable in the hot store but is never copied into a
   segment. There is no automatic recompaction of late data.
-- **One writer per local directory.** Manifest fencing works on S3 and the
-  in-memory store. A local filesystem has no conditional PUT, so two writers can
-  overwrite each other.
 - **GCS is configuration-tested only.** S3 was exercised against an
   S3-compatible emulator. A live GCS run is still required.
 - **Structural search reads whole packs.** A status or model filter is applied
@@ -67,15 +67,13 @@ These are known gaps, not hidden risks:
   packs read; they do not make the remaining reads columnar.
 - **Filtered span aggregation reads packs.** Only an unfiltered aggregate reads
   the Parquet columns.
-- **No OTLP or client SDK.** Every client speaks the JSON API.
+- **No client SDK.** Spans arrive through OTLP/HTTP or the JSON API; records,
+  queries, and evals use the JSON API.
 - **No threads, vector search, SQL, payload preview, or multi-region
   replication.**
-- **No hard cap on `limit`.** The server trusts the caller.
-- **One client error maps to 500.** Record aggregation with a `filter` returns
-  500 instead of 400. The operation is unsupported either way.
-- **Ingest and table 500s are not redacted.** They return the underlying error
-  text, which can name an object path. The trace and span query paths redact.
-- **No TLS.** Put the server behind a proxy that terminates TLS.
+- **No TLS is built in.** Terminate TLS at a reverse proxy or platform, as in
+  [deploy.md](deploy.md). Run one writer per data directory or bucket prefix and
+  use read-only replicas beside it.
 - **No encryption at rest of its own.** Delegate it to the object store or the
   local volume.
 
@@ -121,12 +119,14 @@ Then:
 1. Run the smoke benchmark and a scaled D1 subset. Keep both scorecards.
 2. Run `cargo run --release -p schema-tour` and keep its scorecard.
 3. Build the docs site with `python3 site/build.py` and check the pages.
-4. Confirm the audit exceptions in `.cargo/audit.toml` are still accurate.
-5. Confirm the working tree is clean and the commit is the one you intend to
+4. Build the container, start it with a volume, check `/health`, ingest and
+   fetch a span, and stop it with `docker stop -t 30`.
+5. Confirm the audit exceptions in `.cargo/audit.toml` are still accurate.
+6. Confirm the working tree is clean and the commit is the one you intend to
    tag.
-6. Tag `v0.1.0` and write release notes from the commit log. There is no
+7. Tag `v0.1.0` and write release notes from the commit log. There is no
    `CHANGELOG.md` yet; the first tag should add one.
-7. Attach the benchmark scorecards and the commit hash to the release notes.
+8. Attach the benchmark scorecards and the commit hash to the release notes.
 
 CI runs the same core checks:
 
@@ -138,6 +138,10 @@ CI runs the same core checks:
 | `audit.yml` | RustSec advisories on lockfile changes and weekly |
 
 ## Deployment
+
+The deployment guide in [deploy.md](deploy.md) covers Docker Compose, running
+the container, auth and TLS, health probes, graceful shutdown, and loading
+Evaris eval archives. The storage choices and operational rules follow.
 
 ### Local
 
@@ -176,8 +180,10 @@ Credentials come from the `GOOGLE_*` provider chain.
 - Run one writer per data directory or bucket prefix.
 - Run any number of read-only servers with `TRACELAKE_READ_ONLY=1`. They see
   data the writer has flushed and segments the writer has published.
-- Do not point two writers at one local directory.
-- Put TLS and any network policy in front of the server.
+- Do not point two writers at one directory or bucket prefix.
+- Run health probes against `/health` and `/health/live`.
+- Put TLS and any network policy in front of the server, using
+  [deploy.md](deploy.md) for a Caddy example.
 
 ### Backup and restore
 
@@ -200,9 +206,11 @@ A downgrade is not supported across a format change. Restore the backup.
 
 ### Health
 
-There is no `/health` endpoint. Check the TCP listener, or fetch a known trace
-and require 200 or 404. The startup log prints the address, store, limits,
-read-only flag, and compaction interval.
+`GET /health` is the readiness probe: 200 once the hot store has loaded, 503
+while it is loading or after a load failure. `GET /health/live` is the liveness
+probe: 200 while the process answers. Neither requires a token. The startup log
+prints the address, store, limits, read-only flag, and compaction interval.
+`SIGTERM` and Ctrl-C drain requests and close the hot store before exit.
 
 ## Security posture
 
@@ -221,7 +229,7 @@ bytes as hostile.
 | Read timeout | 30 s, returns 504 |
 | Per-tenant concurrency | 16, returns 429 |
 | Optional rate cap | Reads and ingest per tenant |
-| Error redaction | Trace, span query, and compaction 500s say `internal error`; ingest and table 500s return the error text |
+| Error redaction | Every 500 returns `{"error":"internal error"}`; details go to stderr |
 | Identifier validation | Rejects `/`, `\`, `.`, `..`, control characters, and overlong values |
 | Text container paths | Relative normal components only; `..` and absolute names refused |
 | Field names | Letters, digits, `_`, `.`, `-`, up to 128 bytes |
@@ -240,10 +248,11 @@ bytes as hostile.
   components.
 - Request bodies had no size limit. Fixed at 32 MiB.
 - 500 responses on the trace and span query paths returned internal paths.
-  Fixed there. Ingest and table paths still return the error text.
-- Reads had no timeout or per-tenant cap. Fixed.
-- There was no delete, tombstone, or retention path. Fixed, with the hot-only
-  retention limit stated above.
+  Fixed on every ingest, table, and query path.
+- Reads had no timeout or per-tenant cap. Fixed. Result limits are capped at
+  1000.
+- There was no delete, tombstone, or retention path. Fixed; retention covers
+  hot and compacted traces.
 - Field names reached Parquet column names and aggregation SQL. Fixed by the
   character-set rule.
 
@@ -271,7 +280,7 @@ new advisory. Remove an ignore when the graph accepts the fixed version.
 - Treat the bucket as a trusted boundary. A writer to the bucket can change
   segment bytes, though CRCs, bounds checks, and container path checks make
   silent corruption unlikely.
-- Do not store regulated data until cold retention and an audit story exist.
+- Do not store regulated data until an audit story exists.
 
 ## Operational runbook
 
@@ -323,12 +332,9 @@ token gets 401.
 A `v0.1.0` tag is reasonable when the core trace path is stable and the gaps
 above are stated in the release notes. A `v1.0.0` tag needs at least:
 
-- Cold retention, not just hot retention.
 - A live GCS run.
-- A hard result limit.
 - A D2 benchmark run with disclosed hardware.
 - A documented upgrade and downgrade story across one release.
-- TLS guidance that a default deployment can follow.
 
 Until then, treat every release as an alpha: pin the binary, keep a backup, and
 test the upgrade on a copy.

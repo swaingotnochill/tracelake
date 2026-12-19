@@ -459,7 +459,15 @@ mod tests {
             .iter()
             .filter_map(|record| record.get("sample_id").and_then(Value::as_str))
             .collect();
-        assert_eq!(ids, ["eval-abc:17@1", "eval-abc:18@2", "eval-def:17@1", "eval-def:18@2"]);
+        assert_eq!(
+            ids,
+            [
+                "eval-abc:17@1",
+                "eval-abc:18@2",
+                "eval-def:17@1",
+                "eval-def:18@2"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,32 @@
+name: tracelake
+
+services:
+  tracelake:
+    build:
+      context: .
+    image: tracelake:local
+    ports:
+      - "${TRACELAKE_BIND:-127.0.0.1}:${TRACELAKE_PORT:-8080}:8080"
+    environment:
+      - TRACELAKE_ADDR=0.0.0.0:8080
+      - TRACELAKE_DATA_DIR=/data
+      - TRACELAKE_UI_DIR=/app/ui
+      - TRACELAKE_API_TOKEN=${TRACELAKE_API_TOKEN:-}
+      - TRACELAKE_TENANT_TOKENS=${TRACELAKE_TENANT_TOKENS:-}
+      - TRACELAKE_STORE=${TRACELAKE_STORE:-local}
+      - TRACELAKE_BUCKET=${TRACELAKE_BUCKET:-}
+      - TRACELAKE_REGION=${TRACELAKE_REGION:-}
+      - TRACELAKE_ENDPOINT=${TRACELAKE_ENDPOINT:-}
+      - TRACELAKE_PREFIX=${TRACELAKE_PREFIX:-tracelake}
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AWS_REGION
+      - AWS_DEFAULT_REGION
+      - GOOGLE_APPLICATION_CREDENTIALS
+    volumes:
+      - tracelake-data:/data
+    restart: unless-stopped
+
+volumes:
+  tracelake-data:

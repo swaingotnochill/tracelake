@@ -28,5 +28,10 @@ rust-version.workspace = true
 name = "tracelake"
 path = "src/main.rs"
 
+[dependencies]
+mimalloc = { version = "0.1", features = ["no_thp"] }
+tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread"] }
+tracelake-server = { version = "0.1.0", path = "tracelake-server" }
+
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

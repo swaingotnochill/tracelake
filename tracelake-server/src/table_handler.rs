@@ -13,7 +13,7 @@ use tracelake_query::{AggregateRequest, AggregateResult, QueryError, RecordQuery
 
 use crate::AppState;
 use crate::ingest_handler::ErrorBody;
-use crate::query_handler::limit_response;
+use crate::query_handler::{limit_response, validate_result_limit};
 
 type ApiResult<T> = Result<(StatusCode, Json<T>), (StatusCode, Json<ErrorBody>)>;
 
@@ -248,6 +248,7 @@ pub async fn post_record_query(
     Json(query): Json<RecordQuery>,
 ) -> ApiResult<RecordListBody> {
     validate_location(&tenant_id, &namespace, &table)?;
+    validate_result_limit(query.limit)?;
     let result = state
         .limits
         .run(
@@ -281,6 +282,7 @@ pub async fn post_record_aggregate(
     Json(request): Json<AggregateRequest>,
 ) -> ApiResult<AggregateResult> {
     validate_location(&tenant_id, &namespace, &table)?;
+    validate_result_limit(request.limit)?;
     let result = state
         .limits
         .run(
@@ -358,6 +360,16 @@ fn ingest_error(error: IngestError) -> (StatusCode, Json<ErrorBody>) {
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        eprintln!("internal error: {error}");
+        return (
+            status,
+            Json(ErrorBody {
+                error: "internal error".to_string(),
+            }),
+        );
+    }
+
     (
         status,
         Json(ErrorBody {
@@ -369,12 +381,23 @@ fn ingest_error(error: IngestError) -> (StatusCode, Json<ErrorBody>) {
 fn query_error(error: QueryError) -> (StatusCode, Json<ErrorBody>) {
     let status = match &error {
         QueryError::SchemaMissing { .. } => StatusCode::NOT_FOUND,
-        QueryError::InvalidQuery { .. } | QueryError::Record(_) | QueryError::Key(_) => {
-            StatusCode::BAD_REQUEST
-        }
+        QueryError::InvalidQuery { .. }
+        | QueryError::Record(_)
+        | QueryError::Key(_)
+        | QueryError::Aggregate { .. } => StatusCode::BAD_REQUEST,
         QueryError::Overtaken { .. } => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
+
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        eprintln!("internal error: {error}");
+        return (
+            status,
+            Json(ErrorBody {
+                error: "internal error".to_string(),
+            }),
+        );
+    }
 
     (
         status,
@@ -464,5 +487,19 @@ mod tests {
         let (status, body) = query_error(QueryError::Overtaken { attempts: 5 });
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(body.0.error.contains("try again"), "{}", body.0.error);
+    }
+
+    #[test]
+    fn table_internal_errors_are_redacted_and_aggregate_validation_is_400() {
+        let (status, body) = query_error(QueryError::Aggregate {
+            reason: "path filters are only supported for span aggregation".to_string(),
+        });
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.0.error.contains("path filters"));
+
+        let parse_error = serde_json::from_str::<i32>("not json").expect_err("invalid JSON");
+        let (status, body) = ingest_error(IngestError::Json(parse_error));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body.0.error, "internal error");
     }
 }
