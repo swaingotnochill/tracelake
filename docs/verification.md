@@ -71,7 +71,7 @@ catches that. That is the boundary, stated plainly.
 | query path-index read | INTEGRATION | a published segment's path index reads and maps a matching document to its trace; a single-path predicate is answered from a range read and absent/composite filters report the expected lookup state | `query::path_index` tests |
 | `query::PathFilter` validation and scopes | PROPERTY + INTEGRATION | span/root/any/all/trace semantics, in and contains operators, invalid paths and values, segment-bound pruning, index candidates, and fallback for root/all/trace/negation | `path_filter.rs` tests |
 | path-filtered search | INTEGRATION | the same filter returns the same trace from hot and compacted sources; invalid filters fail before reading | `search.rs` tests |
-| path-filtered span aggregation | INTEGRATION | hot spans are included without a filter; a path filter returns only spans of matching traces from hot and compacted sources | `aggregate.rs` tests |
+| path-filtered span aggregation | INTEGRATION | hot spans are included without a filter; a path filter returns only spans of matching traces from hot and compacted sources; indexed single-span predicates read matching rows from segment `.columns` without trace-pack payload reads or unrelated segment column reads, while hot/multi-segment traces, dedupe, deletion, pruning, and scope/text fallbacks stay exact | `aggregate.rs` tests, `tests/filtered_aggregate_columns.rs` |
 | path text predicate | INTEGRATION | token matching across a path matches the expected trace; a single-token attributes predicate uses the segment JSON index and other shapes fall back to the exact span set | `path_filter.rs` test, `text_indexer.rs` JSON path test, `search.rs` path-text test |
 | path projection | INTEGRATION | `include_paths` returns deduplicated span values and derived trace values on the summary | `search.rs` projection test |
 | path declaration | INTEGRATION | `PUT .../schema` stores a declaration, a declared type survives observation as a conflict, and an invalid root is rejected | `path_schema_catalog.rs` tests, server e2e |
@@ -181,8 +181,13 @@ non-blocking) on `tracelake-core`.
   deleted trace or record id is not reused.
 - The hot text index is cached with bounded deltas; the benchmark measures the
   compacted text index, not hot-index build time.
-- A path-filtered span aggregate reads trace packs and builds a temporary
-  batch; only an unfiltered aggregate reads the segment column files.
+- A path-filtered span aggregate reads projected candidate rows from segment
+  `.columns` for a single span-scoped predicate over an indexed attributes
+  path when matching traces are cold and live in one segment. Hot copies,
+  multi-segment traces, and predicates needing span attributes (root/all/trace
+  scopes, text, contains, negation) still hydrate from trace packs and build a
+  temporary batch. On the small benchmark corpus in-memory DataFusion setup
+  dominates, so the measured win is modest (12.7% smoke, 2.6% D1).
 - The span and record Kani harnesses are the only decoder proofs; the
   DataFusion SQL generation and Parquet writing are INTEGRATION tier.
 - The record pack Kani harness (`record_pack.rs::verify`) exists and the

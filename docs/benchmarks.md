@@ -125,6 +125,56 @@ adds one or more GETs per range, roughly 20 to 80 ms each on a cold connection.
 
 ## Measured runs
 
+### 2026-12-20, filtered span aggregation column fast path
+
+Commit `30ec3a6` on `perf/filtered-aggregation`, baseline `18bb21a`.
+Machine: Apple M3, 8 GiB, macOS Darwin 24.4.0 arm64, release build. Store:
+in-memory object store. Cache state: fresh cold reader with an empty hot
+store and no local pack cache; summary and path metadata caches may be warm
+from earlier search phases in the same benchmark process. The machine was
+shared with other builds, so the first process in each group paid cold
+code-page faults; the table reports the median of three alternating runs
+and names all three values. After scorecards were written before the commit,
+so their `commit` field records the workspace head `18bb21a`; the measured
+source is `30ec3a6`.
+
+Before: filtered aggregation decoded trace packs for matching traces and
+built a temporary span Parquet batch. After: a single span-scoped predicate
+over an indexed `attributes.*` path uses the path index to name candidate
+trace ids, then reads only requested columns and candidate rows from the
+segment `.columns` Parquet file. Hot copies, multi-segment traces, and
+predicates needing span attributes (root/all/trace/text/contains/negation)
+keep the exact pack hydration fallback.
+
+| Corpus | Baseline `aggregate_spans` | After | Change |
+|---|---|---|---|
+| Smoke, 200 traces x 10 spans, 1 KiB payload fields | 6.84 ms (191.35, 5.60, 6.84) | 5.97 ms (20.65, 5.97, 5.69) | -12.7% |
+| Scaled D1, 1,000 traces x 10 spans, 1 KiB payload fields | 6.53 ms (14.00, 6.51, 6.53) | 6.36 ms (6.33, 7.81, 6.36) | -2.6% |
+
+Both oracles passed: the baseline checks the group count; the after harness
+also checks exact span counts (40 smoke, 200 D1) and aggregate cost. The
+integration test `indexed_filter_reads_columns_not_packs_or_unrelated_segments`
+deletes trace packs and the unrelated segment's column file and still returns
+the exact two spans, proving matching trace filtering does not decode payloads
+or read unrelated segment columns.
+
+Commands:
+
+```bash
+cargo run --release -p tracelake-bench -- --dataset smoke
+cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
+```
+
+The limiter is DataFusion setup and planning, not trace-pack I/O, on this
+small in-memory corpus. Warm profile of the after path on D1: candidate lookup
+0.53 ms, context/table registration 0.93 ms, SQL planning plus collection
+4.41 ms. The 2% selectivity (4/200 and 20/1,000 traces) keeps the old pack
+path's temporary batch tiny and its payloads repetitive/compressible, so the
+column scan's win is modest; larger payloads or more matching trace blocks
+shift the balance toward avoiding pack decode. The fast path also bounds
+literal candidate lists at 128 trace ids and falls back to pack hydration for
+the cases above to keep exact visible-trace filter semantics.
+
 ### 2026-11-21, current build
 
 Commit `31354dc` on `main`. Machine: Apple Silicon, macOS. Release build.

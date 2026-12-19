@@ -95,7 +95,7 @@ and reporting rules in [benchmarks.md](benchmarks.md).
 | P0 | Cold object-store reads | S3/MinIO and live GCS runs have no measured latency or operation counts | Run the harness against MinIO and record cold fetch/search latency and GET counts |
 | P1 | Structural search over compacted traces | Reads whole packs and applies status/model filters after decode | Reduce pack bytes read per filtered search and record before/after on disclosed corpus |
 | P1 | Text search | Index is unpacked and opened per segment per query on cold paths | Cache or reuse segment indexes and record search latency and memory cost |
-| P1 | Filtered span aggregation | Collects matching traces and builds a temporary Parquet batch instead of reading segment columns | Read existing materialized columns or a bounded trace-id scan; keep oracle correct |
+| P1 | Filtered span aggregation | Single span-scoped indexed path predicates read candidate trace rows from segment `.columns`; hot/multi-segment and other scopes hydrate from packs (done in `30ec3a6`, see [benchmarks.md](benchmarks.md)) | Keep oracle correct; measured modest win on small synthetic corpus, limiter is DataFusion setup |
 | P2 | Hot path filters | Scans hot spans directly with no hot path index | Measure at realistic hot sizes; add an index only if the measured cost blocks the target |
 | P2 | Record queries | JSON decode and allocation dominate wide row scans | Improve projection/typed decode and record before/after without changing query semantics |
 | P2 | Compaction throughput and lag | Single-threaded passes and fixed interval; sustained lag is not measured | Measure sustained ingest plus compaction lag and document the operating envelope |
@@ -116,6 +116,17 @@ and reporting rules in [benchmarks.md](benchmarks.md).
    commit each verified unit with its evidence.
 
 ## Progress log
+
+### 2026-12-20
+
+- Filtered span aggregation landed in `30ec3a6`: indexed single-span path
+  filters aggregate from segment `.columns` with candidate trace filtering,
+  skipping trace-pack payload decode; hot/multi-segment traces and non-indexed
+  predicates keep the exact hydration fallback. Smoke median 6.84 ms to
+  5.97 ms, D1 6.53 ms to 6.36 ms on three alternating runs (oracle passed;
+  see [benchmarks.md](benchmarks.md)). Added column-path tests for payload-free
+  reads, unrelated segments, pruned segments, dedupe, deletion, and scope/text
+  fallbacks, plus exact span/cost oracle checks in the benchmark harness.
 
 ### 2026-12-19
 

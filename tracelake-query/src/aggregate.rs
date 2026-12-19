@@ -7,11 +7,11 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::arrow::record_batch::RecordBatch;
-use datafusion::prelude::{ParquetReadOptions, SessionContext};
+use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slatedb::object_store::path::Path;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tempfile::TempDir;
 use tracelake_compact::{
     build_record_batch, build_span_batch, encode_parquet, read_record_manifest,
@@ -20,10 +20,15 @@ use tracelake_core::{
     FieldType, NamespaceSchema, PathType, SegmentEntry, SegmentFileKind, Span, TableSchema,
 };
 
-use crate::path_filter::PathFilter;
+use crate::merge::merge_spans;
+use crate::path_filter::{FilterScope, PathFilter, PathOperator, PathPredicate};
 use crate::trace_fetch::{QueryError, TraceLakeReader, deleted_ids};
+use crate::trace_search::layers::LayerIndex;
 
 pub const DEFAULT_AGGREGATE_LIMIT: usize = 100;
+/// Most trace ids written as an `IN` list in a segment query. Larger sets use
+/// a registered candidate table instead of growing the SQL text without bound.
+const MAX_LITERAL_TRACE_IDS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AggregateRequest {
@@ -144,6 +149,10 @@ struct AggregateInput {
     /// have one: a span sent again with a later start time is stored beside
     /// its earlier copy.
     dedupe_order: Option<&'static str>,
+    /// When set, only rows whose `trace_id` is in this set take part in the
+    /// aggregate. Used when a path filter already proved the matching traces
+    /// and the segment columns can answer the aggregate directly.
+    include_traces: Option<BTreeSet<String>>,
 }
 
 impl TraceLakeReader {
@@ -192,6 +201,7 @@ impl TraceLakeReader {
                         pruned_segments: 0,
                         dedupe_key: Some(vec![schema.primary_key.clone()]),
                         dedupe_order: None,
+                        include_traces: None,
                     },
                     request,
                     columns,
@@ -239,6 +249,8 @@ impl TraceLakeReader {
             |((hot_spans, hot_deleted), manifest)| async move {
                 let deleted = deleted_ids(hot_deleted, manifest.as_ref());
                 self.aggregate_spans_of(
+                    tenant_id,
+                    namespace,
                     request,
                     (columns, path_schema),
                     hot_spans,
@@ -253,8 +265,11 @@ impl TraceLakeReader {
 
     /// Aggregates the hot spans together with the spans in the manifest's
     /// segments, leaving out deleted traces.
+    #[allow(clippy::too_many_arguments)]
     async fn aggregate_spans_of(
         &self,
+        tenant_id: &str,
+        namespace: &str,
         request: &AggregateRequest,
         (columns, path_schema): (&BTreeMap<String, FieldType>, Option<&NamespaceSchema>),
         hot_spans: Vec<Span>,
@@ -262,8 +277,24 @@ impl TraceLakeReader {
         manifest: Option<&tracelake_core::SegmentManifest>,
     ) -> Result<AggregateResult, QueryError> {
         if let Some(filter) = &request.filter {
+            if let Some(result) = self
+                .aggregate_indexed_filter(
+                    tenant_id, namespace, request, columns, &hot_spans, &deleted, manifest, filter,
+                )
+                .await?
+            {
+                return Ok(result);
+            }
             let (spans, scanned, pruned) = self
-                .collect_filtered_spans(manifest, &hot_spans, &deleted, filter, path_schema)
+                .collect_filtered_spans(
+                    tenant_id,
+                    namespace,
+                    manifest,
+                    &hot_spans,
+                    &deleted,
+                    filter,
+                    path_schema,
+                )
                 .await?;
             if spans.is_empty() {
                 return Ok(AggregateResult {
@@ -282,6 +313,7 @@ impl TraceLakeReader {
                         pruned_segments: pruned,
                         dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                         dedupe_order: Some("start_time_ns"),
+                        include_traces: None,
                     },
                     request,
                     columns,
@@ -313,6 +345,7 @@ impl TraceLakeReader {
                 pruned_segments: 0,
                 dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                 dedupe_order: Some("start_time_ns"),
+                include_traces: None,
             },
             request,
             columns,
@@ -321,32 +354,112 @@ impl TraceLakeReader {
         .await
     }
 
-    /// Collects deduplicated spans from hot and compacted sources, keeps only
-    /// traces that satisfy the filter, and reports segment pruning counts.
-    async fn collect_filtered_spans(
+    /// Aggregates a path-filtered request from segment columns when the path
+    /// index can name every matching trace. Returns `None` when a predicate
+    /// needs pack evaluation or a segment cannot answer from its path index,
+    /// leaving the caller to use the tracing pack path.
+    #[allow(clippy::too_many_arguments)]
+    async fn aggregate_indexed_filter(
         &self,
-        manifest: Option<&tracelake_core::SegmentManifest>,
+        tenant_id: &str,
+        namespace: &str,
+        request: &AggregateRequest,
+        columns: &BTreeMap<String, FieldType>,
         hot_spans: &[Span],
         deleted: &HashSet<String>,
+        manifest: Option<&tracelake_core::SegmentManifest>,
         filter: &PathFilter,
-        schema: Option<&NamespaceSchema>,
-    ) -> Result<(Vec<Span>, u64, u64), QueryError> {
-        use std::collections::HashMap;
+    ) -> Result<Option<AggregateResult>, QueryError> {
+        let Some(predicate) = indexed_filter_predicate(filter) else {
+            return Ok(None);
+        };
+        let mut candidates: BTreeSet<String> = hot_spans
+            .iter()
+            .filter(|span| !deleted.contains(&span.trace_id) && predicate.matches_span(span))
+            .map(|span| span.trace_id.clone())
+            .collect();
+        let (scanned, pruned) = match self
+            .extend_indexed_candidates(manifest, filter, &mut candidates)
+            .await?
+        {
+            Some(counts) => counts,
+            None => return Ok(None),
+        };
+        candidates.retain(|trace_id| !deleted.contains(trace_id));
+        if candidates.is_empty() {
+            return Ok(Some(AggregateResult {
+                rows: Vec::new(),
+                scanned_segments: scanned,
+                pruned_segments: pruned,
+            }));
+        }
+        let entries = manifest
+            .map(|manifest| manifest.segments.as_slice())
+            .unwrap_or(&[]);
+        // A path match in an older copy is not a match on the visible trace.
+        // Hot copies and multi-segment traces need the match-and-hydrate path.
+        if candidates
+            .iter()
+            .any(|trace_id| hot_spans.iter().any(|span| &span.trace_id == trace_id))
+        {
+            return Ok(None);
+        }
+        let files = if entries.len() <= 1 {
+            let Some(entry) = entries.first() else {
+                return Ok(None);
+            };
+            let Some(file) = entry
+                .files
+                .iter()
+                .find(|file| file.kind == SegmentFileKind::Columns)
+            else {
+                return Ok(None);
+            };
+            vec![file.path.clone()]
+        } else {
+            let locations = self.layer_index(tenant_id, namespace, entries).await?;
+            if candidates
+                .iter()
+                .any(|trace_id| locations.locations(trace_id).len() > 1)
+            {
+                return Ok(None);
+            }
+            let Some(files) = Self::column_files_for_traces(entries, &locations, &candidates)
+            else {
+                return Ok(None);
+            };
+            files
+        };
+        let result = self
+            .aggregate_files(
+                AggregateInput {
+                    files,
+                    hot_parquet: Vec::new(),
+                    scanned_segments: scanned,
+                    pruned_segments: pruned,
+                    dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
+                    dedupe_order: Some("start_time_ns"),
+                    include_traces: Some(candidates),
+                },
+                request,
+                columns,
+                Some(("trace_id", deleted.clone())),
+            )
+            .await?;
+        Ok(Some(result))
+    }
 
-        let mut by_trace: HashMap<String, HashMap<String, Span>> = HashMap::new();
+    /// Adds path-index trace candidates from every segment the filter bounds
+    /// do not prune. Returns `None` when a segment cannot answer from its
+    /// index so the pack path must run.
+    async fn extend_indexed_candidates(
+        &self,
+        manifest: Option<&tracelake_core::SegmentManifest>,
+        filter: &PathFilter,
+        candidates: &mut BTreeSet<String>,
+    ) -> Result<Option<(u64, u64)>, QueryError> {
         let mut scanned = 0u64;
         let mut pruned = 0u64;
-
-        let mut insert = |span: Span| {
-            if deleted.contains(&span.trace_id) {
-                return;
-            }
-            by_trace
-                .entry(span.trace_id.clone())
-                .or_default()
-                .insert(span.span_id.clone(), span);
-        };
-
         if let Some(manifest) = manifest {
             for entry in &manifest.segments {
                 if !filter.may_match_segment(&entry.stats) {
@@ -354,51 +467,128 @@ impl TraceLakeReader {
                     continue;
                 }
                 scanned += 1;
-
-                if let Some(index) = self.read_path_index(entry).await?
-                    && let Some(trace_ids) = filter.matching_trace_ids(&index)
-                {
-                    if trace_ids.is_empty() {
-                        continue;
+                match self.lookup_path(entry, filter).await? {
+                    crate::path_index::PathLookup::Found(slice) => {
+                        candidates.extend(slice.trace_ids);
                     }
-                    for trace_id in trace_ids {
-                        if let Some(spans) = self.read_segment_trace(entry, &trace_id).await? {
-                            for span in spans {
-                                insert(span);
+                    crate::path_index::PathLookup::Absent => {}
+                    crate::path_index::PathLookup::Unsupported => return Ok(None),
+                }
+            }
+        }
+        Ok(Some((scanned, pruned)))
+    }
+
+    /// Column files of the segments that hold at least one candidate trace,
+    /// in manifest order. Returns `None` when a needed segment has no column
+    /// file and the pack path must run.
+    fn column_files_for_traces(
+        entries: &[SegmentEntry],
+        locations: &LayerIndex,
+        candidates: &BTreeSet<String>,
+    ) -> Option<Vec<String>> {
+        let mut selected = vec![false; entries.len()];
+        for trace_id in candidates {
+            for &(segment, _) in locations.locations(trace_id) {
+                *selected.get_mut(segment as usize)? = true;
+            }
+        }
+        entries
+            .iter()
+            .zip(selected)
+            .filter(|(_, selected)| *selected)
+            .map(|(entry, _)| {
+                entry
+                    .files
+                    .iter()
+                    .find(|file| file.kind == SegmentFileKind::Columns)
+                    .map(|file| file.path.clone())
+            })
+            .collect()
+    }
+
+    /// Finds candidate trace IDs, then hydrates their complete visible
+    /// traces from hot and every segment before evaluating the filter.
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_filtered_spans(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        manifest: Option<&tracelake_core::SegmentManifest>,
+        hot_spans: &[Span],
+        deleted: &HashSet<String>,
+        filter: &PathFilter,
+        schema: Option<&NamespaceSchema>,
+    ) -> Result<(Vec<Span>, u64, u64), QueryError> {
+        let mut candidates: BTreeSet<String> =
+            hot_spans.iter().map(|span| span.trace_id.clone()).collect();
+        let mut scanned = 0u64;
+        let mut pruned = 0u64;
+        if let Some(manifest) = manifest {
+            for entry in &manifest.segments {
+                if !filter.may_match_segment(&entry.stats) {
+                    pruned += 1;
+                    continue;
+                }
+                scanned += 1;
+                match self.lookup_path(entry, filter).await? {
+                    crate::path_index::PathLookup::Found(slice) => {
+                        candidates.extend(slice.trace_ids);
+                    }
+                    crate::path_index::PathLookup::Absent => {}
+                    crate::path_index::PathLookup::Unsupported => {
+                        if let Some(index) = self.read_path_index(entry).await?
+                            && let Some(trace_ids) = filter.matching_trace_ids(&index)
+                        {
+                            candidates.extend(trace_ids);
+                        } else {
+                            let table = self.segment_table(entry).await?;
+                            for trace in 0..table.table.trace_count() {
+                                candidates
+                                    .insert(table.table.traces.trace_id.get(trace).to_owned());
                             }
                         }
                     }
-                    continue;
-                }
-
-                for spans in self.read_segment_traces(entry).await? {
-                    for span in spans {
-                        insert(span);
-                    }
                 }
             }
         }
-
+        candidates.retain(|trace_id| !deleted.contains(trace_id));
+        if candidates.is_empty() {
+            return Ok((Vec::new(), scanned, pruned));
+        }
+        let entries = manifest
+            .map(|manifest| manifest.segments.as_slice())
+            .unwrap_or(&[]);
+        let locations = self.layer_index(tenant_id, namespace, entries).await?;
+        let mut hot = BTreeMap::<String, Vec<Span>>::new();
         for span in hot_spans {
-            insert(span.clone());
+            if candidates.contains(&span.trace_id) {
+                hot.entry(span.trace_id.clone())
+                    .or_default()
+                    .push(span.clone());
+            }
         }
 
         let mut kept = Vec::new();
-        for (trace_id, spans) in by_trace {
-            if deleted.contains(&trace_id) {
-                continue;
+        for trace_id in candidates {
+            let mut trace_layers = Vec::new();
+            for &(segment, _) in locations.locations(&trace_id) {
+                let Some(entry) = entries.get(segment as usize) else {
+                    continue;
+                };
+                if let Some(spans) = self.read_segment_trace(entry, &trace_id).await? {
+                    trace_layers.push(spans);
+                }
             }
-            let mut all: Vec<&Span> = spans.values().collect();
-            all.sort_by(|a, b| {
-                a.start_time
-                    .cmp(&b.start_time)
-                    .then_with(|| a.span_id.cmp(&b.span_id))
-            });
+            if let Some(hot) = hot.remove(&trace_id) {
+                trace_layers.push(hot);
+            }
+            let spans = merge_spans(&trace_layers);
+            let all: Vec<&Span> = spans.iter().collect();
             if filter.matches_trace_spans_with_schema(&all, schema) {
-                kept.extend(spans.into_values());
+                kept.extend(spans);
             }
         }
-
         Ok((kept, scanned, pruned))
     }
 
@@ -416,6 +606,7 @@ impl TraceLakeReader {
             pruned_segments,
             dedupe_key,
             dedupe_order,
+            include_traces,
         } = input;
         let mut needed = needed_columns(request, columns)?;
         if let Some((column, ids)) = &deleted
@@ -434,9 +625,26 @@ impl TraceLakeReader {
         }
 
         let dir = TempDir::new().map_err(aggregate_error)?;
-        let context = SessionContext::new();
+        let mut config = SessionConfig::new();
+        if include_traces.is_some() {
+            config = config
+                .set_bool("datafusion.execution.parquet.pushdown_filters", true)
+                .set_bool("datafusion.execution.parquet.reorder_filters", true);
+        }
+        let context = SessionContext::new_with_config(config);
         let mut unions: Vec<String> = Vec::with_capacity(files.len() + hot_parquet.len());
         let exclude = register_tombstones(&context, &deleted)?;
+        let trace_filter = match include_traces.as_ref() {
+            Some(trace_ids) if !trace_ids.is_empty() => {
+                if let Some(predicate) = literal_trace_filter(trace_ids) {
+                    Some(predicate)
+                } else {
+                    register_trace_filter(&context, Some(trace_ids))?
+                        .map(|table| format!("WHERE \"trace_id\" IN (SELECT \"id\" FROM {table})"))
+                }
+            }
+            _ => None,
+        };
 
         for (index, file) in files.iter().enumerate() {
             let bytes = self
@@ -461,7 +669,7 @@ impl TraceLakeReader {
 
             // Segments are listed oldest first, so a later one has the
             // higher layer.
-            unions.push(match dedupe_key.as_deref() {
+            let mut select = match dedupe_key.as_deref() {
                 Some(keys) => select_list_with(
                     &needed,
                     &available,
@@ -473,7 +681,12 @@ impl TraceLakeReader {
                     }),
                 ),
                 None => select_list(&needed, &available, &table),
-            });
+            };
+            if let Some(predicate) = &trace_filter {
+                select.push(' ');
+                select.push_str(predicate);
+            }
+            unions.push(select);
         }
 
         for (index, bytes) in hot_parquet.into_iter().enumerate() {
@@ -548,6 +761,72 @@ fn register_tombstones(
         .map_err(aggregate_error)?;
 
     Ok(Some((*column).to_string()))
+}
+
+fn literal_trace_filter(trace_ids: &BTreeSet<String>) -> Option<String> {
+    if trace_ids.is_empty() || trace_ids.len() > MAX_LITERAL_TRACE_IDS {
+        return None;
+    }
+    let values = trace_ids
+        .iter()
+        .map(|trace_id| format!("'{}'", trace_id.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("WHERE \"trace_id\" IN ({values})"))
+}
+
+fn register_trace_filter(
+    context: &SessionContext,
+    trace_ids: Option<&BTreeSet<String>>,
+) -> Result<Option<&'static str>, QueryError> {
+    let Some(trace_ids) = trace_ids else {
+        return Ok(None);
+    };
+    if trace_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let schema = std::sync::Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Utf8,
+        false,
+    )]));
+    let ids = StringArray::from(trace_ids.iter().cloned().collect::<Vec<_>>());
+    let batch =
+        RecordBatch::try_new(schema, vec![std::sync::Arc::new(ids)]).map_err(aggregate_error)?;
+    context
+        .register_batch("candidate_traces", batch)
+        .map_err(aggregate_error)?;
+
+    Ok(Some("candidate_traces"))
+}
+
+/// A single span-scoped predicate over an indexed attributes path that the
+/// path index answers exactly from its document values.
+fn indexed_filter_predicate(filter: &PathFilter) -> Option<&PathPredicate> {
+    let PathFilter::Predicate(predicate) = filter else {
+        return None;
+    };
+    if !matches!(predicate.scope, FilterScope::Span | FilterScope::Any) {
+        return None;
+    }
+    if !predicate.path.starts_with("attributes.") {
+        return None;
+    }
+    match predicate.op {
+        PathOperator::Exists
+        | PathOperator::Eq
+        | PathOperator::Ne
+        | PathOperator::Gt
+        | PathOperator::Ge
+        | PathOperator::Lt
+        | PathOperator::Le
+        | PathOperator::In => Some(predicate),
+        PathOperator::ContainsAny
+        | PathOperator::ContainsAll
+        | PathOperator::Text
+        | PathOperator::Contains => None,
+    }
 }
 
 fn aggregate_error(error: impl std::fmt::Display) -> QueryError {
@@ -1543,6 +1822,7 @@ mod tests {
                     pruned_segments: 0,
                     dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                     dedupe_order: Some("start_time_ns"),
+                    include_traces: None,
                 },
                 &request,
                 &span_columns(),
