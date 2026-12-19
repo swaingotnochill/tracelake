@@ -14,6 +14,8 @@ use tracelake_chaos::server::{Launch, ServerEnv, ServerExe, ServerProcess, free_
 use tracelake_chaos::spans::{Namespace, Seat, json_span, otlp_span, start_in_slot, trace_id};
 use tracelake_core::Span;
 
+static SERVER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn harness() -> ServerExe {
     ServerExe::Harness(PathBuf::from(env!("CARGO_BIN_EXE_tracelake-chaos")))
 }
@@ -151,6 +153,7 @@ async fn compact(server: &TestServer) {
 /// exactly in their expected form, from the hot store and from segments.
 #[tokio::test(flavor = "multi_thread")]
 async fn otlp_spans_come_back_in_their_expected_form_hot_and_compacted() {
+    let _serial = SERVER_TESTS.lock().await;
     let server = start("otlp-round-trip").await;
     let spans = generate(0xA11CE, 60, 8, otlp_span);
     let routes = [
@@ -177,6 +180,7 @@ async fn otlp_spans_come_back_in_their_expected_form_hot_and_compacted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn json_spans_come_back_exactly_as_sent_hot_and_compacted() {
+    let _serial = SERVER_TESTS.lock().await;
     let server = start("json-round-trip").await;
     let spans = generate(0xB0B, 40, 6, json_span);
     for batch in spans.chunks(80) {
@@ -196,6 +200,7 @@ async fn json_spans_come_back_exactly_as_sent_hot_and_compacted() {
 /// directory, and the restarted server is a new process.
 #[tokio::test(flavor = "multi_thread")]
 async fn acknowledged_spans_survive_a_kill_and_a_restart() {
+    let _serial = SERVER_TESTS.lock().await;
     let mut server = start("kill-restart").await;
     let spans = generate(0xC0FFEE, 10, 5, json_span);
     let reply = server
@@ -222,6 +227,7 @@ async fn acknowledged_spans_survive_a_kill_and_a_restart() {
 /// notices by its standard input closing.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_server_exits_when_its_harness_is_gone() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = ScratchDir::for_test("orphaned-server");
     let port = free_port().expect("a free port");
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_tracelake-chaos"))
@@ -264,6 +270,7 @@ fn settings(dir: &ScratchDir) -> RunSettings {
 /// back, and nothing is lost.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_point_run_dies_at_its_point_and_passes() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = ScratchDir::for_test("crash-point-run");
     let plan = Plan::failpoint("after_manifest_publish", 0xFA11).expect("a known crash point");
     let outcome = execute(&plan, &settings(&dir)).await;
@@ -275,6 +282,7 @@ async fn a_crash_point_run_dies_at_its_point_and_passes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn of_two_compactors_in_one_directory_only_one_publishes() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = ScratchDir::for_test("two-compactors");
     let (outcome, notes) = tracelake_chaos::compactors::run(0xC0, &settings(&dir)).await;
     assert!(outcome.passed(), "{:#?} {notes:?}", outcome.violations);
@@ -288,6 +296,7 @@ async fn of_two_compactors_in_one_directory_only_one_publishes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn orphan_files_are_removed_after_the_grace_period_and_nothing_else() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = ScratchDir::for_test("orphans");
     let (outcome, notes) = tracelake_chaos::orphans::run(0x0F, &settings(&dir)).await;
     assert!(outcome.passed(), "{:#?} {notes:?}", outcome.violations);
@@ -304,6 +313,7 @@ async fn orphan_files_are_removed_after_the_grace_period_and_nothing_else() {
 /// directory, and finds nothing when nothing was damaged.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_self_test_notices_every_kind_of_damage() {
+    let _serial = SERVER_TESTS.lock().await;
     let mut cases = tokio::task::JoinSet::new();
     for case in 0..tracelake_chaos::selftest::CASES.len() {
         cases.spawn(async move {
@@ -326,6 +336,7 @@ async fn the_self_test_notices_every_kind_of_damage() {
 /// A whole random run, kills included, passes against the built-in server.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_random_run_passes_against_the_built_in_server() {
+    let _serial = SERVER_TESTS.lock().await;
     let dir = ScratchDir::for_test("random-run");
     let plan = Plan::random(0x5EED);
     let outcome = execute(&plan, &settings(&dir)).await;

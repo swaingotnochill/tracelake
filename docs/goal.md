@@ -138,6 +138,18 @@ and reporting rules in [benchmarks.md](benchmarks.md).
   is compacted and a legacy manifest watermark is ignored and cleared; record
   compaction remains watermark-based. The existing regression test
   `a_span_that_sorts_below_the_old_watermark_is_compacted` passes.
+- Production-readiness verification on `verify/production-readiness` (base
+  `18bb21a`), recorded in `docs/verification-run-2026-12-19.md`:
+  `cargo fmt --check`, clippy, 941 workspace tests (5 ignored), `cargo audit`
+  after moving `serde_json` to 1.0.157 and `url` to 2.5.9, localized Kani
+  harnesses (7 core + 4 query prune), schema tour, smoke and scaled D1 subset
+  benchmark scorecards with matching oracles, docs site (28 pages), chaos
+  selftest 8/8, failpoints 4/4, and random 3/3 all passed. Fixed the chaos
+  aggregate request limit to stay within the server's 1000-row cap and
+  serialized the heavy chaos server integration tests. Container
+  `tracelake:verify` built and passed health, ingest, fetch, and
+  `docker stop -t 30` smoke with exit 0. Live GCS, public deployment, the full
+  ~1,220-run chaos acceptance set, and heavy Kani harnesses remain unverified.
 
 ## Next up
 
