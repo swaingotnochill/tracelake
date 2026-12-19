@@ -63,8 +63,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         environment.label
     );
     println!(
-        "oracle: {} failed traces, {} user-1 traces, {} text matches, {} aggregate groups",
-        oracle.failed, oracle.path_user_1, oracle.text_timeout, oracle.aggregate_groups
+        "oracle: {} failed traces, {} user-1 traces, {} text matches, {} aggregate groups, {} aggregate spans",
+        oracle.failed,
+        oracle.path_user_1,
+        oracle.text_timeout,
+        oracle.aggregate_groups,
+        oracle.aggregate_spans
     );
 
     let started = Instant::now();
@@ -254,16 +258,41 @@ async fn main() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
+    let aggregate_spans: i64 = aggregate
+        .rows
+        .iter()
+        .filter_map(|row| row.get("count").and_then(serde_json::Value::as_i64))
+        .sum();
+    if aggregate_spans != oracle.aggregate_spans {
+        return Err(format!(
+            "aggregate oracle: expected {} spans, found {}",
+            oracle.aggregate_spans, aggregate_spans
+        )
+        .into());
+    }
+    let aggregate_cost: f64 = aggregate
+        .rows
+        .iter()
+        .filter_map(|row| row.get("sum_cost_usd").and_then(serde_json::Value::as_f64))
+        .sum();
+    if (aggregate_cost - oracle.aggregate_cost).abs() > 1e-6 {
+        return Err(format!(
+            "aggregate oracle: expected cost {}, found {}",
+            oracle.aggregate_cost, aggregate_cost
+        )
+        .into());
+    }
     println!(
-        "aggregate_spans (group by model, path-filtered, count/p95/sum): {:?}, {} groups",
+        "aggregate_spans (group by model, path-filtered, count/p95/sum): {:?}, {} groups, {} spans",
         aggregate_elapsed,
-        aggregate.rows.len()
+        aggregate.rows.len(),
+        aggregate_spans
     );
     results.push(ResultRow::new(
         "aggregate_spans",
         format!("{:.1}", aggregate_elapsed.as_secs_f64() * 1000.0),
         "ms",
-        format!("{} groups", aggregate.rows.len()),
+        format!("{} groups, {} spans", aggregate.rows.len(), aggregate_spans),
     ));
 
     let scorecard = write_scorecard(&options, config, &environment.label, &results)?;
@@ -279,6 +308,8 @@ struct Oracle {
     path_user_1: usize,
     text_timeout: usize,
     aggregate_groups: usize,
+    aggregate_spans: i64,
+    aggregate_cost: f64,
 }
 
 impl Oracle {
@@ -315,7 +346,7 @@ impl Oracle {
                 })
             })
             .count();
-        let aggregate_groups: BTreeSet<&str> = corpus
+        let matching: Vec<&Span> = corpus
             .iter()
             .filter(|spans| {
                 spans.iter().any(|span| {
@@ -326,14 +357,21 @@ impl Oracle {
                 })
             })
             .flat_map(|spans| spans.iter())
+            .collect();
+        let aggregate_groups: BTreeSet<&str> = matching
+            .iter()
             .filter_map(|span| span.model.as_deref())
             .collect();
+        let aggregate_spans = i64::try_from(matching.len()).unwrap_or(i64::MAX);
+        let aggregate_cost = matching.iter().filter_map(|span| span.cost_usd).sum();
 
         Self {
             failed,
             path_user_1,
             text_timeout,
             aggregate_groups: aggregate_groups.len(),
+            aggregate_spans,
+            aggregate_cost,
         }
     }
 }
