@@ -17,8 +17,8 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest the harness waits for `POST /v1/compact`.
 pub const COMPACT_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Most rows an aggregation may return: more groups than any plan creates.
-const AGGREGATE_LIMIT: u64 = 100_000;
+/// The server's maximum result limit: more groups than any plan creates.
+const AGGREGATE_LIMIT: u64 = tracelake_server::MAX_RESULT_LIMIT as u64;
 
 /// HTTP method of a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

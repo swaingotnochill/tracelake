@@ -271,6 +271,12 @@ graph accepts the fixed version:
 The exceptions are recorded in `.cargo/audit.toml`. The CI job still fails on a
 new advisory. Remove an ignore when the graph accepts the fixed version.
 
+On 2026-12-19, `cargo audit` reported four additional advisories: three in
+serde_json 1.0.154 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659)
+and one in url 2.5.8 (RUSTSEC-2026-0592). `Cargo.lock` now pins serde_json
+1.0.157 and url 2.5.9; `cargo audit` passes with the five exceptions above and
+25 non-failing warnings.
+
 ### Exposure requirements
 
 - Bind to loopback or a private network unless a proxy handles auth and TLS.
