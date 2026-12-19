@@ -89,7 +89,7 @@ deletes the old files only after the new manifest is published.
   "namespace": "prod",
   "generation": 7,
   "owner": "tracelake-12345-1712345678901",
-  "watermark": "v1/t/acme/ns/prod/tr/trace-9/sp/00000001700000000000/span-z",
+  "watermark": null,
   "deleted": [{"id": "trace-4", "deleted_at_ns": 1700000000000000000}],
   "segments": [
     {
@@ -114,8 +114,11 @@ read; a successful publish increments it. S3 and the in-memory store use a
 conditional PUT. A local filesystem falls back to a plain PUT, so concurrent
 writers on one directory are unsupported.
 
-The owner identifies the compactor process. The watermark is the last hot key
-included in a published segment. Compaction only reads keys above it.
+The owner identifies the compactor process. Span compaction publishes a null
+watermark and compacts every hot span; a non-null watermark on a trace manifest
+is a legacy value that the span compactor ignores and clears. Record compaction
+sets the watermark to the last hot record key included in a table manifest and
+reads only keys above it.
 
 `deleted` holds ids that must stay hidden from older segments and from any hot
 copy that can reappear. After a rewrite, a tombstone is retained only while a

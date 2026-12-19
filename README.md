@@ -218,12 +218,13 @@ Implemented: ingest, trace fetch, structural and full-text search, path
 filters, trace rollups, Parquet aggregation, typed tables with schema evolution,
 inspect-ai eval ingest, deletes, retention, background compaction, fenced
 manifests, crash-safe manifest locking and orphan cleanup, read-only serving,
-optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, and the web viewer.
+optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, operational metrics
+at `/metrics`, and the web viewer.
 
-Known gaps: GCS is configuration-tested only; late keys below the compaction
-watermark stay hot; some filtered aggregation paths read whole packs; no
-multi-region replication or vector search. The full list and release criteria
-are in [docs/release.md](docs/release.md).
+Known gaps: GCS is configuration-tested only; record compaction still keeps a
+watermark so late record keys below it stay hot; some filtered aggregation
+paths read whole packs; no multi-region replication or vector search. The full
+list and release criteria are in [docs/release.md](docs/release.md).
 
 Chaos tests:
 

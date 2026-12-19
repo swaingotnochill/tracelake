@@ -28,8 +28,8 @@ A request with no token, or an unknown token, returns 401. A token for another
 tenant, a read token on a write route, or a tenant token on `/v1/compact`
 returns 403.
 
-The viewer under `/ui`, `/health`, and `/health/live` are public and skip the
-token check so probes and static assets can load.
+The viewer under `/ui`, `/health`, `/health/live`, and `/metrics` are public
+and skip the token check so probes, static assets, and scrapers can load.
 
 ## Limits
 
@@ -67,6 +67,35 @@ GET /health/live
 
 Liveness probe. Returns 200 with `{"status":"ok","version":"0.1.0","read_only":false}`
 while the HTTP process is answering. Both probes skip bearer authentication.
+
+## Metrics
+
+```
+GET /metrics
+```
+
+Returns process-local operational counters in Prometheus text exposition format
+with `Content-Type: text/plain; version=0.0.4; charset=utf-8`. Like the health
+probes, `/metrics` is public and skips bearer authentication. Counters reset
+when the process restarts and are not shared between processes.
+
+Every label value comes from a fixed set, so series cardinality is bounded; no
+tenant, namespace, trace, or span identifier appears in a label.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `tracelake_requests_total` | `operation`, `outcome` | HTTP requests handled. `operation` is one of `ingest`, `otlp_ingest`, `compact`, `trace_fetch`, `search`, `span_payload`, `span_aggregate`, `path_schema_get`, `path_schema_put`, `table_list`, `table_schema_get`, `table_schema_put`, `record_ingest`, `record_get`, `record_delete`, `record_query`, `record_aggregate`, `eval_ingest`, `trace_delete`, `retention`, or `namespace_list`. `outcome` is `ok`, `client_error` (4xx), or `server_error` (5xx). Requests refused by auth are not counted. |
+| `tracelake_request_duration_ms_total` | `operation` | Sum of handled request durations in milliseconds by operation. |
+| `tracelake_ingest_spans_written_total` | none | Spans successfully written by `POST /v1/spans` and `POST /otlp/v1/traces`. |
+| `tracelake_compaction_passes_total` | `trigger`, `outcome` | Compaction passes. `trigger` is `manual` (`POST /v1/compact`) or `background` (the interval loop); `outcome` is `ok` or `error`. |
+| `tracelake_compaction_duration_ms_total` | `trigger` | Sum of compaction pass durations in milliseconds. |
+| `tracelake_compaction_spans_total` | `trigger` | Spans compacted into trace segments by successful passes. |
+| `tracelake_compaction_segments_total` | `trigger` | Span and record segments published by successful passes. |
+
+Object-store request counts and byte counters are not exposed yet. The server
+hands its `Arc<dyn ObjectStore>` directly to the query and compaction crates, so
+counting those calls would need a wrapper across crates rather than a server
+counter.
 
 ## Errors
 

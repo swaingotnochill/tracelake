@@ -46,11 +46,12 @@ rather than segment size. See [benchmarks.md](../benchmarks.md#2026-10-31-range-
 
 ## Gaps that matter for alpha
 
-1. **Compaction is single-threaded and has no scheduler.** It now compacts only
-   keys above a per-namespace watermark and deletes those hot keys, so repeat
-   runs do no work and segments hold each record once. The first compaction still
-   builds one segment from the whole hot buffer. Late keys below the watermark
-   stay in the hot store.
+1. **Compaction is single-threaded and has no scheduler.** Span compaction now
+   compacts every hot span without a watermark and deletes those hot keys, so
+   repeat runs do no work and segments hold each record once. Record compaction
+   still keeps a per-table watermark, so late record keys at or below it stay in
+   the hot store. The first compaction still builds one segment from the whole
+   hot buffer.
 2. **Deletes are reclaimed on compaction.** Tombstones mask deleted rows, and
    compaction rewrites affected segments without them. Retention deletes by
    cutoff. Tombstone entries themselves stay in the manifest.

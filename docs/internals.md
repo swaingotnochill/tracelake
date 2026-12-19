@@ -89,15 +89,20 @@ order.
 
 ### Compaction watermark
 
-Each namespace manifest stores the last key it published. `collect_pending`
-keeps only keys strictly above it. After a successful publish, the compactor
-deletes those hot keys. A crash between publish and delete leaves duplicates
-that the watermark skips on the next pass.
+Span compaction keeps no watermark. `collect_pending` takes every hot span not
+hidden by a tombstone, the compactor publishes it and deletes its hot key, and
+the published manifest sets `watermark` to null. A manifest written by an older
+compactor may still carry a watermark; the span compactor ignores it and clears
+it on the next publish, so a late span that sorts below the old watermark is
+compacted (regression test
+`a_span_that_sorts_below_the_old_watermark_is_compacted`). A crash between
+publish and delete leaves duplicates; the next pass finishes the
+`hot_deletes_pending` list and reads merge copies by span id.
 
-A late key below the watermark stays hot. It is readable, but it is not copied
-into a segment. There is no automatic fix today. The options are to stop
-writing a trace after its compaction window, or to change the watermark policy
-in a future release.
+Record compaction still stores the last compacted record key as the table
+manifest's watermark. It reads only hot record keys strictly above that
+watermark, so a late record key at or below it stays hot: it is readable, but
+it is not copied into a record segment.
 
 ### Manifest fence
 

@@ -52,6 +52,7 @@ pub async fn post_spans(
         .put_spans(&body.spans)
         .await
         .map_err(|error| ingest_error_response(&error))?;
+    state.metrics.record_ingest_spans(body.spans.len());
 
     // Schema inference is derived metadata. A durable span write must not be
     // reported as failed because its schema could not be updated.

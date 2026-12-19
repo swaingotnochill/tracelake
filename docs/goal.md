@@ -60,14 +60,31 @@ that instance, and record the endpoint and operator steps.
 |---|---|---|
 | P0 | Public deployment and backup/restore drill | Health, auth, TLS, ingest, query, UI, restart, restore, and upgrade are demonstrated against the chosen host |
 | P0 | Release checks and first tag | CI checks, Kani, audit, smoke benchmark, D1 subset, schema tour, and container smoke all recorded on the tag commit |
-| P1 | Late keys below the compaction watermark stay hot | A late span for an already compacted trace is copied into a segment or merged by a deterministic pass, with a regression test and docs update |
 | P1 | GCS is configuration-tested only | One live GCS bucket passes ingest, compact, fetch, search, and delete smoke tests |
-| P1 | Operational metrics | Ingest, query, compaction, and object-store counters or timings are exposed and documented for the deployed process |
 | P2 | Client SDK or ingestion ergonomics | Evaris and other clients have a documented, tested way to ingest spans and eval records beyond raw HTTP |
 | P2 | Payload preview | Search lists can show bounded input/output previews without fully deserializing multi-megabyte spans |
 | Out of scope | Vector search, SQL, multi-region replication, built-in TLS, its own encryption at rest | Revisit only when a concrete consumer needs it |
 
-### 4. Performance backlog
+### 4. Operational metrics and span late keys: done
+
+- Operational metrics live in `tracelake-server/src/metrics.rs` and are served
+  at public `GET /metrics` in Prometheus text format with fixed-label, bounded
+  counters: request counts and duration sums by operation and outcome, spans
+  written by ingest and OTLP, and manual and background compaction passes,
+  duration, spans, segments, and failures. No tenant, namespace, trace, or span
+  identifier is used as a label. Object-store request and byte counters are not
+  covered yet and the reason is documented in `docs/api.md` and
+  `docs/release.md`.
+- Span compaction compacts every hot span without a span watermark and clears a
+  legacy manifest watermark; the regression test
+  `a_span_that_sorts_below_the_old_watermark_is_compacted` passes. Stale docs
+  claiming span late keys stay hot were corrected; record compaction still
+  keeps a per-table watermark and is documented as such.
+- Tests cover the endpoint shape and content type, public auth behavior,
+  ingest/query/compaction counters, failure counters, and fixed cardinality
+  without identifier labels.
+
+### 5. Performance backlog
 
 Every item starts with a recorded baseline and a named metric. Use the harness
 and reporting rules in [benchmarks.md](benchmarks.md).
@@ -112,6 +129,15 @@ and reporting rules in [benchmarks.md](benchmarks.md).
   direct zstd `.eval` archive load through the importer; Playwright verified
   Tables rows, row JSON details, trace links, tab navigation, and the empty
   table state with no console errors.
+- Operational metrics landed in `tracelake-server/src/metrics.rs`: public
+  `/metrics` Prometheus exposition with fixed-label request, ingest, and
+  compaction counters and duration sums, integrated with server routing and
+  background/manual compaction, with endpoint, counter, failure, and
+  cardinality tests.
+- Span late-key docs corrected to match the current compactor: every hot span
+  is compacted and a legacy manifest watermark is ignored and cleared; record
+  compaction remains watermark-based. The existing regression test
+  `a_span_that_sorts_below_the_old_watermark_is_compacted` passes.
 
 ## Next up
 
@@ -119,6 +145,4 @@ and reporting rules in [benchmarks.md](benchmarks.md).
    deployment definition of done on that host.
 2. Run the full release checklist and tag `v0.1.0` with scorecards attached.
 3. Record a fresh baseline on current `main` for benchmark and perf work.
-4. Close the late-key compaction gap with a regression test.
-5. Run the live GCS smoke test and add operational metrics for the deployed
-   process.
+4. Run the live GCS smoke test.

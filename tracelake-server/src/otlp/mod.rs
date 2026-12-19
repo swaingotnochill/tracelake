@@ -317,6 +317,7 @@ async fn store(state: &AppState, spans: &[Span]) -> Result<(), Failure> {
         .put_spans_replacing(spans)
         .await
         .map_err(|error| ingest_failure(&error))?;
+    state.metrics.record_ingest_spans(spans.len());
     // As for POST /v1/spans: the schema is derived metadata, and a stored
     // batch is not reported as failed because it could not be updated.
     if let Err(error) = state.schemas.observe_spans(spans).await {

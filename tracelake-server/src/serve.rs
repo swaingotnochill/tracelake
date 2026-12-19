@@ -281,7 +281,7 @@ async fn run_compaction_loop(state: AppState, interval: Duration) {
     );
     loop {
         tokio::time::sleep(interval).await;
-        if let Err(error) = state.compact_once().await {
+        if let Err(error) = state.compact_once_background().await {
             eprintln!("background compaction failed: {error}");
         }
     }
@@ -317,6 +317,9 @@ fn print_banner(config: &ServerConfig, settings: &StoreSettings) {
     println!("  GET  /v1/namespaces[?tenant_id=...]             list namespaces that hold data");
     println!("  GET  /health                                    readiness probe (200 when ready)");
     println!("  GET  /health/live                               liveness probe");
+    println!(
+        "  GET  /metrics                                   operational metrics (Prometheus text)"
+    );
     println!(
         "  GET  /ui                                        web viewer, served from {}",
         config.ui_dir.display()

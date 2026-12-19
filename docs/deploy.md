@@ -122,6 +122,9 @@ writer and reader of one database, and run one writer per prefix.
   token.
 - `GET /health/live` answers 200 while the HTTP process is alive. It needs no
   token.
+- `GET /metrics` serves process-local Prometheus text counters for requests,
+  ingest, and compaction. It needs no token; see
+  [release.md](release.md#operational-metrics).
 - `SIGTERM` and Ctrl-C stop accepting requests, drain in-flight requests, and
   close the hot store so acknowledged writes are durable. Give the container a
   normal stop timeout (`docker stop -t 30` or the platform default) rather than

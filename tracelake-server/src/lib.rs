@@ -4,6 +4,7 @@ pub mod cli;
 pub mod health_handler;
 pub mod ingest_handler;
 pub mod limits;
+pub mod metrics;
 pub mod namespace_handler;
 pub mod otlp;
 pub mod query_handler;
@@ -22,7 +23,7 @@ use slatedb::object_store::ObjectStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracelake_compact::{Compactor, LocalManifests, PathSchemaCatalog, RecordCompactor};
 use tracelake_core::SegmentTier;
 use tracelake_ingest::TraceLakeDb;
@@ -52,6 +53,7 @@ pub struct AppState {
     pub schemas: Arc<PathSchemaCatalog>,
     pub base_path: String,
     pub limits: Arc<TenantLimiter>,
+    pub metrics: Arc<metrics::Metrics>,
     pub compact_lock: Arc<tokio::sync::Mutex<()>>,
     compact_max_spans: usize,
     compact_max_segments: usize,
@@ -65,6 +67,12 @@ pub struct AppState {
     otlp: Arc<otlp::OtlpState>,
     auth: Option<Arc<AuthConfig>>,
     ui_dir: Arc<PathBuf>,
+}
+
+struct CompactPass {
+    segments: Vec<String>,
+    record_segments: Vec<String>,
+    spans: u64,
 }
 
 /// What a bearer token may do.
@@ -137,6 +145,7 @@ impl AppState {
             schemas,
             base_path: base_path.to_string(),
             limits: Arc::new(TenantLimiter::new(limits)),
+            metrics: Arc::new(metrics::Metrics::new()),
             compact_lock: Arc::new(tokio::sync::Mutex::new(())),
             compact_max_spans: DEFAULT_COMPACT_MAX_SPANS,
             compact_max_segments: DEFAULT_COMPACT_MAX_SEGMENTS,
@@ -241,10 +250,30 @@ impl AppState {
     pub async fn compact_once(
         &self,
     ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
+        self.compact_once_with_trigger(metrics::CompactionTrigger::Manual)
+            .await
+    }
+
+    /// Runs one background compaction pass under the shared gate, counted
+    /// under the background trigger.
+    pub async fn compact_once_background(
+        &self,
+    ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
+        self.compact_once_with_trigger(metrics::CompactionTrigger::Background)
+            .await
+    }
+
+    async fn compact_once_with_trigger(
+        &self,
+        trigger: metrics::CompactionTrigger,
+    ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
         if self.db.is_read_only() {
+            self.metrics
+                .record_compaction(trigger, metrics::CompactionOutcome::Error, 0, 0, 0);
             return Err(tracelake_compact::CompactError::ReadOnly);
         }
         let _guard = self.compact_lock.lock().await;
+        let started = Instant::now();
         let result = self.compact_pass().await;
         // Still under the gate, so that no pass writes segment files while
         // the cleaner decides which files no manifest names. The cleaner
@@ -252,14 +281,36 @@ impl AppState {
         // that leaves files behind. What the cleaner could not do is left
         // to the next one.
         self.clean_orphans().await;
-        result
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match result {
+            Ok(pass) => {
+                let segments = u64::try_from(pass.segments.len() + pass.record_segments.len())
+                    .unwrap_or(u64::MAX);
+                self.metrics.record_compaction(
+                    trigger,
+                    metrics::CompactionOutcome::Ok,
+                    duration_ms,
+                    pass.spans,
+                    segments,
+                );
+                Ok((pass.segments, pass.record_segments))
+            }
+            Err(error) => {
+                self.metrics.record_compaction(
+                    trigger,
+                    metrics::CompactionOutcome::Error,
+                    duration_ms,
+                    0,
+                    0,
+                );
+                Err(error)
+            }
+        }
     }
 
     /// The pass of [`Self::compact_once`]: spans, then records, then the
     /// recount of hot spans. The caller holds the compaction gate.
-    async fn compact_pass(
-        &self,
-    ) -> Result<(Vec<String>, Vec<String>), tracelake_compact::CompactError> {
+    async fn compact_pass(&self) -> Result<CompactPass, tracelake_compact::CompactError> {
         // A pass that another compactor's lock file kept out of a namespace
         // or table has done everything else and says so with the lock
         // error. The rest of the pass still runs; the error is returned at
@@ -299,13 +350,15 @@ impl AppState {
             return Err(error);
         }
 
-        Ok((
-            entries.into_iter().map(|entry| entry.segment_id).collect(),
-            record_entries
+        let spans = entries.iter().map(|entry| entry.span_count).sum();
+        Ok(CompactPass {
+            segments: entries.into_iter().map(|entry| entry.segment_id).collect(),
+            record_segments: record_entries
                 .into_iter()
                 .map(|entry| entry.segment_id)
                 .collect(),
-        ))
+            spans,
+        })
     }
 
     /// Deletes the files of a local segment store that no manifest names and
@@ -522,10 +575,13 @@ fn is_ui_path(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Whether a path skips the bearer token check: the viewer and the two
-/// health probes.
+/// Whether a path skips the bearer token check: the viewer, the two health
+/// probes, and the metrics endpoint.
 fn is_public_path(path: &str) -> bool {
-    is_ui_path(path) || path == HEALTH_ROUTE || path == HEALTH_LIVE_ROUTE
+    is_ui_path(path)
+        || path == HEALTH_ROUTE
+        || path == HEALTH_LIVE_ROUTE
+        || path == metrics::METRICS_ROUTE
 }
 
 /// Read-shaped POST routes. Every other non-GET request needs a write grant.
@@ -717,6 +773,7 @@ async fn get_whoami(
 /// Builds the full API router.
 pub fn build_router(state: AppState) -> axum::Router {
     let auth_state = state.clone();
+    let metrics_state = Arc::clone(&state.metrics);
     axum::Router::new()
         .route("/v1/spans", axum::routing::post(ingest_handler::post_spans))
         .route(otlp::TRACES_ROUTE, axum::routing::post(otlp::post_traces))
@@ -788,10 +845,18 @@ pub fn build_router(state: AppState) -> axum::Router {
             axum::routing::get(health_handler::get_live),
         )
         .route(WHOAMI_ROUTE, axum::routing::get(get_whoami))
+        .route(
+            metrics::METRICS_ROUTE,
+            axum::routing::get(metrics::get_metrics),
+        )
         .route(UI_ROUTE, axum::routing::get(ui_handler::get_ui_index))
         .route("/ui/", axum::routing::get(ui_handler::get_ui_index))
         .route("/ui/{*path}", axum::routing::get(ui_handler::get_ui_file))
         .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            metrics_state,
+            metrics::record_request,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             auth_state,
             require_token,
@@ -4471,11 +4536,332 @@ mod tests {
 
     #[test]
     fn health_probes_are_public_and_only_their_exact_paths() {
-        for path in ["/health", "/health/live"] {
+        for path in ["/health", "/health/live", "/metrics"] {
             assert!(is_public_path(path), "{path}");
         }
-        for path in ["/health/", "/healthz", "/health/ready", "/v1/health"] {
+        for path in [
+            "/health/",
+            "/healthz",
+            "/health/ready",
+            "/v1/health",
+            "/metrics/",
+            "/metricsz",
+            "/v1/metrics",
+        ] {
             assert!(!is_public_path(path), "{path}");
+        }
+    }
+
+    async fn scrape_metrics(app: axum::Router) -> (axum::http::HeaderMap, String) {
+        let (status, headers, body) = call_raw(app, "GET", "/metrics", None).await;
+        assert_eq!(status, StatusCode::OK);
+        (
+            headers,
+            String::from_utf8(body).expect("metrics should be utf8"),
+        )
+    }
+
+    fn metric_value(text: &str, series: &str) -> u64 {
+        let prefix = format!("{series} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse().ok())
+            .unwrap_or_else(|| panic!("missing metric {series}\n{text}"))
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_serves_prometheus_text_and_is_public() {
+        let state = test_state().await;
+        state.db.hot_loaded().await.expect("hot store should load");
+        let app = build_router(state.with_api_token(Some("admin".to_string())));
+
+        let (headers, text) = scrape_metrics(app.clone()).await;
+        assert_eq!(
+            header(&headers, "content-type"),
+            crate::metrics::PROMETHEUS_CONTENT_TYPE
+        );
+        for family in [
+            "tracelake_requests_total",
+            "tracelake_request_duration_ms_total",
+            "tracelake_ingest_spans_written_total",
+            "tracelake_compaction_passes_total",
+            "tracelake_compaction_duration_ms_total",
+            "tracelake_compaction_spans_total",
+            "tracelake_compaction_segments_total",
+        ] {
+            assert!(
+                text.contains(&format!("# HELP {family} ")),
+                "missing HELP for {family}"
+            );
+            assert!(
+                text.contains(&format!("# TYPE {family} counter")),
+                "missing TYPE for {family}"
+            );
+        }
+        assert_eq!(
+            metric_value(&text, "tracelake_ingest_spans_written_total"),
+            0
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"ingest\",outcome=\"ok\"}"
+            ),
+            0
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_compaction_passes_total{trigger=\"manual\",outcome=\"ok\"}"
+            ),
+            0
+        );
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            let value = line.rsplit(' ').next().expect("metric line has a value");
+            value.parse::<u64>().expect("metric value should be a u64");
+        }
+
+        let (status, _, _) = call_raw(app.clone(), "GET", "/metrics/", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = call_raw(app, "GET", "/v1/namespaces", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn metrics_count_ingest_query_compaction_and_failures() {
+        let app = build_router(test_state().await);
+
+        let mut invalid = example_span("trace-1", "span-invalid", 0);
+        invalid.tenant_id.clear();
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [invalid] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let first = example_span("trace-1", "span-a", 1);
+        let second = example_span("trace-1", "span-b", 2);
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [first, second] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-1/default/trace-1",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(
+            app.clone(),
+            "GET",
+            "/v1/traces/tenantid-1/default/missing",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/traces/search",
+            Some(json!({
+                "tenant_id": "tenantid-1",
+                "namespace": "default",
+                "text_query": "("
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/traces/search",
+            Some(json!({ "tenant_id": "tenantid-1", "namespace": "default" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = call(app.clone(), "POST", "/v1/compact", None).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, text) = scrape_metrics(app).await;
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"ingest\",outcome=\"client_error\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"ingest\",outcome=\"ok\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(&text, "tracelake_ingest_spans_written_total"),
+            2
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"trace_fetch\",outcome=\"ok\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"trace_fetch\",outcome=\"client_error\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"search\",outcome=\"client_error\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"search\",outcome=\"ok\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_requests_total{operation=\"compact\",outcome=\"ok\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_compaction_passes_total{trigger=\"manual\",outcome=\"ok\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_compaction_spans_total{trigger=\"manual\"}"
+            ),
+            2
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_compaction_segments_total{trigger=\"manual\"}"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_count_a_failed_background_compaction() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let writer = tracelake_ingest::TraceLakeDb::open(Arc::clone(&store), "hot")
+            .await
+            .expect("writer should open");
+        writer
+            .put_span(&example_span("trace-1", "span-a", 1))
+            .await
+            .expect("span should write");
+        writer.flush().await.expect("writer should flush");
+        drop(writer);
+        let reader = tracelake_ingest::TraceLakeDb::open_read_only(Arc::clone(&store), "hot")
+            .await
+            .expect("reader should open");
+        let state = AppState::new(reader, store, BASE_PATH);
+        let app = build_router(state.clone());
+
+        assert!(matches!(
+            state.compact_once_background().await,
+            Err(tracelake_compact::CompactError::ReadOnly)
+        ));
+
+        let (_, text) = scrape_metrics(app).await;
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_compaction_passes_total{trigger=\"background\",outcome=\"error\"}"
+            ),
+            1
+        );
+        assert_eq!(
+            metric_value(
+                &text,
+                "tracelake_compaction_duration_ms_total{trigger=\"background\"}"
+            ),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_series_stay_bounded_and_exclude_tenant_identifiers() {
+        let app = build_router(test_state().await);
+        let (_, before) = scrape_metrics(app.clone()).await;
+        let before_series = before.lines().filter(|line| !line.starts_with('#')).count();
+
+        let mut first = example_span("trace-alpha", "span-one", 1);
+        first.tenant_id = "tenant-alpha".to_string();
+        first.namespace = "ns-one".to_string();
+        let mut second = example_span("trace-beta", "span-two", 2);
+        second.tenant_id = "tenant-beta".to_string();
+        second.namespace = "ns-two".to_string();
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [first, second] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        for uri in [
+            "/v1/traces/tenant-alpha/ns-one/trace-alpha",
+            "/v1/traces/tenant-beta/ns-two/trace-beta",
+        ] {
+            let (status, _) = call(app.clone(), "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+        }
+
+        let (_, after) = scrape_metrics(app).await;
+        let after_series = after.lines().filter(|line| !line.starts_with('#')).count();
+        assert_eq!(after_series, before_series, "series cardinality changed");
+        assert_eq!(
+            metric_value(&after, "tracelake_ingest_spans_written_total"),
+            2
+        );
+        for identifier in [
+            "tenant-alpha",
+            "tenant-beta",
+            "ns-one",
+            "ns-two",
+            "trace-alpha",
+            "trace-beta",
+            "span-one",
+            "span-two",
+            "tenantid-1",
+            "default",
+        ] {
+            assert!(
+                !after.contains(identifier),
+                "metrics leaked identifier {identifier}"
+            );
         }
     }
 

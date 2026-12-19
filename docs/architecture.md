@@ -105,8 +105,8 @@ once.
 One pass does this:
 
 1. Read all hot tombstones.
-2. Scan hot spans. Keep only keys above the namespace's manifest watermark and
-   not covered by a tombstone.
+2. Scan hot spans. Keep every hot span not covered by a tombstone; span
+   compaction keeps no watermark and ignores a legacy watermark.
 3. Group the survivors by `(tenant, namespace)` and then by `trace_id`.
 4. Split a group at trace boundaries when it reaches `TRACELAKE_COMPACT_MAX_SPANS`.
 5. Write the segment files, then publish the manifest with a generation check.
@@ -117,13 +117,17 @@ A pass publishes at most `TRACELAKE_COMPACT_MAX_SEGMENTS` segments. Work left
 over is picked up by the next pass. A single trace larger than the span limit
 stays in one segment.
 
-Record compaction is a parallel path with the same shape: watermark, one
-segment per table, manifest publish, hot-key delete, tombstone rewrite. It has
-no per-pass segment bound today.
+Record compaction is a parallel path with the same shape, except that it keeps
+a per-table watermark: one segment per table, manifest publish, hot-key delete,
+tombstone rewrite. It has no per-pass segment bound today.
 
-The watermark is the last storage key in the published chunk. It is stored in
-the manifest. A late span whose key falls below the watermark stays in the hot
-store and is served from there. That is a known limit, not a silent loss.
+Span compaction clears `watermark` to null in the manifest it publishes. A
+manifest written by an older compactor may still carry a watermark, but the
+span compactor ignores it: a late span that sorts below it is compacted on the
+next pass, and the old watermark is cleared. Record compaction stores the last
+compacted record key as the table manifest's watermark and reads only hot record
+keys above it, so a late record key at or below the watermark stays in the hot
+store and is served from there.
 
 Manifest publication carries a generation and an owner. A publisher must present
 the generation it read. S3 and the in-memory store use a conditional PUT, so a
@@ -262,11 +266,12 @@ column or a typed path entry.
 | Failure | Effect |
 |---|---|
 | Compaction crashes after writing files, before manifest publish | Orphan files. No reader sees the segment. The next pass writes a new segment. |
-| Compaction crashes after manifest publish, before hot-key delete | Both copies exist. The watermark skips the hot keys on the next pass; reads deduplicate. |
+| Compaction crashes after manifest publish, before hot-key delete | Both copies exist. The next pass finishes the pending hot-key deletion; reads deduplicate. |
 | Two writers publish one namespace | The conditional PUT rejects the stale generation on S3 and in-memory stores. On a local filesystem, the last writer wins; do not run two writers. |
 | Hot store is lost | Published segments remain readable. Spans that were only in the hot store are lost. |
 | Segment file is corrupted | The pack CRC, block CRC, or container CRC rejects it. The query returns an error; it does not return partial rows. |
-| Late span below the watermark | It stays in the hot store and remains readable there. It is not copied into a segment. |
+| Late span below a legacy watermark | It is compacted on the next span pass; the legacy watermark is ignored and cleared. |
+| Late record below a record manifest watermark | It stays in the hot store and remains readable there. It is not copied into a record segment. |
 
 ## Where to read next
 

@@ -51,15 +51,17 @@ docker compose up --build -d
 | Object storage | Local, S3, and GCS through `object_store` |
 | Auth | Optional admin token and tenant-scoped read or write tokens |
 | Limits | Request size, query timeout, per-tenant concurrency and rate, result limit cap |
-| Operations | `/health` and `/health/live` probes, graceful SIGTERM/Ctrl-C shutdown, Docker image |
+| Operations | `/health` and `/health/live` probes, `/metrics` Prometheus endpoint, graceful SIGTERM/Ctrl-C shutdown, Docker image |
 
 ## What is not ready
 
 These are known gaps, not hidden risks:
 
-- **Late keys below the watermark stay hot.** A span written after its trace's
-  compaction window remains readable in the hot store but is never copied into a
-  segment. There is no automatic recompaction of late data.
+- **Record compaction still uses a watermark.** Span compaction keeps no
+  watermark and compacts every hot span, including a late span that sorts below
+  a legacy manifest watermark. Record compaction still skips hot record keys at
+  or below a table manifest's watermark, so a late record key below it stays in
+  the hot store and remains readable there.
 - **GCS is configuration-tested only.** S3 was exercised against an
   S3-compatible emulator. A live GCS run is still required.
 - **Structural search reads whole packs.** A status or model filter is applied
@@ -282,14 +284,39 @@ new advisory. Remove an ignore when the graph accepts the fixed version.
   silent corruption unlikely.
 - Do not store regulated data until an audit story exists.
 
+## Operational metrics
+
+`GET /metrics` answers in Prometheus text format without a bearer token, like
+the health probes. Counters are process-local and reset on restart. Labels are
+fixed enums and never include tenant, namespace, trace, or span identifiers.
+
+- `tracelake_requests_total{operation,outcome}` counts requests for ingest,
+  OTLP ingest, compaction requests, trace fetch, search, span payload, span
+  aggregate, path schemas, table and record APIs, evals, deletes, retention, and
+  namespace listing. Outcomes are `ok`, `client_error`, or `server_error`.
+  Requests refused by auth are not counted.
+- `tracelake_request_duration_ms_total{operation}` sums handler durations.
+- `tracelake_ingest_spans_written_total` counts spans accepted by the span
+  ingest and OTLP endpoints.
+- `tracelake_compaction_passes_total{trigger,outcome}` counts manual and
+  background passes and failures, with
+  `tracelake_compaction_duration_ms_total{trigger}`,
+  `tracelake_compaction_spans_total{trigger}`, and
+  `tracelake_compaction_segments_total{trigger}` beside it.
+- Object-store request and byte counters are not exposed yet: the server passes
+  its object store directly to the query and compaction crates, and counting
+  those calls needs a wrapper across crates.
+
 ## Operational runbook
 
 ### Compaction is not keeping up
 
-Check the hot store size and the segment count. Raise
-`TRACELAKE_COMPACT_MAX_SEGMENTS` or lower `TRACELAKE_COMPACT_MAX_SPANS` so a
-pass finishes sooner. Compaction is single-threaded per process; a larger
-deployment needs partitioned namespaces or a future scheduler change.
+Check `tracelake_compaction_passes_total{trigger,outcome}` and
+`tracelake_compaction_duration_ms_total` on `/metrics`, the hot store size, and
+the segment count. Raise `TRACELAKE_COMPACT_MAX_SEGMENTS` or lower
+`TRACELAKE_COMPACT_MAX_SPANS` so a pass finishes sooner. Compaction is
+single-threaded per process; a larger deployment needs partitioned namespaces or
+a future scheduler change.
 
 ### Manifest conflict
 
