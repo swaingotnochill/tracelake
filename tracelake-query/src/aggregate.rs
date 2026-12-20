@@ -373,9 +373,14 @@ impl TraceLakeReader {
         let Some(predicate) = indexed_filter_predicate(filter) else {
             return Ok(None);
         };
+        let Ok(span_path) = tracelake_core::Path::parse(&predicate.path) else {
+            return Ok(None);
+        };
         let mut candidates: BTreeSet<String> = hot_spans
             .iter()
-            .filter(|span| !deleted.contains(&span.trace_id) && predicate.matches_span(span))
+            .filter(|span| {
+                !deleted.contains(&span.trace_id) && predicate.matches_span(span, &span_path)
+            })
             .map(|span| span.trace_id.clone())
             .collect();
         let (scanned, pruned) = match self

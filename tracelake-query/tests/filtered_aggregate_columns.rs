@@ -173,8 +173,8 @@ async fn indexed_filter_reads_columns_not_packs_or_unrelated_segments() {
 
     assert_eq!(result.rows[0]["count"], json!(2));
     assert_eq!(result.rows[0]["sum_cost_usd"], json!(3.0));
-    assert_eq!(result.scanned_segments, 2);
-    assert_eq!(result.pruned_segments, 0);
+    assert_eq!(result.scanned_segments, 1);
+    assert_eq!(result.pruned_segments, 1);
 }
 
 #[tokio::test]

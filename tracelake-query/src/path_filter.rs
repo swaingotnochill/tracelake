@@ -597,10 +597,16 @@ impl PathPredicate {
                 }
                 Some(docs)
             }
-            // `ne` needs a non-null value and value postings cannot answer
-            // absence or array membership; fall back to the exact scan.
-            PathOperator::Ne
-            | PathOperator::ContainsAny
+            PathOperator::Ne => {
+                let target = self.value.as_ref().and_then(PathScalar::from_json)?;
+                let present: BTreeSet<u32> = index.present_docs(&self.path)?.into_iter().collect();
+                let equal: BTreeSet<u32> = index
+                    .matching_docs(&self.path, PathComparison::Eq, &target)?
+                    .into_iter()
+                    .collect();
+                Some(present.difference(&equal).copied().collect())
+            }
+            PathOperator::ContainsAny
             | PathOperator::ContainsAll
             | PathOperator::Text
             | PathOperator::Contains => None,
@@ -619,6 +625,7 @@ impl PathPredicate {
                 self.op,
                 PathOperator::Exists
                     | PathOperator::Eq
+                    | PathOperator::Ne
                     | PathOperator::Gt
                     | PathOperator::Ge
                     | PathOperator::Lt
@@ -654,8 +661,16 @@ impl PathPredicate {
                 }
                 Some(docs)
             }
-            PathOperator::Ne
-            | PathOperator::ContainsAny
+            PathOperator::Ne => {
+                let target = self.value.as_ref().and_then(PathScalar::from_json)?;
+                let present = entry.column.distinct_docs();
+                let equal: BTreeSet<u32> = entry
+                    .matching_docs(PathComparison::Eq, &target)?
+                    .into_iter()
+                    .collect();
+                Some(present.difference(&equal).copied().collect())
+            }
+            PathOperator::ContainsAny
             | PathOperator::ContainsAll
             | PathOperator::Text
             | PathOperator::Contains => None,
@@ -674,6 +689,7 @@ impl PathPredicate {
                 self.op,
                 PathOperator::Exists
                     | PathOperator::Eq
+                    | PathOperator::Ne
                     | PathOperator::Gt
                     | PathOperator::Ge
                     | PathOperator::Lt
@@ -1646,7 +1662,7 @@ mod tests {
     }
 
     #[test]
-    fn ne_index_falls_back_when_missing_paths_match() {
+    fn ne_index_matches_only_present_unequal_docs() {
         let spans = vec![
             span(
                 "trace-unequal",
@@ -1679,14 +1695,26 @@ mod tests {
         );
         assert!(filter.matches_trace_spans(&refs));
         let index = PathIndex::from_spans(&spans).unwrap();
-        assert!(filter.matching_trace_ids(&index).is_none());
+        assert_eq!(
+            filter.matching_trace_ids(&index),
+            Some(
+                ["trace-unequal".to_string()]
+                    .into_iter()
+                    .collect::<BTreeSet<String>>()
+            )
+        );
         let PathFilter::Predicate(predicate) = filter else {
             panic!("expected one predicate");
         };
         let entry = index
             .entry("attributes.score")
             .expect("score path should be indexed");
-        assert!(predicate.matching_entry_docs(entry).is_none());
+        let docs = predicate
+            .matching_entry_docs(entry)
+            .expect("ne is answerable from one path entry");
+        assert!(docs.contains(&0));
+        assert!(!docs.contains(&1));
+        assert!(!docs.contains(&2));
     }
 
     #[test]

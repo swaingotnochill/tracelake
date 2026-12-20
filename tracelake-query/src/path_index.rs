@@ -315,10 +315,15 @@ mod tests {
             op: PathOperator::Ne,
             value: Some(json!(5)),
         });
-        assert!(matches!(
-            reader.lookup_path(segment, &unequal).await.unwrap(),
-            PathLookup::Unsupported
-        ));
+        match reader.lookup_path(segment, &unequal).await.unwrap() {
+            PathLookup::Found(slice) => assert_eq!(
+                slice.trace_ids,
+                ["trace-a".to_string(), "trace-c".to_string()]
+                    .into_iter()
+                    .collect()
+            ),
+            _ => panic!("expected a range-read path slice for ne"),
+        }
 
         let composed = PathFilter::And(vec![greater, missing]);
         assert!(matches!(
