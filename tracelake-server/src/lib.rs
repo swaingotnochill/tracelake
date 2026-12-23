@@ -6,6 +6,7 @@ pub mod ingest_handler;
 pub mod limits;
 pub mod metrics;
 pub mod namespace_handler;
+pub mod openapi;
 pub mod otlp;
 pub mod query_handler;
 pub mod serve;
@@ -582,6 +583,7 @@ fn is_public_path(path: &str) -> bool {
         || path == HEALTH_ROUTE
         || path == HEALTH_LIVE_ROUTE
         || path == metrics::METRICS_ROUTE
+        || path == openapi::ROUTE
 }
 
 /// Read-shaped POST routes. Every other non-GET request needs a write grant.
@@ -849,6 +851,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             metrics::METRICS_ROUTE,
             axum::routing::get(metrics::get_metrics),
         )
+        .route(openapi::ROUTE, axum::routing::get(openapi::get_openapi))
         .route(UI_ROUTE, axum::routing::get(ui_handler::get_ui_index))
         .route("/ui/", axum::routing::get(ui_handler::get_ui_index))
         .route("/ui/{*path}", axum::routing::get(ui_handler::get_ui_file))
@@ -4536,7 +4539,7 @@ mod tests {
 
     #[test]
     fn health_probes_are_public_and_only_their_exact_paths() {
-        for path in ["/health", "/health/live", "/metrics"] {
+        for path in ["/health", "/health/live", "/metrics", "/openapi.json"] {
             assert!(is_public_path(path), "{path}");
         }
         for path in [
@@ -4547,9 +4550,42 @@ mod tests {
             "/metrics/",
             "/metricsz",
             "/v1/metrics",
+            "/openapi.json/",
+            "/openapi",
+            "/v1/openapi.json",
         ] {
             assert!(!is_public_path(path), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn openapi_document_is_public_and_lists_the_api_paths() {
+        let app = build_router(test_state().await.with_api_token(Some("admin".to_string())));
+        let (status, headers, body) = call_raw(app, "GET", "/openapi.json", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            header(&headers, "content-type"),
+            crate::openapi::CONTENT_TYPE
+        );
+        let document: serde_json::Value =
+            serde_json::from_slice(&body).expect("openapi document should parse");
+        assert_eq!(document["openapi"], "3.1.0");
+        let paths = document["paths"]
+            .as_object()
+            .expect("openapi paths should be an object");
+        for path in [
+            "/v1/spans",
+            "/otlp/v1/traces",
+            "/v1/traces/search",
+            "/v1/spans/aggregate",
+            "/v1/traces/{tenant_id}/{namespace}/{trace_id}",
+            "/v1/tables/{tenant_id}/{namespace}",
+            "/v1/evals",
+        ] {
+            assert!(paths.contains_key(path), "missing OpenAPI path {path}");
+        }
+        assert!(paths.contains_key("/v1/namespaces/{tenant_id}/{namespace}/schema"));
+        assert!(paths.contains_key("/v1/tables/{tenant_id}/{namespace}/{table}/records"));
     }
 
     async fn scrape_metrics(app: axum::Router) -> (axum::http::HeaderMap, String) {

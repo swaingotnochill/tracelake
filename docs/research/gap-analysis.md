@@ -36,8 +36,8 @@ schema.
 | Vector search | Not implemented, out of scope | Not stated | Yes |
 | Auth and tenancy controls | None, keys are namespaced | Enterprise controls | Per-customer partitions |
 | Stateless services | Library plus one process | Yes | Yes |
-| OTLP and SDK ingestion | Not implemented | LangSmith clients | Braintrust clients |
-| Payload preview | Not implemented, full spans only | Not stated | Full spans |
+| OTLP and SDK ingestion | OTLP/HTTP protobuf and JSON; dependency-free Python client in `clients/python` | LangSmith clients | Braintrust clients |
+| Payload preview | 512-byte root input/output previews in search; full span payload endpoint | Not stated | Full spans |
 | Compression | SlateDB internal, raw JSON in packs | Vortex encoding | Tantivy and column encodings |
 
 Trace fetch is range-based as of the performance review: a lookup reads the
@@ -46,11 +46,11 @@ rather than segment size. See [benchmarks.md](../benchmarks.md#2026-10-31-range-
 
 ## Gaps that matter for alpha
 
-1. **Compaction is single-threaded and has no scheduler.** Span compaction now
-   compacts every hot span without a watermark and deletes those hot keys, so
-   repeat runs do no work and segments hold each record once. Record compaction
-   still keeps a per-table watermark, so late record keys at or below it stay in
-   the hot store. The first compaction still builds one segment from the whole
+1. **Compaction is single-threaded and has no scheduler.** Span and record
+   compaction now compact every hot key without a watermark, recover pending
+   hot deletes after a crash, and delete hot copies only when they still hold
+   the published value, so repeat runs do no work and late keys are compacted on
+   the next pass. The first compaction still builds one segment from the whole
    hot buffer.
 2. **Deletes are reclaimed on compaction.** Tombstones mask deleted rows, and
    compaction rewrites affected segments without them. Retention deletes by
@@ -61,8 +61,9 @@ rather than segment size. See [benchmarks.md](../benchmarks.md#2026-10-31-range-
 4. **One server, one process.** The architecture is stateless by construction,
    but the server still owns an in-process hot store. Running two servers against
    one object store is untested.
-5. **No OTLP or SDK.** Every client must speak the JSON API. This blocks the
-   common adoption path.
+5. **No SDKs beyond Python.** OTLP/HTTP ingest exists and a dependency-free
+   Python client is in `clients/python`; other languages still use the JSON API
+   or OTLP/HTTP.
 6. **Text search over hot data caches one index per namespace.** It rebuilds
    after a hot write. SmithDB and Brainstore index at L0 and in the WAL, so
    their first search after a write does not pay a full rebuild.
@@ -77,7 +78,7 @@ rather than segment size. See [benchmarks.md](../benchmarks.md#2026-10-31-range-
 - Multi-region replication. Object storage already handles durability.
 - Compression tuning. Packs store JSON. Zstd over pack blocks and Parquet
   encoding will close most of the size gap.
-- Payload preview so list queries do not deserialize multi-megabyte fields.
+- Payload previews are bounded to 512 bytes on list results; larger previews or richer UI cards are optional follow-ups.
 
 ## What to do next, in order
 

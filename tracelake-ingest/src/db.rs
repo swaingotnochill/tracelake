@@ -1086,6 +1086,52 @@ impl TraceLakeDb {
         .await
     }
 
+    /// Deletes the hot copies of records that compaction has published in a
+    /// segment. A key is deleted only while it still holds exactly the record
+    /// given: a record written again since then stays hot for the next
+    /// compaction, and one that is already gone is skipped. The hot write gate
+    /// is held across the check and the delete so a concurrent record write
+    /// cannot slip between them. Returns the number of keys deleted.
+    pub async fn delete_compacted_records(
+        &self,
+        records: &[(Vec<u8>, Record)],
+    ) -> Result<usize, IngestError> {
+        if records.is_empty() {
+            return Ok(0);
+        }
+        let HotHandle::Writer(db) = &*self.handle else {
+            return Err(IngestError::ReadOnly);
+        };
+        self.wait_ready().await?;
+        let gate = Arc::clone(&self.hot.gate).lock_owned().await;
+        let mut batch = WriteBatch::new();
+        let mut deleted = 0usize;
+        for (key, record) in records {
+            let Some(bytes) = db.get(key.clone()).await? else {
+                continue;
+            };
+            let unchanged =
+                serde_json::from_slice::<Record>(&bytes).is_ok_and(|current| current == *record);
+            if !unchanged {
+                continue;
+            }
+            batch.delete(key);
+            deleted += 1;
+        }
+        if deleted == 0 {
+            drop(gate);
+            return Ok(0);
+        }
+        self.hot.compactions.fetch_add(1, Ordering::Release);
+        let handle = db
+            .write_with_options(batch, &applied_write_options())
+            .await?;
+        self.record_write();
+        drop(gate);
+        wait_durable(db, handle.seqnum()).await?;
+        Ok(deleted)
+    }
+
     /// Reads every hot span of one (tenant, namespace) in key order. A
     /// writer reads its hot mirror; a read-only handle scans SlateDB.
     pub async fn get_namespace_spans(
@@ -1430,7 +1476,14 @@ impl TraceLakeDb {
         }
 
         merge_stats(&mut batch, tenant_id, namespace, spans_removed_now(0))?;
-        self.write_batch(batch).await
+        self.write_mirrored(|_| {
+            Ok(MirroredWrite {
+                batch,
+                changes: Vec::new(),
+                result: (),
+            })
+        })
+        .await
     }
 
     /// Reads one record by primary key.

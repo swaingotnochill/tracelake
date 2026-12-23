@@ -383,13 +383,15 @@ impl TraceLakeReader {
             })
             .map(|span| span.trace_id.clone())
             .collect();
+        let mut cold_candidates = BTreeSet::new();
         let (scanned, pruned) = match self
-            .extend_indexed_candidates(manifest, filter, &mut candidates)
+            .extend_indexed_candidates(manifest, filter, &mut cold_candidates)
             .await?
         {
             Some(counts) => counts,
             None => return Ok(None),
         };
+        candidates.extend(cold_candidates);
         candidates.retain(|trace_id| !deleted.contains(trace_id));
         if candidates.is_empty() {
             return Ok(Some(AggregateResult {
@@ -402,14 +404,18 @@ impl TraceLakeReader {
             .map(|manifest| manifest.segments.as_slice())
             .unwrap_or(&[]);
         // A path match in an older copy is not a match on the visible trace.
-        // Hot copies and multi-segment traces need the match-and-hydrate path.
-        if candidates
-            .iter()
-            .any(|trace_id| hot_spans.iter().any(|span| &span.trace_id == trace_id))
+        // Hot copies beside compacted segments and multi-segment traces need
+        // the match-and-hydrate path.
+        if !entries.is_empty()
+            && candidates
+                .iter()
+                .any(|trace_id| hot_spans.iter().any(|span| &span.trace_id == trace_id))
         {
             return Ok(None);
         }
-        let files = if entries.len() <= 1 {
+        let files = if entries.is_empty() {
+            Vec::new()
+        } else if entries.len() == 1 {
             let Some(entry) = entries.first() else {
                 return Ok(None);
             };
@@ -435,11 +441,21 @@ impl TraceLakeReader {
             };
             files
         };
+        let hot: Vec<Span> = hot_spans
+            .iter()
+            .filter(|span| !deleted.contains(&span.trace_id) && candidates.contains(&span.trace_id))
+            .cloned()
+            .collect();
+        let hot_parquet = if hot.is_empty() {
+            Vec::new()
+        } else {
+            vec![encode_parquet(&build_span_batch(&hot)?)?]
+        };
         let result = self
             .aggregate_files(
                 AggregateInput {
                     files,
-                    hot_parquet: Vec::new(),
+                    hot_parquet,
                     scanned_segments: scanned,
                     pruned_segments: pruned,
                     dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),

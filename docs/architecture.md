@@ -117,17 +117,17 @@ A pass publishes at most `TRACELAKE_COMPACT_MAX_SEGMENTS` segments. Work left
 over is picked up by the next pass. A single trace larger than the span limit
 stays in one segment.
 
-Record compaction is a parallel path with the same shape, except that it keeps
-a per-table watermark: one segment per table, manifest publish, hot-key delete,
-tombstone rewrite. It has no per-pass segment bound today.
+Record compaction is a parallel path with the same shape: one segment per
+table, manifest publish with the segment id in `hot_deletes_pending`, value-aware
+hot-key delete, pending-mark cleanup, and tombstone rewrite. It has no per-pass
+segment bound today.
 
-Span compaction clears `watermark` to null in the manifest it publishes. A
-manifest written by an older compactor may still carry a watermark, but the
-span compactor ignores it: a late span that sorts below it is compacted on the
-next pass, and the old watermark is cleared. Record compaction stores the last
-compacted record key as the table manifest's watermark and reads only hot record
-keys above it, so a late record key at or below the watermark stays in the hot
-store and is served from there.
+Both span and record compaction clear `watermark` to null in the manifest they
+publish. A manifest written by an older compactor may still carry a watermark,
+but the compactor ignores it: a late span or record key that sorts below it is
+compacted on the next pass, and the old watermark is cleared. A record's hot
+key is deleted only while it still equals the compacted record, so a newer
+record written during compaction stays hot for the next pass.
 
 Manifest publication carries a generation and an owner. A publisher must present
 the generation it read. S3 and the in-memory store use a conditional PUT, so a
@@ -173,7 +173,9 @@ POST /v1/traces/search
 The result is a list of `TraceSummary` objects, not full traces. A caller that
 needs payloads calls the fetch endpoint per trace.
 
-A structural search still reads whole packs for segments it cannot narrow. The
+A structural search over single-layer compacted traces reads segment summary
+tables, not trace packs. Traces split across segments or hot and compacted
+layers are still rebuilt from packs. The
 time filter prunes at the segment level. Status and model filters are applied
 after the pack is decoded. A path index removes most of that cost when the query
 has a path filter, because it returns candidate trace ids. A text index narrows
@@ -254,8 +256,9 @@ column or a typed path entry.
 - No multi-region replication.
 - No user accounts or attribute-based access control. Tenant tokens with read
   and write roles are optional.
-- No client SDK. Spans arrive over the JSON API or OTLP/HTTP; tables and evals
-  use the JSON API.
+- No client SDKs beyond Python. A dependency-free Python client covers spans,
+  search, aggregates, tables, records, evals, and OTLP; other clients use the
+  JSON API or OTLP/HTTP.
 - No cross-process multi-writer coordination. One writer owns the hot store;
   read-only replicas can serve reads beside it.
 - No automatic tiering to cheaper storage. The tier is recorded on the segment;
@@ -271,7 +274,7 @@ column or a typed path entry.
 | Hot store is lost | Published segments remain readable. Spans that were only in the hot store are lost. |
 | Segment file is corrupted | The pack CRC, block CRC, or container CRC rejects it. The query returns an error; it does not return partial rows. |
 | Late span below a legacy watermark | It is compacted on the next span pass; the legacy watermark is ignored and cleared. |
-| Late record below a record manifest watermark | It stays in the hot store and remains readable there. It is not copied into a record segment. |
+| Late record below a legacy record manifest watermark | It is compacted on the next record pass; the legacy watermark is ignored and cleared. |
 
 ## Where to read next
 

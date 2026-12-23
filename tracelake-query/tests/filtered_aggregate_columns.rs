@@ -431,3 +431,54 @@ async fn scopes_and_text_filters_fall_back_to_the_trace_pack() {
         .unwrap();
     assert_eq!(row_count(&text_result), 2);
 }
+
+#[tokio::test]
+async fn hot_only_indexed_filter_reads_hot_spans_without_a_manifest() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let db = TraceLakeDb::open_in_memory("/hot-only-filtered-columns")
+        .await
+        .unwrap();
+    db.put_spans(&[
+        span("win", "old", None, 1, json!({}), "old", 1.0),
+        span("win", "hit", None, 2, json!({"user_id": "bob"}), "new", 2.0),
+        span(
+            "other",
+            "only",
+            None,
+            3,
+            json!({"user_id": "alice"}),
+            "other",
+            4.0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let reader = TraceLakeReader::new(db, store, BASE_PATH);
+    let filter = predicate(
+        FilterScope::Any,
+        "attributes.user_id",
+        PathOperator::Ne,
+        Some(json!("alice")),
+    );
+    let result = reader
+        .aggregate_spans(
+            TENANT,
+            NAMESPACE,
+            &request(
+                filter,
+                &[],
+                vec![
+                    AggregateMetric::Count,
+                    AggregateMetric::Sum {
+                        field: "cost_usd".into(),
+                    },
+                ],
+            ),
+        )
+        .await
+        .expect("hot-only indexed aggregate should succeed");
+    assert_eq!(result.rows[0]["count"], json!(2));
+    assert_eq!(result.rows[0]["sum_cost_usd"], json!(3.0));
+    assert_eq!(result.scanned_segments, 0);
+    assert_eq!(result.pruned_segments, 0);
+}

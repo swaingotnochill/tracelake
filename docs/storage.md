@@ -114,11 +114,11 @@ read; a successful publish increments it. S3 and the in-memory store use a
 conditional PUT. A local filesystem falls back to a plain PUT, so concurrent
 writers on one directory are unsupported.
 
-The owner identifies the compactor process. Span compaction publishes a null
-watermark and compacts every hot span; a non-null watermark on a trace manifest
-is a legacy value that the span compactor ignores and clears. Record compaction
-sets the watermark to the last hot record key included in a table manifest and
-reads only keys above it.
+The owner identifies the compactor process. Span and record compaction both
+publish a null watermark and compact every hot key; a non-null watermark on
+either manifest is a legacy value that the compactor ignores and clears. Both
+use `hot_deletes_pending` to recover a crash between manifest publish and
+hot-key deletion.
 
 `deleted` holds ids that must stay hidden from older segments and from any hot
 copy that can reappear. After a rewrite, a tombstone is retained only while a

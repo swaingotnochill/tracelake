@@ -45,6 +45,10 @@ docker compose up --build -d
 | inspect-ai evals | `POST /v1/evals` |
 | Evaris eval archives | `examples/evaris-evals/ingest.py` reads extracted logs and zstd-compressed `.eval` archives |
 | Delete and retention | Trace and record tombstones, cutoff retention over hot and compacted traces |
+| Compaction | Span and record compaction leave no watermark; late keys are compacted on the next pass, and pending hot deletes recover after a crash |
+| Search and previews | Search results include bounded input/output previews with truncation flags; full payloads are fetched per span |
+| Client SDKs | TypeScript SDK generated from `openapi/tracelake.openapi.json` in `clients/typescript`; dependency-free Python client in `clients/python` |
+| OpenAPI contract | OpenAPI 3.1 document at `openapi/tracelake.openapi.json`, served publicly at `/openapi.json` |
 | Background compaction | `TRACELAKE_COMPACT_INTERVAL_MS`, plus `POST /v1/compact` |
 | Read-only serving | `TRACELAKE_READ_ONLY=1` |
 | OTLP ingest | `POST /otlp/v1/traces`, protobuf or JSON |
@@ -57,27 +61,31 @@ docker compose up --build -d
 
 These are known gaps, not hidden risks:
 
-- **Record compaction still uses a watermark.** Span compaction keeps no
-  watermark and compacts every hot span, including a late span that sorts below
-  a legacy manifest watermark. Record compaction still skips hot record keys at
-  or below a table manifest's watermark, so a late record key below it stays in
-  the hot store and remains readable there.
 - **GCS is configuration-tested only.** S3 was exercised against an
-  S3-compatible emulator. A live GCS run is still required.
-- **Structural search reads whole packs.** A status or model filter is applied
-  after the pack is decoded. Time bounds and path indexes reduce the number of
-  packs read; they do not make the remaining reads columnar.
-- **Filtered span aggregation reads packs.** Only an unfiltered aggregate reads
-  the Parquet columns.
-- **No client SDK.** Spans arrive through OTLP/HTTP or the JSON API; records,
-  queries, and evals use the JSON API.
-- **No threads, vector search, SQL, payload preview, or multi-region
-  replication.**
+  S3-compatible emulator. A live GCS run is still required if GCS is the
+  production store.
+- **Structural search hydrates layered traces from packs.** Status and model
+  filters on single-layer compacted traces are answered from segment summary
+  tables without reading trace packs. A trace split across several segments or
+  across hot and compacted layers is rebuilt from its trace packs, and legacy
+  segments without summaries build one from the pack once.
+- **Filtered span aggregation has a pack fallback.** Indexed single-span
+  `attributes.*` predicates read matching rows from segment `.columns` for cold
+  single-segment traces, and hot-only namespaces read the hot Parquet batch.
+  Hot-cold traces, multi-segment traces, and predicates that need span
+  attributes (`root`, `all`, `trace`, text, `contains`, negation) still hydrate
+  matching traces from packs. Both paths return exact results.
+- **No SDKs beyond Python and TypeScript.** The TypeScript SDK is generated
+  from the OpenAPI contract and the Python client covers spans, OTLP, search,
+  aggregates, path schemas, tables, records, evals, retention, and compaction.
+  Other clients use the JSON API (`openapi/tracelake.openapi.json`) or
+  OTLP/HTTP.
+- **No threads, vector search, SQL, or multi-region replication.**
 - **No TLS is built in.** Terminate TLS at a reverse proxy or platform, as in
   [deploy.md](deploy.md). Run one writer per data directory or bucket prefix and
   use read-only replicas beside it.
-- **No encryption at rest of its own.** Delegate it to the object store or the
-  local volume.
+- **No encryption at rest of its own.** Delegate it to the object store or an
+  encrypted local volume.
 
 ## Versioning
 
@@ -113,8 +121,8 @@ cargo kani -p tracelake-core -p tracelake-query
 cargo audit
 ```
 
-At the time of writing, `cargo test --workspace` reports 314 passing tests in
-15 suites. Record the count from the release run; do not copy this number.
+Record the test count from the release run in the dated verification report;
+do not copy a number from an older run.
 
 Then:
 

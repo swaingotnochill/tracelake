@@ -100,10 +100,14 @@ compacted (regression test
 publish and delete leaves duplicates; the next pass finishes the
 `hot_deletes_pending` list and reads merge copies by span id.
 
-Record compaction still stores the last compacted record key as the table
-manifest's watermark. It reads only hot record keys strictly above that
-watermark, so a late record key at or below it stays hot: it is readable, but
-it is not copied into a record segment.
+Record compaction keeps no watermark either. It records each published
+segment in the table manifest's `hot_deletes_pending` list, deletes a hot record
+only while it still equals the published record, clears the pending mark, and
+clears any legacy watermark. A late record key below an old watermark is
+compacted on the next pass. Regression tests include
+`a_late_record_below_the_old_watermark_is_compacted`,
+`a_crash_after_publish_does_not_duplicate_a_record`, and
+`a_crash_between_publish_and_delete_keeps_a_newer_record`.
 
 ### Manifest fence
 
@@ -132,10 +136,12 @@ rate below 5% at the 1% target.
 
 ### Stats pruning
 
-A trace segment prunes on time bounds only. Status and model are applied after
-the pack is decoded. A path predicate prunes on per-path min and max before the
-pack is read. A record segment prunes on per-field bounds and on up to 64
-distinct string values.
+A trace segment prunes on time bounds and manifest status, model, tag, span
+type, and score statistics. Single-layer compacted traces are decided from the
+segment summary table without reading the trace pack. A trace split across
+segments or hot and compacted layers is rebuilt from its trace packs. A path
+predicate prunes on per-path min and max before the pack is read. A record
+segment prunes on per-field bounds and on up to 64 distinct string values.
 
 The pruning law is one-directional: if a segment is pruned, no row in it can
 match. A missing bound never prunes. A path bound is never compared across
@@ -196,8 +202,12 @@ them in a DataFusion `SessionContext`, and run one SQL statement.
 
 - Unfiltered span aggregation reads the segment `.columns` files plus a
   temporary batch for hot spans.
-- Filtered span aggregation collects matching traces through the path index,
-  then builds a temporary batch from their spans. It does not read `.columns`.
+- Filtered span aggregation uses segment `.columns` for an indexed single-span
+  `attributes.*` predicate over a cold single-segment trace or a hot-only
+  namespace. It filters candidate trace ids and requested columns in Parquet.
+  Hot-cold traces, multi-segment traces, and predicates needing span attributes
+  collect matching traces through the path index and build a temporary batch
+  from their spans; both paths return exact results.
 - Record aggregation reads the table's `.columns` files plus a hot batch.
 - A `NOT IN (SELECT id FROM tombstones)` clause removes deleted ids.
 - A `ROW_NUMBER()` over `(trace_id, span_id)` or the record primary key keeps

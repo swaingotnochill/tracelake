@@ -1,0 +1,39 @@
+name: Publish TypeScript SDK
+
+# Publishes @tracelake/client from clients/typescript using npm trusted
+# publishing (OIDC). Configure the package on npmjs.com with Trusted Publisher
+# repository and workflow filename `publish-ts-sdk.yml` before tagging.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "ts-sdk-v*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      - name: Verify generated SDK is current
+        working-directory: clients/typescript
+        run: |
+          npm ci
+          npm run generate
+          git diff --exit-code -- src/generated
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Publish
+        working-directory: clients/typescript
+        run: npm publish --access public

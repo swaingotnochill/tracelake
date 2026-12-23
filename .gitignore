@@ -8,3 +8,7 @@ todo/
 
 # Python caches.
 __pycache__/
+
+# Client dependencies and build output.
+clients/typescript/node_modules/
+clients/typescript/dist/

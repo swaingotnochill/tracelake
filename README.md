@@ -214,17 +214,19 @@ and their caveats are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Status and limits
 
-Implemented: ingest, trace fetch, structural and full-text search, path
-filters, trace rollups, Parquet aggregation, typed tables with schema evolution,
-inspect-ai eval ingest, deletes, retention, background compaction, fenced
-manifests, crash-safe manifest locking and orphan cleanup, read-only serving,
-optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, operational metrics
-at `/metrics`, and the web viewer.
+Implemented: ingest, trace fetch, structural and full-text search with bounded
+previews, path filters, trace rollups, Parquet aggregation, typed tables with
+schema evolution, inspect-ai eval ingest, deletes, retention, crash-safe span
+and record compaction with no late-key watermark, fenced manifests, read-only
+serving, optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, operational
+metrics at `/metrics`, an OpenAPI 3.1 contract at `openapi/tracelake.openapi.json`
+(served at `/openapi.json`), a generated TypeScript SDK in `clients/typescript`,
+a dependency-free Python client in `clients/python`, and the web viewer.
 
-Known gaps: GCS is configuration-tested only; record compaction still keeps a
-watermark so late record keys below it stay hot; some filtered aggregation
-paths read whole packs; no multi-region replication or vector search. The full
-list and release criteria are in [docs/release.md](docs/release.md).
+Known gaps: GCS is configuration-tested only; some filtered span aggregation and
+layered-trace search paths read whole packs; no multi-region replication,
+vector search, or SDKs beyond Python. The full list and release criteria are in
+[docs/release.md](docs/release.md).
 
 Chaos tests:
 

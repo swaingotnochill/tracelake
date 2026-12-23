@@ -53,6 +53,7 @@
 <h1 id="http-api">HTTP API</h1>
 <p>TraceLake serves traces, custom path schemas, typed tables, eval logs, and aggregation over one HTTP API. The default address is <code>127.0.0.1:8080</code>.</p>
 <p>All request and response bodies are JSON. Error bodies have the shape <code>{"error":"message"}</code>. Timestamps are RFC 3339 strings in UTC. Token counts and costs are numbers.</p>
+<p>The OpenAPI 3.1 contract is checked in at <a href="../openapi/tracelake.openapi.json"><code>openapi/tracelake.openapi.json</code></a> and served as public <code>GET /openapi.json</code>. Clients are in <a href="../clients/typescript/README.md">clients/typescript</a> (generated with <code>@hey-api/openapi-ts</code>) and <a href="../clients/python/README.md">clients/python</a>.</p>
 <h2 id="authentication">Authentication</h2>
 <p>Authentication is optional. With neither token variable set, the server trusts the network. It binds to loopback by default regardless of auth.</p>
 <table><thead><tr><th>Variable</th><th>Meaning</th></tr></thead><tbody><tr><td><code>TRACELAKE_API_TOKEN</code></td><td>Admin bearer token. Required on every route when set. Reaches every tenant.</td></tr><tr><td><code>TRACELAKE_TENANT_TOKENS</code></td><td>Comma-separated <code>tenant:token[:read]</code> grants.</td></tr></tbody></table>
@@ -153,34 +154,62 @@
   "tenant_id": "acme",
   "namespace": "prod",
   "time_start": "2026-10-01T00:00:00Z",
-  "time_end": "2026-10-02T00:00:00Z",
-  "status": "error",
+  "status": ["error", "timeout"],
   "model": "gpt-4o",
   "text_query": "hallucination",
-  "include_paths": ["attributes.user_id", "trace.max_score"],
-  "limit": 100
+  "sort": {"by": "cost", "order": "desc"},
+  "limit": 50
 }</code></pre>
-<p>Every filter is optional. The tenant and namespace are required.</p>
-<table><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>time_start</code></td><td>timestamp</td><td>Inclusive lower bound on span start time</td></tr><tr><td><code>time_end</code></td><td>timestamp</td><td>Inclusive upper bound on span start time</td></tr><tr><td><code>status</code></td><td><code>ok</code>, <code>error</code>, <code>timeout</code></td><td>Span status</td></tr><tr><td><code>model</code></td><td>string</td><td>Exact span model</td></tr><tr><td><code>text_query</code></td><td>string</td><td>Tantivy query over span name, input, output, and error</td></tr><tr><td><code>filter</code></td><td>path filter</td><td>Predicate tree over custom paths</td></tr><tr><td><code>include_paths</code></td><td>string array</td><td>Paths to project into each summary</td></tr><tr><td><code>limit</code></td><td>integer</td><td>Maximum traces to return. Default 100.</td></tr></tbody></table>
-<p>A span matches when it satisfies every set filter. A trace matches when at least one of its spans matches. A path filter is evaluated against the whole trace according to its scope, then the structural filters select the matching spans inside that trace.</p>
-<p><code>text_query</code> uses Tantivy query syntax. A term that appears in any of the four indexed fields matches. The text filter is combined with the structural filters.</p>
-<p>Response: an array of summaries.</p>
-<pre><code class="language-json">[
-  {
-    "trace_id": "trace-1",
-    "span_count": 5,
-    "matched_spans": 1,
-    "first_match_time": "2026-10-01T12:00:00Z",
-    "last_match_time": "2026-10-01T12:00:00Z",
-    "models": ["gpt-4o"],
-    "error": "model timeout",
-    "paths": {
-      "attributes.user_id": ["u1"],
-      "trace.max_score": [0.95]
+<p>Every filter is optional. <code>tenant_id</code> and <code>namespace</code> are required, and unknown fields are rejected.</p>
+<table><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>time_start</code>, <code>time_end</code></td><td>timestamp</td><td>Inclusive trace-start bounds</td></tr><tr><td><code>status</code></td><td>string or array</td><td><code>ok</code>, <code>error</code>, or <code>timeout</code></td></tr><tr><td><code>model</code> / <code>models</code></td><td>string or array</td><td>A span used this exact model</td></tr><tr><td><code>span_type</code> / <code>span_types</code></td><td>string or array</td><td>A span has this type (<code>llm</code>, <code>tool</code>, <code>retriever</code>, <code>agent</code>, <code>chain</code>, <code>eval</code>, <code>system</code>, or <code>custom:&amp;lt;name&amp;gt;</code>)</td></tr><tr><td><code>tag</code> / <code>tags</code></td><td>string or array</td><td>A span carries this tag</td></tr><tr><td><code>root_name_prefix</code></td><td>string or array</td><td>Root span name starts with a prefix</td></tr><tr><td><code>span_latency_ms</code>, <code>trace_latency_ms</code></td><td>range</td><td>Span or trace duration in milliseconds</td></tr><tr><td><code>span_cost_usd</code>, <code>trace_cost_usd</code></td><td>range</td><td>Span or trace cost in USD</td></tr><tr><td><code>scores</code></td><td>array</td><td><code>{"name", "scope": "span" or "trace", "min", "max"}</code>; every entry must match</td></tr><tr><td><code>text_query</code></td><td>string</td><td>Tantivy query over span name, input, output, and error</td></tr><tr><td><code>filter</code></td><td>path filter</td><td>Predicate tree over custom paths</td></tr><tr><td><code>sort</code></td><td>object</td><td><code>by</code>: <code>date</code> (default), <code>duration</code>, <code>cost</code>, <code>tokens</code>, <code>errors</code>, or <code>score</code>; <code>order</code>: <code>desc</code> (default) or <code>asc</code>; optional <code>score_name</code></td></tr><tr><td><code>limit</code></td><td>integer</td><td>Page size, default 50, maximum 1000</td></tr><tr><td><code>cursor</code></td><td>string</td><td><code>next_cursor</code> from the previous page</td></tr></tbody></table>
+<p>A range is <code>{"min": number, "max": number}</code> with either end optional. A trace matches when at least one span satisfies every structural filter. A path filter is evaluated against the whole trace according to its scope. <code>text_query</code> uses Tantivy query syntax and combines with the structural filters.</p>
+<p>Single-layer compacted traces are decided from segment summary tables without reading trace packs. Traces split across several segments or hot and compacted layers are rebuilt from their trace packs.</p>
+<p>Response:</p>
+<pre><code class="language-json">{
+  "traces": [
+    {
+      "trace_id": "trace-1",
+      "start_time": "2026-10-01T12:00:00Z",
+      "end_time": "2026-10-01T12:00:00.812Z",
+      "duration_ms": 812.0,
+      "status": "error",
+      "span_count": 5,
+      "error_count": 1,
+      "tokens": 1200,
+      "cost_usd": 0.42,
+      "models": ["gpt-4o"],
+      "tags": ["prod"],
+      "span_types": ["agent", "llm"],
+      "scores": [{"name": "quality", "min": 0.2, "max": 0.9, "count": 3}],
+      "first_error": {
+        "span_id": "span-2",
+        "name": "completion",
+        "message": "model timeout"
+      },
+      "root": {
+        "span_id": "span-1",
+        "name": "agent",
+        "span_type": "agent",
+        "status": "error",
+        "start_time": "2026-10-01T12:00:00Z",
+        "end_time": "2026-10-01T12:00:00.812Z",
+        "duration_ms": 812.0,
+        "input_preview": "{\"prompt\":\"hello\"}",
+        "input_truncated": false,
+        "output_preview": null,
+        "output_truncated": false
+      }
     }
-  }
-]</code></pre>
-<p>Results are ordered by <code>last_match_time</code>, newest first, then by <code>trace_id</code>. <code>span_count</code> counts every span in the trace after hot/cold deduplication. <code>matched_spans</code> counts only spans that satisfy the structural filters.</p>
+  ],
+  "next_cursor": null,
+  "total": 1,
+  "total_capped": false,
+  "segments_total": 4,
+  "segments_pruned": 2,
+  "segments_examined": 2,
+  "hot_traces": 0
+}</code></pre>
+<p><code>total</code> is exact up to 10000; above that <code>total_capped</code> is true. Previews are bounded to 512 bytes of display text; use <code>GET /v1/traces/{tenant}/{namespace}/{trace}/spans/{span_id}/payload</code> for the full input and output. Traces without a value sort last in both orders, and ties are broken by <code>trace_id</code> ascending.</p>
 <h2 id="aggregate-spans">Aggregate spans</h2>
 <pre><code>POST /v1/spans/aggregate</code></pre>
 <pre><code class="language-json">{
@@ -203,7 +232,7 @@
   "limit": 100
 }</code></pre>
 <p><code>group_by</code> names span columns or materialized attribute paths. <code>metrics</code> accepts <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>p50</code>, <code>p95</code>, and <code>p99</code>. A numeric metric needs a numeric field.</p>
-<p>The filter is optional. When set, it selects whole traces; every span of a matching trace is aggregated. A filter on a path that is not materialized still works because the spans are read from the pack, but it is slower than the unfiltered column scan.</p>
+<p>The filter is optional. When set, it selects whole traces; every span of a matching trace is aggregated. An indexed single-span <code>attributes.*</code> predicate over cold single-segment traces, or over a hot-only namespace, reads the segment <code>.columns</code> or hot Parquet directly. Hot-cold traces, multi-segment traces, and predicates that need span attributes still work by hydrating the matching traces from their packs; both paths return exact results.</p>
 <p>Response:</p>
 <pre><code class="language-json">{
   "rows": [

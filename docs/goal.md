@@ -61,11 +61,38 @@ that instance, and record the endpoint and operator steps.
 | P0 | Public deployment and backup/restore drill | Health, auth, TLS, ingest, query, UI, restart, restore, and upgrade are demonstrated against the chosen host |
 | P0 | Release checks and first tag | CI checks, Kani, audit, smoke benchmark, D1 subset, schema tour, and container smoke all recorded on the tag commit |
 | P1 | GCS is configuration-tested only | One live GCS bucket passes ingest, compact, fetch, search, and delete smoke tests |
-| P2 | Client SDK or ingestion ergonomics | Evaris and other clients have a documented, tested way to ingest spans and eval records beyond raw HTTP |
-| P2 | Payload preview | Search lists can show bounded input/output previews without fully deserializing multi-megabyte spans |
 | Out of scope | Vector search, SQL, multi-region replication, built-in TLS, its own encryption at rest | Revisit only when a concrete consumer needs it |
 
-### 4. Operational metrics and span late keys: done
+### 4. Release gaps closed: done
+
+- **Record compaction late keys and crash recovery.** Record compaction now
+  keeps no watermark, records published segments in `hot_deletes_pending`,
+  deletes a hot record only while it still equals the published record, and
+  clears legacy watermarks. Tests cover late keys, crash after publish without
+  duplication, and crash between publish and delete keeping a newer record.
+- **Payload preview.** Search results already included bounded root
+  `input_preview`/`output_preview` fields (512 bytes with truncation flags);
+  `docs/api.md` now documents the current search request/response shape and the
+  full-payload endpoint.
+- **Structural search columns path.** Single-layer compacted traces are searched
+  through segment summary tables without reading trace packs; a regression test
+  deletes trace packs and still answers status and model filters. Layered traces
+  still hydrate from packs and are documented as such.
+- **Filtered span aggregation fast path.** Indexed single-span `attributes.*`
+  predicates read segment `.columns` for cold single-segment traces and hot
+  Parquet for hot-only namespaces; hot-cold, multi-segment, and span-attribute
+  predicates keep the exact pack fallback.
+- **Client SDKs and contract.** `openapi/tracelake.openapi.json` is the OpenAPI
+  3.1 contract served at public `GET /openapi.json`. `clients/typescript` is
+  generated from it with `@hey-api/openapi-ts` and wraps it with
+  `createTraceLakeClient`; `clients/python` is a dependency-free Python client.
+  Both have mock-transport tests for auth, JSON bodies, URL encoding, errors,
+  pagination, records, evals, and metrics.
+- **TLS and encryption at rest** remain deployment controls for v0.1: terminate
+  TLS at a reverse proxy or platform and enable encryption on the volume or
+  object store.
+
+### 5. Operational metrics and span late keys: done
 
 - Operational metrics live in `tracelake-server/src/metrics.rs` and are served
   at public `GET /metrics` in Prometheus text format with fixed-label, bounded
@@ -75,16 +102,14 @@ that instance, and record the endpoint and operator steps.
   identifier is used as a label. Object-store request and byte counters are not
   covered yet and the reason is documented in `docs/api.md` and
   `docs/release.md`.
-- Span compaction compacts every hot span without a span watermark and clears a
-  legacy manifest watermark; the regression test
-  `a_span_that_sorts_below_the_old_watermark_is_compacted` passes. Stale docs
-  claiming span late keys stay hot were corrected; record compaction still
-  keeps a per-table watermark and is documented as such.
+- Span and record compaction compact every hot key without a watermark and
+  clear any legacy manifest watermark; regression tests cover span and record
+  late keys plus crash recovery of pending hot deletes.
 - Tests cover the endpoint shape and content type, public auth behavior,
   ingest/query/compaction counters, failure counters, and fixed cardinality
   without identifier labels.
 
-### 5. Performance backlog
+### 6. Performance backlog
 
 Every item starts with a recorded baseline and a named metric. Use the harness
 and reporting rules in [benchmarks.md](benchmarks.md).
@@ -116,6 +141,23 @@ and reporting rules in [benchmarks.md](benchmarks.md).
    commit each verified unit with its evidence.
 
 ## Progress log
+
+### 2026-12-23
+
+- Closed the record-compaction late-key gap: `collect_record_groups` no longer
+  filters by the table watermark; published segments are recovered through
+  `hot_deletes_pending`; hot record deletion is value-aware and serialized with
+  record writes so a newer record survives; legacy watermarks are cleared.
+- Extended indexed path-filtered span aggregation to hot-only namespaces.
+- Added a trace-search test proving status/model filters work after trace packs
+  are deleted, and updated the Python SDK (`clients/python`), API docs, release
+  limits, architecture, internals, storage, and durability docs to reflect the
+  current implementation.
+- Added the OpenAPI 3.1 contract (`openapi/tracelake.openapi.json`) served at
+  `GET /openapi.json`, generated the TypeScript SDK in `clients/typescript`
+  with `@hey-api/openapi-ts`, added an npm trusted-publishing workflow, and
+  updated the API documentation to match the current search response shape and
+  previews.
 
 ### 2026-12-20
 

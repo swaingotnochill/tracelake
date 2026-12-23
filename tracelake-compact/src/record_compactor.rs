@@ -6,7 +6,7 @@ use crate::manifest_writer::{ManifestHold, publish_held, read_record_manifest};
 use crate::record_stats_writer::build_record_stats;
 use crate::schema_store::{put_schema_with, read_schema};
 use slatedb::object_store::{ObjectStore, path::Path};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tracelake_core::{
     Record, SegmentEntry, SegmentFile, SegmentFileKind, SegmentManifest, TableSchema, Tombstone,
@@ -25,16 +25,14 @@ pub struct RecordGroup {
     pub records: Vec<Record>,
 }
 
-/// Groups hot records by table, skipping keys at or below each table's
-/// watermark, and returns the last kept key per group.
+/// Groups every hot record by table, skipping records with a tombstone.
 pub async fn collect_record_groups(
     db: &TraceLakeDb,
     store: &Arc<dyn ObjectStore>,
     base_path: &str,
     deleted: &HashMap<(String, String, String), HashSet<String>>,
-) -> Result<Vec<(RecordGroup, String)>, CompactError> {
-    let mut groups: Vec<(RecordGroup, String)> = Vec::new();
-    let mut known: HashMap<(String, String, String), Option<String>> = HashMap::new();
+) -> Result<Vec<RecordGroup>, CompactError> {
+    let mut groups: Vec<RecordGroup> = Vec::new();
 
     for stored in db.scan_all_records().await? {
         let location = (
@@ -51,28 +49,7 @@ pub async fn collect_record_groups(
             continue;
         }
 
-        if !known.contains_key(&location) {
-            let manifest = read_record_manifest(
-                store,
-                base_path,
-                &stored.tenant_id,
-                &stored.namespace,
-                &stored.table,
-            )
-            .await?;
-            known.insert(
-                location.clone(),
-                manifest.and_then(|manifest| manifest.watermark),
-            );
-        }
-
-        if let Some(watermark) = known.get(&location).and_then(Option::as_deref)
-            && stored.key.as_str() <= watermark
-        {
-            continue;
-        }
-
-        let same_group = groups.last().is_some_and(|(group, _)| {
+        let same_group = groups.last().is_some_and(|group| {
             group.tenant_id == stored.tenant_id
                 && group.namespace == stored.namespace
                 && group.table == stored.table
@@ -91,21 +68,17 @@ pub async fn collect_record_groups(
                 table: stored.table.clone(),
             })?;
 
-            groups.push((
-                RecordGroup {
-                    tenant_id: stored.tenant_id.clone(),
-                    namespace: stored.namespace.clone(),
-                    table: stored.table.clone(),
-                    schema,
-                    records: Vec::new(),
-                },
-                stored.key.clone(),
-            ));
+            groups.push(RecordGroup {
+                tenant_id: stored.tenant_id.clone(),
+                namespace: stored.namespace.clone(),
+                table: stored.table.clone(),
+                schema,
+                records: Vec::new(),
+            });
         }
 
-        if let Some((group, last)) = groups.last_mut() {
+        if let Some(group) = groups.last_mut() {
             group.records.push(stored.record);
-            *last = stored.key;
         }
     }
 
@@ -157,29 +130,30 @@ impl RecordCompactor {
         .await
     }
 
-    /// Compacts every hot record above its table's watermark, applies
-    /// tombstones, and returns the segments written. A pass ends by
-    /// rewriting the segments of every stored table whose manifest still
-    /// lists deleted records and that the pass did not visit: the state a
-    /// crash leaves between the publish of the tombstones and the end of
-    /// the rewrite. That costs one listing per stored namespace and one
-    /// manifest read per stored table in every pass. A table in which that
-    /// sweep fails, or which another compactor's lock file refuses, is left
-    /// alone for the pass, as [`crate::Compactor::compact`] describes for
-    /// namespaces.
+    /// Compacts every hot record, applies tombstones, and returns the segments
+    /// written. A pass first finishes any hot-key deletion a crash
+    /// interrupted: segments named by a manifest's `hot_deletes_pending` have
+    /// their hot copies removed while they still hold the published record.
+    /// It ends by rewriting the segments of every stored table whose manifest
+    /// still lists deleted records and that the pass did not visit. A table
+    /// in which a sweep fails is reported and left alone for the pass, as
+    /// [`crate::Compactor::compact`] describes for namespaces.
     pub async fn compact(&self, db: &TraceLakeDb) -> Result<Vec<SegmentEntry>, CompactError> {
         if self.local.as_ref().is_some_and(LocalManifests::is_retired) {
             return Err(CompactError::Retired);
         }
+        let stored = self.stored_tables().await?;
+        let mut set_aside = SetAside::default();
+        self.finish_hot_deletes(db, &stored, &mut set_aside).await;
+
         let tombstones = self.collect_tombstones(db).await?;
         let deleted = deleted_ids(&tombstones);
         let groups = collect_record_groups(db, &self.store, &self.base_path, &deleted).await?;
 
         let mut written = Vec::with_capacity(groups.len());
-        let mut handled: HashSet<(String, String, String)> = HashSet::new();
-        let mut set_aside = SetAside::default();
+        let mut handled: BTreeSet<(String, String, String)> = BTreeSet::new();
 
-        for (group, watermark) in &groups {
+        for group in &groups {
             let location = (
                 group.tenant_id.clone(),
                 group.namespace.clone(),
@@ -192,10 +166,7 @@ impl RecordCompactor {
                 .get(&location)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            match self
-                .compact_group(db, group, watermark, table_tombstones)
-                .await
-            {
+            match self.compact_group(db, group, table_tombstones).await {
                 Ok(entry) => {
                     written.push(entry);
                     handled.insert(location);
@@ -219,33 +190,129 @@ impl RecordCompactor {
             }
         }
 
-        for (tenant_id, namespace) in
-            crate::list_namespace_dirs(&self.store, &self.base_path, None).await?
-        {
-            let tables =
-                crate::list_table_dirs(&self.store, &self.base_path, &tenant_id, &namespace).await;
-            let tables = match tables {
-                Ok(tables) => tables,
-                Err(error) => {
-                    eprintln!(
-                        "compaction leaves the tables of {tenant_id}/{namespace} alone in this pass: {error}"
-                    );
-                    continue;
-                }
-            };
-            for table in tables {
-                let location = (tenant_id.clone(), namespace.clone(), table);
-                if handled.contains(&location) || set_aside.contains(&location) {
-                    continue;
-                }
-                if let Err(error) = self.finish_rewrite(db, &location).await {
-                    let label = format!("table {}/{}/{}", location.0, location.1, location.2);
-                    set_aside.after_sweep(location, &label, error);
-                }
+        for location in stored.difference(&handled) {
+            if set_aside.contains(location) {
+                continue;
+            }
+            if let Err(error) = self.finish_rewrite(db, location).await {
+                let label = format!("table {}/{}/{}", location.0, location.1, location.2);
+                set_aside.after_sweep(location.clone(), &label, error);
             }
         }
 
         set_aside.finish(written)
+    }
+
+    /// Every table directory under the configured segment root.
+    async fn stored_tables(&self) -> Result<BTreeSet<(String, String, String)>, CompactError> {
+        let mut tables = BTreeSet::new();
+        for (tenant_id, namespace) in
+            crate::list_namespace_dirs(&self.store, &self.base_path, None).await?
+        {
+            match crate::list_table_dirs(&self.store, &self.base_path, &tenant_id, &namespace).await
+            {
+                Ok(found) => {
+                    for table in found {
+                        tables.insert((tenant_id.clone(), namespace.clone(), table));
+                    }
+                }
+                Err(error) => {
+                    eprintln!(
+                        "compaction leaves the tables of {tenant_id}/{namespace} alone in this pass: {error}"
+                    );
+                }
+            }
+        }
+        Ok(tables)
+    }
+
+    /// Finishes the pending hot key deletions of every stored table.
+    async fn finish_hot_deletes(
+        &self,
+        db: &TraceLakeDb,
+        stored: &BTreeSet<(String, String, String)>,
+        set_aside: &mut SetAside<(String, String, String)>,
+    ) {
+        for location in stored {
+            if let Err(error) = self.finish_table_hot_deletes(db, location).await {
+                let label = format!("table {}/{}/{}", location.0, location.1, location.2);
+                set_aside.after_sweep(location.clone(), &label, error);
+            }
+        }
+    }
+
+    /// Deletes the hot copies of every segment named by one table's pending
+    /// deletion marks, then clears those marks.
+    async fn finish_table_hot_deletes(
+        &self,
+        db: &TraceLakeDb,
+        location: &(String, String, String),
+    ) -> Result<(), CompactError> {
+        let (tenant_id, namespace, table) = location;
+        let pending =
+            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table)
+                .await?
+                .is_some_and(|manifest| !manifest.hot_deletes_pending.is_empty());
+        if !pending {
+            return Ok(());
+        }
+        let hold = self.hold(tenant_id, namespace, table).await?;
+        let Some(manifest) =
+            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?
+        else {
+            return Ok(());
+        };
+        if manifest.hot_deletes_pending.is_empty() {
+            return Ok(());
+        }
+        let schema = read_schema(&self.store, &self.base_path, tenant_id, namespace, table)
+            .await?
+            .ok_or_else(|| CompactError::SchemaNotFound {
+                table: table.clone(),
+            })?;
+        for segment_id in &manifest.hot_deletes_pending {
+            let Some(entry) = manifest
+                .segments
+                .iter()
+                .find(|entry| &entry.segment_id == segment_id)
+            else {
+                continue;
+            };
+            let records = self.read_pack_records(entry, &schema).await?;
+            let keyed = keyed_records(tenant_id, namespace, table, &schema, &records)?;
+            failpoint::hit(failpoint::BEFORE_HOT_KEY_DELETE);
+            db.delete_compacted_records(&keyed).await?;
+        }
+        self.clear_hot_deletes(
+            tenant_id,
+            namespace,
+            table,
+            &manifest.hot_deletes_pending,
+            &hold,
+        )
+        .await
+    }
+
+    /// Removes segment ids from a table manifest's pending hot deletions once
+    /// their hot keys are deleted.
+    async fn clear_hot_deletes(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        table: &str,
+        done: &[String],
+        hold: &ManifestHold,
+    ) -> Result<(), CompactError> {
+        let Some(mut manifest) =
+            read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?
+        else {
+            return Ok(());
+        };
+        manifest
+            .hot_deletes_pending
+            .retain(|segment_id| !done.contains(segment_id));
+        manifest.owner = self.owner.clone();
+        publish_held(&self.store, &self.base_path, &manifest, hold).await
     }
 
     /// Rewrites the segments of a table whose manifest lists deleted records
@@ -303,6 +370,7 @@ impl RecordCompactor {
                 .unwrap_or_else(|| SegmentManifest::new_table(tenant_id, namespace, table));
 
         manifest.apply_tombstones(&tombstone_values(tombstones));
+        manifest.watermark = None;
         manifest.owner = self.owner.clone();
         publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
 
@@ -317,7 +385,6 @@ impl RecordCompactor {
         &self,
         db: &TraceLakeDb,
         group: &RecordGroup,
-        watermark: &str,
         tombstones: &[(Vec<u8>, Tombstone)],
     ) -> Result<SegmentEntry, CompactError> {
         // The table's directory must be this compactor's before it writes
@@ -362,32 +429,32 @@ impl RecordCompactor {
             .await?;
 
         manifest.segments.push(entry.clone());
-        manifest.watermark = Some(watermark.to_string());
+        manifest.watermark = None;
+        manifest.hot_deletes_pending.push(entry.segment_id.clone());
         manifest.apply_tombstones(&tombstone_values(tombstones));
         manifest.owner = self.owner.clone();
         publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
 
-        let keys = group
-            .records
-            .iter()
-            .map(|record| {
-                schema
-                    .record_id(record)
-                    .map_err(CompactError::Record)
-                    .and_then(|record_id| {
-                        encode_record_key(
-                            &group.tenant_id,
-                            &group.namespace,
-                            &group.table,
-                            &record_id,
-                        )
-                        .map_err(CompactError::Key)
-                    })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let keyed = keyed_records(
+            &group.tenant_id,
+            &group.namespace,
+            &group.table,
+            &schema,
+            &group.records,
+        )?;
         failpoint::hit(failpoint::BEFORE_HOT_KEY_DELETE);
-        db.delete_keys(&keys).await?;
-        db.delete_keys(&tombstone_keys(tombstones)).await?;
+        db.delete_compacted_records(&keyed).await?;
+        if !tombstones.is_empty() {
+            db.delete_keys(&tombstone_keys(tombstones)).await?;
+        }
+        self.clear_hot_deletes(
+            &group.tenant_id,
+            &group.namespace,
+            &group.table,
+            std::slice::from_ref(&entry.segment_id),
+            &hold,
+        )
+        .await?;
 
         self.rewrite_segments(db, &group.tenant_id, &group.namespace, &group.table, &hold)
             .await?;
@@ -457,6 +524,7 @@ impl RecordCompactor {
         }
 
         manifest.segments = segments;
+        manifest.watermark = None;
         manifest.owner = self.owner.clone();
         publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
         self.delete_files(&removed_files).await?;
@@ -621,6 +689,7 @@ impl RecordCompactor {
         }
 
         manifest.segments = segments;
+        manifest.watermark = None;
         manifest.owner = self.owner.clone();
         publish_held(&self.store, &self.base_path, &manifest, hold).await?;
         self.delete_files(&removed_files).await?;
@@ -731,6 +800,23 @@ impl RecordCompactor {
     }
 }
 
+fn keyed_records(
+    tenant_id: &str,
+    namespace: &str,
+    table: &str,
+    schema: &TableSchema,
+    records: &[Record],
+) -> Result<Vec<(Vec<u8>, Record)>, CompactError> {
+    records
+        .iter()
+        .map(|record| {
+            let record_id = schema.record_id(record)?;
+            let key = encode_record_key(tenant_id, namespace, table, &record_id)?;
+            Ok((key, record.clone()))
+        })
+        .collect()
+}
+
 /// Hot record tombstones grouped by table, with storage keys.
 type TableTombstones = HashMap<(String, String, String), Vec<(Vec<u8>, Tombstone)>>;
 
@@ -801,8 +887,8 @@ mod tests {
             .await
             .expect("manifest should read")
             .expect("manifest should exist");
-        let watermark = manifest.watermark.expect("watermark is set");
-        assert!(watermark.ends_with("record-1"));
+        assert_eq!(manifest.watermark, None);
+        assert!(manifest.hot_deletes_pending.is_empty());
 
         assert!(
             db.scan_all_records().await.expect("scan").is_empty(),
@@ -814,6 +900,173 @@ mod tests {
             .await
             .expect("second compaction should succeed");
         assert!(second.is_empty(), "nothing new to compact");
+        let manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .expect("manifest should read")
+            .expect("manifest should exist");
+        assert!(manifest.hot_deletes_pending.is_empty());
+        assert_eq!(manifest.segments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_late_record_below_the_old_watermark_is_compacted() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let schema = notes_schema();
+        crate::schema_store::put_schema(&store, BASE_PATH, "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let db = TraceLakeDb::open_in_memory("/record-late-key")
+            .await
+            .expect("db should open");
+        let compactor = RecordCompactor::new(Arc::clone(&store), BASE_PATH);
+        db.put_records("tenant-1", "default", &schema, &notes(&["record-5"]))
+            .await
+            .expect("record should write");
+        compactor.compact(&db).await.expect("first compaction");
+
+        let mut manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        let high_key = encode_record_key("tenant-1", "default", "notes", "record-9").unwrap();
+        manifest.watermark = Some(String::from_utf8(high_key).unwrap());
+        crate::publish_manifest(&store, BASE_PATH, &manifest)
+            .await
+            .unwrap();
+
+        db.put_records("tenant-1", "default", &schema, &notes(&["record-1"]))
+            .await
+            .expect("late record should write");
+        let written = compactor.compact(&db).await.expect("second compaction");
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].segment_id, "segment-000002");
+        assert!(db.scan_all_records().await.unwrap().is_empty());
+        let manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.watermark, None);
+        assert!(manifest.hot_deletes_pending.is_empty());
+        assert_eq!(manifest.segments.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_crash_between_publish_and_delete_keeps_a_newer_record() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let schema = TableSchema::builder("notes")
+            .field("id", FieldType::String)
+            .field("score", FieldType::F64)
+            .primary_key("id")
+            .build()
+            .expect("schema builds");
+        crate::schema_store::put_schema(&store, BASE_PATH, "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let db = TraceLakeDb::open_in_memory("/record-crash-after-publish")
+            .await
+            .expect("db should open");
+        let compactor = RecordCompactor::new(Arc::clone(&store), BASE_PATH);
+        let original = Record::new()
+            .set("id", json!("kept"))
+            .set("score", json!(1.0));
+        db.put_records(
+            "tenant-1",
+            "default",
+            &schema,
+            std::slice::from_ref(&original),
+        )
+        .await
+        .unwrap();
+
+        // Simulate a crash after publishing a segment whose hot deletes are
+        // still pending.
+        let group = collect_record_groups(&db, &store, BASE_PATH, &HashMap::new())
+            .await
+            .unwrap()
+            .remove(0);
+        let hold = compactor
+            .hold("tenant-1", "default", "notes")
+            .await
+            .unwrap();
+        let entry = compactor
+            .write_segment_files(&group, &schema, "segment-000001", &hold)
+            .await
+            .unwrap();
+        let mut manifest = SegmentManifest::new_table("tenant-1", "default", "notes");
+        manifest.segments.push(entry.clone());
+        manifest.hot_deletes_pending.push(entry.segment_id.clone());
+        publish_held(&store, BASE_PATH, &manifest, &hold)
+            .await
+            .unwrap();
+        drop(hold);
+
+        // A newer record for the same id is written before recovery.
+        let newer = Record::new()
+            .set("id", json!("kept"))
+            .set("score", json!(2.0));
+        db.put_records("tenant-1", "default", &schema, std::slice::from_ref(&newer))
+            .await
+            .unwrap();
+
+        let written = compactor.compact(&db).await.expect("recovering pass");
+        assert_eq!(written.len(), 1);
+        assert!(db.scan_all_records().await.unwrap().is_empty());
+        let manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manifest.hot_deletes_pending.is_empty());
+        assert_eq!(manifest.segments.len(), 2);
+        let latest = manifest.segments.last().unwrap();
+        let records = compactor
+            .read_pack_records(latest, &schema)
+            .await
+            .expect("pack should read");
+        assert_eq!(records, vec![newer]);
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_publish_does_not_duplicate_a_record() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let schema = notes_schema();
+        crate::schema_store::put_schema(&store, BASE_PATH, "tenant-1", "default", &schema)
+            .await
+            .expect("schema registers");
+        let db = TraceLakeDb::open_in_memory("/record-crash-pending")
+            .await
+            .expect("db should open");
+        let compactor = RecordCompactor::new(Arc::clone(&store), BASE_PATH);
+        db.put_records("tenant-1", "default", &schema, &notes(&["same"]))
+            .await
+            .unwrap();
+        let group = collect_record_groups(&db, &store, BASE_PATH, &HashMap::new())
+            .await
+            .unwrap()
+            .remove(0);
+        let hold = compactor
+            .hold("tenant-1", "default", "notes")
+            .await
+            .unwrap();
+        let entry = compactor
+            .write_segment_files(&group, &group.schema, "segment-000001", &hold)
+            .await
+            .unwrap();
+        let mut manifest = SegmentManifest::new_table("tenant-1", "default", "notes");
+        manifest.segments.push(entry.clone());
+        manifest.hot_deletes_pending.push(entry.segment_id.clone());
+        publish_held(&store, BASE_PATH, &manifest, &hold)
+            .await
+            .unwrap();
+        drop(hold);
+
+        let written = compactor.compact(&db).await.expect("recovering pass");
+        assert!(written.is_empty(), "no second segment for the same record");
+        assert!(db.scan_all_records().await.unwrap().is_empty());
+        let manifest = read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manifest.hot_deletes_pending.is_empty());
         assert_eq!(manifest.segments.len(), 1);
     }
 

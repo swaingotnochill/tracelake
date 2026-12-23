@@ -27,9 +27,8 @@ of them.
 
 ## What one pass does, and where it can be killed
 
-For each namespace with hot spans a pass does the following. Table
-compaction follows the same order without the mark of step 2 (it uses the
-table's watermark instead).
+For each namespace with hot spans a pass does the following. Table compaction
+follows the same order with `hot_deletes_pending` per table.
 
 | Step | Killed after this step: what is on disk | What repairs it |
 |------|------------------------------------------|-----------------|

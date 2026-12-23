@@ -9,8 +9,8 @@ use slatedb::object_store::ObjectStore;
 use slatedb::object_store::memory::InMemory;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
-use tracelake_compact::Compactor;
-use tracelake_core::{EvalScore, Span, SpanStatus, SpanType, TokenUsage};
+use tracelake_compact::{Compactor, read_manifest};
+use tracelake_core::{EvalScore, SegmentFileKind, Span, SpanStatus, SpanType, TokenUsage};
 use tracelake_ingest::TraceLakeDb;
 use tracelake_query::trace_search::{SearchRequest, SearchResponse};
 use tracelake_query::{PathFilter, TraceLakeReader, merge_spans};
@@ -1062,4 +1062,46 @@ async fn segments_written_before_summaries_search_the_same_before_and_after_back
     check_filters(&legacy, &traces, "same reader after backfill").await;
     let fresh = TraceLakeReader::new(db, store, BASE_PATH);
     check_filters(&fresh, &traces, "fresh reader after backfill").await;
+}
+
+#[tokio::test]
+async fn status_and_model_search_do_not_read_trace_packs() {
+    let mut rng = Lcg(91);
+    let mut error = span(0, 0, &mut rng);
+    error.status = SpanStatus::Error;
+    error.error = Some("failed".into());
+    error.model = Some("model-error".into());
+    let mut ok = span(1, 0, &mut rng);
+    ok.status = SpanStatus::Ok;
+    ok.error = None;
+    ok.model = Some("model-ok".into());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    compact_layer(&store, &[error, ok]).await;
+
+    let manifest = read_manifest(&store, BASE_PATH, TENANT, NAMESPACE)
+        .await
+        .expect("manifest reads")
+        .expect("manifest exists");
+    for entry in &manifest.segments {
+        let pack = entry
+            .files
+            .iter()
+            .find(|file| file.kind == SegmentFileKind::TracePack)
+            .expect("trace pack exists");
+        store
+            .delete(&slatedb::object_store::path::Path::from(pack.path.as_str()))
+            .await
+            .expect("trace pack deleted");
+    }
+    let db = TraceLakeDb::open_in_memory("/trace-search-no-packs")
+        .await
+        .expect("db opens");
+    let reader = TraceLakeReader::new(db, store, BASE_PATH);
+
+    let failed = search(&reader, json!({ "status": "error" })).await;
+    assert_eq!(failed.total, 1);
+    assert_eq!(failed.traces[0].trace_id, "trace-000");
+    let modelled = search(&reader, json!({ "model": "model-ok" })).await;
+    assert_eq!(modelled.total, 1);
+    assert_eq!(modelled.traces[0].trace_id, "trace-001");
 }

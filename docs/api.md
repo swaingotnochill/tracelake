@@ -7,6 +7,12 @@ All request and response bodies are JSON. Error bodies have the shape
 `{"error":"message"}`. Timestamps are RFC 3339 strings in UTC. Token counts and
 costs are numbers.
 
+The OpenAPI 3.1 contract is checked in at
+[`openapi/tracelake.openapi.json`](../openapi/tracelake.openapi.json) and served
+as public `GET /openapi.json`. Clients are in
+[clients/typescript](../clients/typescript/README.md) (generated with
+`@hey-api/openapi-ts`) and [clients/python](../clients/python/README.md).
+
 ## Authentication
 
 Authentication is optional. With neither token variable set, the server trusts
@@ -235,59 +241,97 @@ POST /v1/traces/search
   "tenant_id": "acme",
   "namespace": "prod",
   "time_start": "2026-10-01T00:00:00Z",
-  "time_end": "2026-10-02T00:00:00Z",
-  "status": "error",
+  "status": ["error", "timeout"],
   "model": "gpt-4o",
   "text_query": "hallucination",
-  "include_paths": ["attributes.user_id", "trace.max_score"],
-  "limit": 100
+  "sort": {"by": "cost", "order": "desc"},
+  "limit": 50
 }
 ```
 
-Every filter is optional. The tenant and namespace are required.
+Every filter is optional. `tenant_id` and `namespace` are required, and
+unknown fields are rejected.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `time_start` | timestamp | Inclusive lower bound on span start time |
-| `time_end` | timestamp | Inclusive upper bound on span start time |
-| `status` | `ok`, `error`, `timeout` | Span status |
-| `model` | string | Exact span model |
+| `time_start`, `time_end` | timestamp | Inclusive trace-start bounds |
+| `status` | string or array | `ok`, `error`, or `timeout` |
+| `model` / `models` | string or array | A span used this exact model |
+| `span_type` / `span_types` | string or array | A span has this type (`llm`, `tool`, `retriever`, `agent`, `chain`, `eval`, `system`, or `custom:<name>`) |
+| `tag` / `tags` | string or array | A span carries this tag |
+| `root_name_prefix` | string or array | Root span name starts with a prefix |
+| `span_latency_ms`, `trace_latency_ms` | range | Span or trace duration in milliseconds |
+| `span_cost_usd`, `trace_cost_usd` | range | Span or trace cost in USD |
+| `scores` | array | `{"name", "scope": "span" or "trace", "min", "max"}`; every entry must match |
 | `text_query` | string | Tantivy query over span name, input, output, and error |
 | `filter` | path filter | Predicate tree over custom paths |
-| `include_paths` | string array | Paths to project into each summary |
-| `limit` | integer | Maximum traces to return. Default 100. |
+| `sort` | object | `by`: `date` (default), `duration`, `cost`, `tokens`, `errors`, or `score`; `order`: `desc` (default) or `asc`; optional `score_name` |
+| `limit` | integer | Page size, default 50, maximum 1000 |
+| `cursor` | string | `next_cursor` from the previous page |
 
-A span matches when it satisfies every set filter. A trace matches when at least
-one of its spans matches. A path filter is evaluated against the whole trace
-according to its scope, then the structural filters select the matching spans
-inside that trace.
+A range is `{"min": number, "max": number}` with either end optional. A trace
+matches when at least one span satisfies every structural filter. A path filter
+is evaluated against the whole trace according to its scope. `text_query` uses
+Tantivy query syntax and combines with the structural filters.
 
-`text_query` uses Tantivy query syntax. A term that appears in any of the four
-indexed fields matches. The text filter is combined with the structural filters.
+Single-layer compacted traces are decided from segment summary tables without
+reading trace packs. Traces split across several segments or hot and compacted
+layers are rebuilt from their trace packs.
 
-Response: an array of summaries.
+Response:
 
 ```json
-[
-  {
-    "trace_id": "trace-1",
-    "span_count": 5,
-    "matched_spans": 1,
-    "first_match_time": "2026-10-01T12:00:00Z",
-    "last_match_time": "2026-10-01T12:00:00Z",
-    "models": ["gpt-4o"],
-    "error": "model timeout",
-    "paths": {
-      "attributes.user_id": ["u1"],
-      "trace.max_score": [0.95]
+{
+  "traces": [
+    {
+      "trace_id": "trace-1",
+      "start_time": "2026-10-01T12:00:00Z",
+      "end_time": "2026-10-01T12:00:00.812Z",
+      "duration_ms": 812.0,
+      "status": "error",
+      "span_count": 5,
+      "error_count": 1,
+      "tokens": 1200,
+      "cost_usd": 0.42,
+      "models": ["gpt-4o"],
+      "tags": ["prod"],
+      "span_types": ["agent", "llm"],
+      "scores": [{"name": "quality", "min": 0.2, "max": 0.9, "count": 3}],
+      "first_error": {
+        "span_id": "span-2",
+        "name": "completion",
+        "message": "model timeout"
+      },
+      "root": {
+        "span_id": "span-1",
+        "name": "agent",
+        "span_type": "agent",
+        "status": "error",
+        "start_time": "2026-10-01T12:00:00Z",
+        "end_time": "2026-10-01T12:00:00.812Z",
+        "duration_ms": 812.0,
+        "input_preview": "{\"prompt\":\"hello\"}",
+        "input_truncated": false,
+        "output_preview": null,
+        "output_truncated": false
+      }
     }
-  }
-]
+  ],
+  "next_cursor": null,
+  "total": 1,
+  "total_capped": false,
+  "segments_total": 4,
+  "segments_pruned": 2,
+  "segments_examined": 2,
+  "hot_traces": 0
+}
 ```
 
-Results are ordered by `last_match_time`, newest first, then by `trace_id`.
-`span_count` counts every span in the trace after hot/cold deduplication.
-`matched_spans` counts only spans that satisfy the structural filters.
+`total` is exact up to 10000; above that `total_capped` is true. Previews are
+bounded to 512 bytes of display text; use
+`GET /v1/traces/{tenant}/{namespace}/{trace}/spans/{span_id}/payload` for the
+full input and output. Traces without a value sort last in both orders, and ties
+are broken by `trace_id` ascending.
 
 ## Aggregate spans
 
@@ -322,9 +366,11 @@ POST /v1/spans/aggregate
 needs a numeric field.
 
 The filter is optional. When set, it selects whole traces; every span of a
-matching trace is aggregated. A filter on a path that is not materialized still
-works because the spans are read from the pack, but it is slower than the
-unfiltered column scan.
+matching trace is aggregated. An indexed single-span `attributes.*` predicate
+over cold single-segment traces, or over a hot-only namespace, reads the
+segment `.columns` or hot Parquet directly. Hot-cold traces, multi-segment
+traces, and predicates that need span attributes still work by hydrating the
+matching traces from their packs; both paths return exact results.
 
 Response:
 

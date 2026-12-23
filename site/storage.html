@@ -109,7 +109,7 @@
 }</code></pre>
 <p>A table manifest sets the top-level <code>"table"</code>, and each of its segment entries carries a <code>record_stats</code> object. A trace manifest omits both.</p>
 <p>The generation is a fencing token. A publisher must present the generation it read; a successful publish increments it. S3 and the in-memory store use a conditional PUT. A local filesystem falls back to a plain PUT, so concurrent writers on one directory are unsupported.</p>
-<p>The owner identifies the compactor process. Span compaction publishes a null watermark and compacts every hot span; a non-null watermark on a trace manifest is a legacy value that the span compactor ignores and clears. Record compaction sets the watermark to the last hot record key included in a table manifest and reads only keys above it.</p>
+<p>The owner identifies the compactor process. Span and record compaction both publish a null watermark and compact every hot key; a non-null watermark on either manifest is a legacy value that the compactor ignores and clears. Both use <code>hot_deletes_pending</code> to recover a crash between manifest publish and hot-key deletion.</p>
 <p><code>deleted</code> holds ids that must stay hidden from older segments and from any hot copy that can reappear. After a rewrite, a tombstone is retained only while a hot copy of the id still exists. The <code>apply_tombstones</code> method only adds or refreshes an entry; <code>rewrite_segments</code> drops the entries that no longer mask a hot copy.</p>
 <h2 id="trace-pack">Trace pack</h2>
 <p>File extension <code>.tracepack</code>. The current format is version 3; version 2 packs remain readable.</p>
