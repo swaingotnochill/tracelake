@@ -135,7 +135,8 @@ Run from a clean checkout on the release commit.
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo kani -p tracelake-core -p tracelake-query
+cargo kani -p tracelake-core -p tracelake-query   # default tier (13 harnesses, ~30 s)
+# Opt-in heavy tier, exceeds a hosted CI job limit: add --features heavy-proofs
 cargo audit
 ```
 
@@ -162,7 +163,7 @@ CI runs the same core checks:
 |---|---|
 | `ci.yml` | `cargo fmt --check`, `cargo clippy`, `cargo test --workspace` |
 | `ci.yml` (Miri) | `cargo +nightly miri test -p tracelake-core`, non-blocking |
-| `kani.yml` | `cargo kani -p tracelake-core -p tracelake-query` on core or query changes |
+| `kani.yml` | `cargo kani -p tracelake-core -p tracelake-query` default tier on core or query changes |
 | `audit.yml` | RustSec advisories on lockfile changes and weekly |
 
 ## Deployment

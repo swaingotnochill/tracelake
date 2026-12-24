@@ -73,13 +73,14 @@
 <pre><code class="language-bash">cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo kani -p tracelake-core -p tracelake-query
+cargo kani -p tracelake-core -p tracelake-query   # default tier (13 harnesses, ~30 s)
+# Opt-in heavy tier, exceeds a hosted CI job limit: add --features heavy-proofs
 cargo audit</code></pre>
 <p>Record the test count from the release run in the dated verification report; do not copy a number from an older run.</p>
 <p>Then:</p>
 <ol><li>Run the smoke benchmark and a scaled D1 subset. Keep both scorecards.</li><li>Run <code>cargo run --release -p schema-tour</code> and keep its scorecard.</li><li>Build the docs site with <code>python3 site/build.py</code> and check the pages.</li><li>Build the container, start it with a volume, check <code>/health</code>, ingest and fetch a span, and stop it with <code>docker stop -t 30</code>.</li><li>Confirm the audit exceptions in <code>.cargo/audit.toml</code> are still accurate.</li><li>Confirm the working tree is clean and the commit is the one you intend to tag.</li><li>Tag <code>v0.1.0</code> and write release notes from <code>CHANGELOG.md</code> and the commit log. The initial Unreleased section records this readiness wave.</li><li>Attach the benchmark scorecards and the commit hash to the release notes.</li></ol>
 <p>CI runs the same core checks:</p>
-<table><thead><tr><th>Workflow</th><th>Runs</th></tr></thead><tbody><tr><td><code>ci.yml</code></td><td><code>cargo fmt --check</code>, <code>cargo clippy</code>, <code>cargo test --workspace</code></td></tr><tr><td><code>ci.yml</code> (Miri)</td><td><code>cargo +nightly miri test -p tracelake-core</code>, non-blocking</td></tr><tr><td><code>kani.yml</code></td><td><code>cargo kani -p tracelake-core -p tracelake-query</code> on core or query changes</td></tr><tr><td><code>audit.yml</code></td><td>RustSec advisories on lockfile changes and weekly</td></tr></tbody></table>
+<table><thead><tr><th>Workflow</th><th>Runs</th></tr></thead><tbody><tr><td><code>ci.yml</code></td><td><code>cargo fmt --check</code>, <code>cargo clippy</code>, <code>cargo test --workspace</code></td></tr><tr><td><code>ci.yml</code> (Miri)</td><td><code>cargo +nightly miri test -p tracelake-core</code>, non-blocking</td></tr><tr><td><code>kani.yml</code></td><td><code>cargo kani -p tracelake-core -p tracelake-query</code> default tier on core or query changes</td></tr><tr><td><code>audit.yml</code></td><td>RustSec advisories on lockfile changes and weekly</td></tr></tbody></table>
 <h2 id="deployment">Deployment</h2>
 <p>The deployment guide in <a href="deploy.html">deploy.md</a> covers Docker Compose, running the container, auth and TLS, health probes, graceful shutdown, and loading Evaris eval archives. The storage choices and operational rules follow.</p>
 <h3 id="local">Local</h3>

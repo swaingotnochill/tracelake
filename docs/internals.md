@@ -73,8 +73,10 @@ if every test still passes.
 `encode_span_key` writes the timestamp as exactly 20 ASCII digits. The largest
 non-negative `i64` has 19 digits, so every value fits and byte order equals
 numeric order. `decode_timestamp` refuses anything that is not 20 digits or
-does not fit in `i64`. Kani proves the codec round-trips and orders every
-non-negative `i64`.
+does not fit in `i64`. Kani proves the digit fold is total on arbitrary
+width-20 bytes in the default tier, and carries harnesses for codec
+round-trip and ordering in the opt-in `heavy-proofs` tier (symbolic decimal
+conversion exceeds the CI solver budget, so those two are not PROVEN yet).
 
 Identifiers are validated before they enter a key or an object path.
 `validate_path_segment` rejects `/`, `\`, `.`, `..`, control characters, empty
@@ -296,11 +298,14 @@ Every claim of "verified" names one tier:
 | PROPERTY | Holds for randomized, shrunk cases; seeds committed | `tests/prop_*.rs`, `src/*/verification.rs` |
 | INTEGRATION | Checked end to end on concrete scenarios | `#[tokio::test]` suites, HTTP tests |
 
-Kani harnesses cover the timestamp codec, the bloom bit core and decoder, the
-trace pack and record pack decoders, the merge laws, `FieldType` tags, and the
-record prune bounds. A harness earns PROVEN only when its run completes. SlateDB,
-tokio, axum, `object_store`, serde, chrono, and crc32fast are trusted boundaries.
-No proof crosses into them.
+Kani harnesses cover the timestamp digit fold, the bloom bit core and decoder,
+the merge laws, `FieldType` tags, the record prune bounds, the path-index
+mixed comparison, and the namespace-stats merge laws in the default tier. The
+timestamp codec round-trip and ordering, the trace pack and record pack
+decoders, and merge L3/L4 are opt-in `heavy-proofs` harnesses. A harness earns
+PROVEN only when its run completes. SlateDB, tokio, axum, `object_store`,
+serde, chrono, and crc32fast are trusted boundaries. No proof crosses into
+them.
 
 The full coverage manifest and the contributor protocol are in
 [verification.md](verification.md). A new pure function in `tracelake-core` or

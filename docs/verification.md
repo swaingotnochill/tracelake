@@ -40,21 +40,21 @@ catches that. That is the boundary, stated plainly.
 
 | Function | Tier | Properties | Where |
 |----------|------|------------|-------|
-| `key::encode_span_key` / `decode_span_key` | PROPERTY (full keys) + PROVEN (timestamp codec core) | full-key round-trip, ordering, prefix laws on random keys; the extracted `encode_timestamp_bytes`/`parse_timestamp_digits` codec is proven for ALL non-negative i64 (round-trip, ordering, fold totality) — `format!`/std-parse/String plumbing stays out of the solver by design | `key.rs::verify` (Kani), `tests/prop_key.rs` |
+| `key::encode_span_key` / `decode_span_key` | PROPERTY (full keys) + PROVEN (digit fold) + KANI HARNESS (timestamp codec round-trip and ordering, opt-in heavy tier) | full-key round-trip, ordering, prefix laws on random keys; `parse_timestamp_digits` is proven total on arbitrary width-20 bytes in the default Kani tier; the round-trip and ordering harnesses over `encode_timestamp_bytes` are gated behind `--features heavy-proofs` because symbolic decimal conversion exceeds the CI solver budget — they are proof evidence only when a run completes, so encoder ordering and round-trip stay PROPERTY tier until then; `format!`/std-parse/String plumbing stays out of the solver by design | `key.rs::verify` (Kani), `tests/prop_key.rs` |
 | `key::*_prefix` | PROPERTY | prefix isolation between traces; nested prefix structure | `tests/prop_key.rs` |
 | `key::encode_span_storage_key` | PROPERTY | composes with decode to span identity | `tests/prop_key.rs` |
 | `bloom::BloomFilter` insert/contains | PROVEN (bit core) + PROPERTY | `bit_position` (the one expression shared by insert/contains) proven in-bounds for all double hashes and probe counts — no-false-negative is structural (same function both sides) + statistical (proptest incl. round-trip) | `bloom.rs::verify`, `tests/prop_bloom.rs` |
 | `bloom::BloomFilter::decode` | PROVEN + PROPERTY | totality on arbitrary bytes; accepted filters answer contains safely | same |
 | bloom false-positive rate | statistical | absent-key hit rate < 0.05 at 0.01 target (deterministic hasher) | `tests/prop_bloom.rs` |
-| `trace_pack::encode/decode_trace_pack` | PROVEN (decoder totality) + PROPERTY (round-trip) | restamped single-byte corruptions never panic through checksum, header, and directory walk (serde-free hand-built pack); exact round-trip and read_trace robustness on random corpora are proptest-tier — serde_json span payloads stay out of the solver by design | `trace_pack.rs::verify`, `tests/prop_trace_pack.rs` |
+| `trace_pack::encode/decode_trace_pack` | KANI HARNESS (decoder totality, opt-in heavy tier) + PROPERTY (round-trip) | restamped single-byte corruptions never panic through checksum, header, and directory walk (serde-free hand-built pack); the harness is gated behind `--features heavy-proofs` and is proof evidence only when a run completes, so decoder totality stays PROPERTY tier until then; exact round-trip and read_trace robustness on random corpora are proptest-tier — serde_json span payloads stay out of the solver by design | `trace_pack.rs::verify`, `tests/prop_trace_pack.rs` |
 | trace pack Zstd blocks | INTEGRATION | a repeated payload compresses below its raw span size and round-trips; a hand-built version 2 pack still decodes | `trace_pack.rs` tests |
 | tiered pack cache | INTEGRATION | a hot read populates the local cache and still serves after the stored block is corrupted; a cold read bypasses the cache and rejects the corruption | `trace_pack_writer.rs` test |
 | segment storage tier | INTEGRATION | a compactor configured for a tier records it on the published segment and the manifest rereads it | `compactor.rs` `published_segments_record_their_storage_tier` |
-| `TracePack::read_trace` / `trace_ids` | PROVEN + PROPERTY | only requested block decoded; sorted ids | same |
+| `TracePack::read_trace` / `trace_ids` | PROPERTY (decoder totality harness is the opt-in heavy Kani tier above) | only requested block decoded; sorted ids | same |
 | `segment::*` manifest types | PROPERTY | JSON round-trip equality; `next_segment_number` law; `segment_id` formatting (exhaustive 0..=999_999) | `tests/prop_segment.rs` |
 | `namespace_stats::NamespaceStats` keys, codec and merge | KANI HARNESS (merge laws) + PROPERTY | encode/decode round-trip and total decoding; merge is associative, commutative and has the default identity; counts and ceilings fold exactly; Kani checks the three merge laws | `namespace_stats.rs::verify`, `tests/prop_namespace_stats.rs`, `tests/prop_key.rs` |
 | `trace_summary::SummaryTable` build, merge and codec | PROPERTY + INTEGRATION | generated layered spans match an independent summary reference after build, merge and encode/decode; duplicate ids, roots, previews and derived values are covered; corruption tests reject invalid summaries without panics | `tests/prop_trace_summary.rs`, `trace_summary` unit tests |
-| `query::merge_spans` | PROVEN + PROPERTY | L1 empty→empty; L2 sorted output; L3 last-layer-wins; L4 no-loss/no-spurious; L5 idempotence. Uses a deterministic hasher (`BuildHasherDefault<DefaultHasher>`) — OS-seeded `RandomState` is unprovable under Kani and made merges unreproducible | `merge.rs::verify`, `tests/prop_merge.rs` |
+| `query::merge_spans` | PROPERTY + KANI HARNESS (L3/L4, opt-in heavy tier) | L1 empty→empty; L2 sorted output; L3 last-layer-wins; L4 no-loss/no-spurious; L5 idempotence. The L3 and L4 harnesses are gated behind `--features heavy-proofs` and are proof evidence only when a run completes, so every law stays PROPERTY tier until then. Uses a deterministic hasher (`BuildHasherDefault<DefaultHasher>`) — OS-seeded `RandomState` is unprovable under Kani and made merges unreproducible | `merge.rs::verify`, `tests/prop_merge.rs` |
 | `query::stats_may_overlap` | PROPERTY | prune soundness (never skips a possibly-matching segment) | `src/search/verification.rs` — Kani blocked: chrono `DateTime` has no symbolic construction; would need an i64-ns core extraction |
 | `query::span_matches` | PROPERTY | per-filter exactness; unset filters always match; completeness | same |
 | `query::summarize_trace` | INTEGRATION (+ helpers PROPERTY) | exercised via search suites | `search.rs` tests |
@@ -90,7 +90,7 @@ catches that. That is the boundary, stated plainly.
 | bounded compaction | INTEGRATION | segments split at trace boundaries, one pass publishes at most the configured segment count, and later passes compact the remaining hot keys without a per-chunk watermark | `compactor.rs` bounded test |
 | tombstone lifecycle | INTEGRATION | after the deleted segment is rewritten and no hot copy remains, the manifest tombstone is removed and the segment is dropped | `compactor.rs` tombstone test |
 | compaction lifecycle state machine | INTEGRATION (DST) | every legal phase path, illegal transition, duplicate idempotence, crash resume, and bounds; deterministic simulator over 256 seeds with retry/backoff, stale manifest publish, and hot-delete-before-publish faults checks safety, liveness, and trace-hash determinism; run `cargo run -p tracelake-compact --example lifecycle_sim -- --seed 42 --ticks-max 160` | `lifecycle.rs` tests, `tests/lifecycle_dst.rs` |
-| `record_pack::encode/decode_record_pack` | KANI HARNESS (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader. The Kani harness is proof evidence only when its run completes successfully | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
+| `record_pack::encode/decode_record_pack` | KANI HARNESS (decoder totality, opt-in heavy tier) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader. The Kani harness is gated behind `--features heavy-proofs` and is proof evidence only when its run completes successfully | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
 | `query::record_matches` | PROPERTY | `and` and `or` follow their laws; `ge` equals `eq` or `gt`; `le` equals `eq` or `lt`; absent and null fields never match a comparison | `src/record_query/verification.rs` |
 | `query::record_stats_may_match` | PROPERTY | prune soundness: if a segment is pruned, no record it held satisfies the filter | same |
 | `schema::TableSchema::evolve` / `type_changes` / `normalize` / `fill_defaults` / `same_shape` | PROPERTY | adding an optional field evolves, adding a required field only with a default, a type change is reported for migration, coercion covers the supported matrix, defaults fill absent and null values only | `tests/prop_schema.rs`, `schema.rs` tests |
@@ -123,12 +123,18 @@ catches that. That is the boundary, stated plainly.
 
 ```bash
 cargo test --workspace                     # everything incl. proptest suites (seconds)
-cargo kani -p tracelake-core               # PROVEN tier, core (minutes)
-cargo kani -p tracelake-query              # PROVEN tier, merge and prune laws
+cargo kani -p tracelake-core               # default tier, core (seconds to minutes)
+cargo kani -p tracelake-query              # default tier, prune laws
+cargo kani -p tracelake-core --features heavy-proofs   # opt-in heavy tier: timestamp codec, pack corruption
+cargo kani -p tracelake-query --features heavy-proofs  # opt-in heavy tier: merge L3/L4
 cargo kani -p tracelake-core --harness field_type_tags_round_trip
 cargo kani -p tracelake-query --harness ge_prune_means_the_segment_max_is_below_the_bound
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+The default tier (13 harnesses today) completes in about thirty seconds and is
+what the CI Kani job runs. The heavy tier is opt-in because a single harness
+exceeds GitHub's six-hour job limit on a hosted x86_64 runner.
 
 CI runs the same: check job on every PR; a Kani job when
 `tracelake-core/**` or `tracelake-query/**` changes; Miri (nightly,
@@ -166,9 +172,13 @@ non-blocking) on `tracelake-core`.
   (chrono boundary) — PROPERTY tier until then.
 - Solver-cost reality: harnesses over `format!`/std-parse/serde_json/OS-seeded
   hashing are restructured to verification cores (pure byte/int functions) —
-  this is deliberate, not a coverage cut. Remaining heavy solves
-  (timestamp round-trip/ordering, merge L3/L4, pack corruption) run in the
-  CI kani job on x86_64; local Apple-Silicon CBMC is several times slower.
+  this is deliberate, not a coverage cut. Four harness groups exceed the PR CI
+  solver budget and sit behind `--features heavy-proofs`: timestamp round-trip
+  and ordering, merge L3/L4, trace-pack corruption, and record-pack corruption.
+  The timestamp ordering harness alone ran for six hours on the x86_64 GitHub
+  runner without finishing (the workflow was cancelled at GitHub's job limit,
+  and the other heavy harnesses likewise do not finish in minutes), so they
+  are recorded as KANI HARNESS, not PROVEN, until a run completes.
 - Fuzzing with `cargo-fuzz` targets over the three parsers is planned. Miri
   already runs in CI on `tracelake-core` as a non-blocking nightly job; it is
   insurance because the codebase has no `unsafe` today.
@@ -199,9 +209,10 @@ non-blocking) on `tracelake-core`.
   setup; it does not establish the cost of every current layout.
 - The span and record Kani harnesses are the only decoder proofs; the
   DataFusion SQL generation and Parquet writing are INTEGRATION tier.
-- The record pack Kani harness (`record_pack.rs::verify`) exists and the
-  `kani` workflow runs it. A local run exceeded 30 minutes on Apple Silicon, so
-  the decoder stays PROPERTY tier until that CI job reports green.
+- The record pack Kani harness (`record_pack.rs::verify`) exists, is gated
+  behind `--features heavy-proofs`, and is not part of the PR `kani`
+  workflow. A local run exceeded 30 minutes on Apple Silicon, so the decoder
+  stays PROPERTY tier until a run completes.
 - Record-query pruning is sound while the hot store keeps the newest copy of
   every record. If SlateDB starts dropping compacted hot data, a pruned
   segment could return a stale version. See

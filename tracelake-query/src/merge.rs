@@ -138,12 +138,17 @@ mod tests {
 
 #[cfg(kani)]
 mod verify {
+    #[cfg(feature = "heavy-proofs")]
     use super::*;
+    #[cfg(feature = "heavy-proofs")]
     use chrono::{TimeZone, Utc};
+    #[cfg(feature = "heavy-proofs")]
     use tracelake_core::{SpanStatus, SpanType};
 
     /// One span with fixed ids and a symbolic nanosecond offset inside one
     /// second; only the start time and status vary.
+    /// Only the opt-in heavy harnesses use this builder.
+    #[cfg(feature = "heavy-proofs")]
     fn span(id: &str, nanos: i64, failed: bool) -> Span {
         Span {
             tenant_id: "t".to_string(),
@@ -176,6 +181,8 @@ mod verify {
 
     /// L3: when a span_id appears in several layers, the last layer's copy
     /// wins — regardless of how start times compare.
+    /// Heavy: opt in with `--features heavy-proofs` (see docs/verification.md).
+    #[cfg(feature = "heavy-proofs")]
     #[kani::proof]
     #[kani::unwind(24)]
     fn last_layer_wins_on_span_id_conflict() {
@@ -201,6 +208,8 @@ mod verify {
     }
 
     /// L4: no span is lost and no span is invented, whatever the layers hold.
+    /// Heavy: opt in with `--features heavy-proofs` (see docs/verification.md).
+    #[cfg(feature = "heavy-proofs")]
     #[kani::proof]
     #[kani::unwind(24)]
     fn no_loss_and_no_spurious_spans() {

@@ -953,11 +953,14 @@ mod tests {
 
 #[cfg(kani)]
 mod verify {
+    #[cfg(feature = "heavy-proofs")]
     use super::*;
 
     /// Builds the smallest valid pack by hand: one trace, one block of
     /// opaque payload bytes, one directory entry. No serde is involved, so
     /// this harness stays solver-friendly; span payloads are never parsed.
+    /// Only the opt-in heavy decoder harness uses this builder.
+    #[cfg(feature = "heavy-proofs")]
     fn minimal_pack(trace_id: &str, payload: &[u8]) -> Vec<u8> {
         let mut block = Vec::new();
         block.push(0);
@@ -991,6 +994,8 @@ mod verify {
     /// input: any single-byte corruption of a valid pack - with the footer
     /// checksum restamped so the corrupted bytes reach the parser - either
     /// returns an error or walks the directory without panicking.
+    /// Heavy: opt in with `--features heavy-proofs` (see docs/verification.md).
+    #[cfg(feature = "heavy-proofs")]
     #[kani::proof]
     #[kani::unwind(96)]
     fn restamped_corruptions_never_panic_in_decode_or_directory() {

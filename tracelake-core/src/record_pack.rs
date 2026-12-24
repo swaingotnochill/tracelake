@@ -955,8 +955,11 @@ mod tests {
 
 #[cfg(kani)]
 mod verify {
+    #[cfg(feature = "heavy-proofs")]
     use super::*;
 
+    /// Only the opt-in heavy decoder harness uses this builder.
+    #[cfg(feature = "heavy-proofs")]
     fn minimal_pack(record_id: &str, payload: &[u8]) -> Vec<u8> {
         let mut header = Vec::new();
         header.extend_from_slice(&MAGIC);
@@ -987,7 +990,8 @@ mod verify {
 
     /// Any ASCII corruption with the footer checksum restamped either errors or
     /// walks the header and directory without panicking. Schema decode stays
-    /// out of the solver by design.
+    /// out of the solver by design. Heavy: opt in with `--features heavy-proofs`.
+    #[cfg(feature = "heavy-proofs")]
     #[kani::proof]
     #[kani::unwind(96)]
     fn restamped_corruptions_never_panic_in_decode_or_directory() {

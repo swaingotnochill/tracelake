@@ -19,5 +19,11 @@ zstd = "0.14"
 [dev-dependencies]
 proptest = "1.11"
 
+[features]
+# Opt-in Kani harnesses whose solver time exceeds the PR CI budget
+# (timestamp codec round-trip/ordering, pack corruption). Run them with
+# `cargo kani -p tracelake-core --features heavy-proofs`.
+heavy-proofs = []
+
 [lints]
 workspace = true
