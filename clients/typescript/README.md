@@ -65,4 +65,28 @@ Generated methods return the Hey API result shape
 the client to throw on non-2xx responses. The raw generated functions and types
 are also exported from the package root.
 
-For binary OTLP payloads use `api.ingestOtlp(bytes, 'application/x-protobuf')`.
+## Integer precision
+
+`createTraceLakeClient` always uses the dependency-free lossless JSON codec.
+Safe integers remain `number`; an integer literal outside JavaScript's safe
+range becomes `bigint` instead of being rounded. This applies to timestamp and
+int64 fields and to integers inside arbitrary record or attribute payloads.
+Request `bigint` values are serialized as unquoted JSON integer literals, so
+the server sees the same representation it emits.
+
+OpenAPI's generated field types continue to describe integers as `number`, in
+line with Hey API. Facade responses use the exported `Lossless<T>` type, which
+admits `number | bigint` for numeric fields. Code that has to round-trip exact
+large integers should use the facade (not a raw generated standalone client)
+and preserve the `bigint`. The `parseLosslessJson` and `stringifyLosslessJson`
+helpers are exported for custom transports as well.
+
+## OTLP
+
+For binary OTLP payloads use
+`api.ingestOtlp(bytes, 'application/x-protobuf', { 'content-encoding': 'gzip' })`.
+Configured and per-call headers are merged, with per-call values taking
+precedence; `contentType` and `apiToken` still set their respective headers.
+Trailing slashes in `baseUrl` are normalized for OTLP and JSON calls. OTLP
+returns the raw `Response`, including non-2xx responses, and does not apply
+`throwOnError` or decode the protobuf body.

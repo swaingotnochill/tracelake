@@ -31,6 +31,9 @@ type Parsed<T> = Result<T, String>;
 /// Most characters of a malformed id quoted in a rejection.
 const MAX_QUOTED_ID_CHARS: usize = 64;
 
+/// Most characters of a value echoed in a request-level parse error.
+const MAX_ERROR_VALUE_CHARS: usize = 64;
+
 /// A decoded request and the spans left out of it because of their ids.
 pub struct JsonRequest {
     pub request: ExportTraceServiceRequest,
@@ -425,7 +428,33 @@ fn to_integer<T: TryFrom<i128>>(value: &Value, path: &str) -> Parsed<T> {
     };
     whole
         .and_then(|whole| T::try_from(whole).ok())
-        .ok_or_else(|| format!("{path} is not an integer in range: {value}"))
+        .ok_or_else(|| {
+            format!(
+                "{path} is not an integer in range: {}",
+                value_preview(value)
+            )
+        })
+}
+
+/// A bounded value for an error message. Strings keep a short, escaped
+/// preview; containers are summarized without serializing their contents.
+fn value_preview(value: &Value) -> String {
+    match value {
+        Value::String(text) => string_preview(text),
+        Value::Array(items) => format!("<array with {} items>", items.len()),
+        Value::Object(fields) => format!("<object with {} fields>", fields.len()),
+        Value::Number(number) => string_preview(&number.to_string()),
+        Value::Null | Value::Bool(_) => value.to_string(),
+    }
+}
+
+fn string_preview(text: &str) -> String {
+    let mut chars = text.chars();
+    let mut preview: String = chars.by_ref().take(MAX_ERROR_VALUE_CHARS).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    serde_json::to_string(&preview).unwrap_or_else(|_| "\"…\"".to_string())
 }
 
 fn whole_number(number: f64) -> Option<i128> {
@@ -444,7 +473,7 @@ fn to_double(value: &Value, path: &str) -> Parsed<f64> {
         },
         _ => None,
     };
-    number.ok_or_else(|| format!("{path} is not a number: {value}"))
+    number.ok_or_else(|| format!("{path} is not a number: {}", value_preview(value)))
 }
 
 /// An enum as its number or its name; missing or null is 0.
@@ -457,9 +486,16 @@ fn enumeration(
 ) -> Parsed<i32> {
     match field(object, camel, snake) {
         None => Ok(0),
-        Some(Value::String(name)) => from_name(name)
-            .or_else(|| name.parse().ok())
-            .ok_or_else(|| format!("{path}.{camel} is not a known name: {name}")),
+        Some(Value::String(name)) => {
+            from_name(name)
+                .or_else(|| name.parse().ok())
+                .ok_or_else(|| {
+                    format!(
+                        "{path}.{camel} is not a known name: {}",
+                        string_preview(name)
+                    )
+                })
+        }
         Some(value) => to_integer(value, &format!("{path}.{camel}")),
     }
 }
@@ -614,6 +650,36 @@ mod tests {
                 error.contains("resourceSpans[0].scopeSpans[0].spans[0]."),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn large_json_numbers_have_bounded_previews() {
+        let large = "9".repeat(16 * 1024);
+        let body = one_span(json!({"attributes": [{
+            "key": "k", "value": {"intValue": large}
+        }]}));
+        let error = decode_json(body.to_string().as_bytes())
+            .err()
+            .expect("refused");
+        assert!(error.len() < 512, "error was {} bytes", error.len());
+        assert!(error.contains('…'), "{error}");
+        assert!(!error.contains(&large));
+    }
+
+    #[test]
+    fn malformed_numeric_errors_echo_only_a_bounded_preview() {
+        let large = "x".repeat(16 * 1024);
+        for field in ["intValue", "doubleValue"] {
+            let body = one_span(json!({"attributes": [{
+                "key": "k", "value": {field: large.clone()}
+            }]}));
+            let error = decode_json(body.to_string().as_bytes())
+                .err()
+                .expect("refused");
+            assert!(error.len() < 512, "error was {} bytes", error.len());
+            assert!(error.contains('…'), "{error}");
+            assert!(!error.contains(&large));
         }
     }
 

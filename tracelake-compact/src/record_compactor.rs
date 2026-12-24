@@ -4,7 +4,7 @@ use crate::failpoint;
 use crate::manifest_lock::LocalManifests;
 use crate::manifest_writer::{ManifestHold, publish_held, read_record_manifest};
 use crate::record_stats_writer::build_record_stats;
-use crate::schema_store::{put_schema_with, read_schema};
+use crate::schema_store::read_schema;
 use slatedb::object_store::{ObjectStore, path::Path};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -387,30 +387,29 @@ impl RecordCompactor {
         group: &RecordGroup,
         tombstones: &[(Vec<u8>, Tombstone)],
     ) -> Result<SegmentEntry, CompactError> {
-        // The table's directory must be this compactor's before it writes
-        // anything there. The schema registered below is the one this pass
-        // read from the registry a moment ago, so normally nothing is
-        // written; if the registry changed in between, the schema file is.
-        // This first hold is only the check and is given back at once: a
-        // schema whose types changed migrates the table, which holds the
-        // same directory itself.
-        drop(
-            self.hold(&group.tenant_id, &group.namespace, &group.table)
-                .await?,
-        );
-        let schema = put_schema_with(
+        // A group carries the registry snapshot from collection. Never
+        // register it again: a stale snapshot must not roll back a concurrent
+        // schema update or trigger a migration from inside compaction.
+        let hold = self
+            .hold(&group.tenant_id, &group.namespace, &group.table)
+            .await?;
+        let schema = read_schema(
             &self.store,
             &self.base_path,
             &group.tenant_id,
             &group.namespace,
-            &group.schema,
-            self.local.as_ref(),
+            &group.table,
         )
-        .await?;
+        .await?
+        .ok_or_else(|| CompactError::SchemaNotFound {
+            table: group.table.clone(),
+        })?;
+        if schema.version != group.schema.version || !schema.same_shape(&group.schema) {
+            return Err(CompactError::SchemaConflict {
+                table: group.table.clone(),
+            });
+        }
 
-        let hold = self
-            .hold(&group.tenant_id, &group.namespace, &group.table)
-            .await?;
         let mut manifest = crate::manifest_writer::read_record_manifest(
             &self.store,
             &self.base_path,
@@ -423,7 +422,7 @@ impl RecordCompactor {
             SegmentManifest::new_table(&group.tenant_id, &group.namespace, &group.table)
         });
 
-        let segment_id = tracelake_core::segment_id(manifest.next_segment_number());
+        let segment_id = tracelake_core::segment_id(manifest.next_segment_number()?);
         let entry = self
             .write_segment_files(group, &schema, &segment_id, &hold)
             .await?;
@@ -481,6 +480,21 @@ impl RecordCompactor {
             return Ok(Vec::new());
         }
         let hold = self.hold(tenant_id, namespace, table).await?;
+        self.migrate_held(tenant_id, namespace, table, new_schema, &hold)
+            .await
+    }
+
+    /// Rewrites while the caller holds the table directory. Schema updates use
+    /// this to keep the registry read, migration, and conditional write under
+    /// one local hold; the caller's remote manifest CAS protects this publish.
+    pub(crate) async fn migrate_held(
+        &self,
+        tenant_id: &str,
+        namespace: &str,
+        table: &str,
+        new_schema: &TableSchema,
+        hold: &ManifestHold,
+    ) -> Result<Vec<SegmentEntry>, CompactError> {
         let Some(mut manifest) =
             read_record_manifest(&self.store, &self.base_path, tenant_id, namespace, table).await?
         else {
@@ -498,7 +512,7 @@ impl RecordCompactor {
             staged.push((entry.clone(), records));
         }
 
-        let mut next_segment = manifest.next_segment_number();
+        let mut next_segment = manifest.next_segment_number()?;
         let mut removed_files = Vec::new();
         let mut segments = Vec::with_capacity(staged.len());
 
@@ -509,7 +523,12 @@ impl RecordCompactor {
             }
 
             let segment_id = tracelake_core::segment_id(next_segment);
-            next_segment += 1;
+            next_segment = next_segment.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "segment number overflow during record migration",
+                )
+            })?;
             let group = RecordGroup {
                 tenant_id: tenant_id.to_string(),
                 namespace: namespace.to_string(),
@@ -518,7 +537,7 @@ impl RecordCompactor {
                 records,
             };
             segments.push(
-                self.write_segment_files(&group, new_schema, &segment_id, &hold)
+                self.write_segment_files(&group, new_schema, &segment_id, hold)
                     .await?,
             );
         }
@@ -526,7 +545,7 @@ impl RecordCompactor {
         manifest.segments = segments;
         manifest.watermark = None;
         manifest.owner = self.owner.clone();
-        publish_held(&self.store, &self.base_path, &manifest, &hold).await?;
+        publish_held(&self.store, &self.base_path, &manifest, hold).await?;
         self.delete_files(&removed_files).await?;
 
         Ok(manifest.segments)
@@ -627,7 +646,7 @@ impl RecordCompactor {
             .map(|tombstone| tombstone.id.clone())
             .collect();
 
-        let mut next_segment = manifest.next_segment_number();
+        let mut next_segment = manifest.next_segment_number()?;
         let mut segments = Vec::with_capacity(manifest.segments.len());
         let mut removed_files = Vec::new();
         let mut changed = false;
@@ -654,7 +673,12 @@ impl RecordCompactor {
             }
 
             let segment_id = tracelake_core::segment_id(next_segment);
-            next_segment += 1;
+            next_segment = next_segment.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "segment number overflow during record rewrite",
+                )
+            })?;
             let group = RecordGroup {
                 tenant_id: tenant_id.to_string(),
                 namespace: namespace.to_string(),
@@ -784,12 +808,12 @@ impl RecordCompactor {
             group.table,
             kind.extension()
         );
+        let written = hold.write_path(&path);
+        let path = hold.published_path(&path);
         let crc32 = crc32fast::hash(&bytes);
         let size_bytes = bytes.len() as u64;
 
-        self.store
-            .put(&Path::from(hold.write_path(&path)), bytes.into())
-            .await?;
+        self.store.put(&Path::from(written), bytes.into()).await?;
 
         Ok(SegmentFile {
             kind,
@@ -1082,6 +1106,63 @@ mod tests {
         ids.iter()
             .map(|id| Record::new().set("id", json!(id)))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn record_compaction_rejects_a_stale_schema_snapshot_without_reverting_it() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let stale = crate::schema_store::put_schema(
+            &store,
+            BASE_PATH,
+            "tenant-1",
+            "default",
+            &notes_schema(),
+        )
+        .await
+        .expect("schema registers");
+        let records = notes(&["still-hot"]);
+        let db = TraceLakeDb::open_in_memory("/record-stale-schema")
+            .await
+            .expect("db opens");
+        db.put_records("tenant-1", "default", &stale, &records)
+            .await
+            .expect("hot record writes");
+        let group = RecordGroup {
+            tenant_id: "tenant-1".to_string(),
+            namespace: "default".to_string(),
+            table: "notes".to_string(),
+            schema: stale,
+            records,
+        };
+        let current = TableSchema::builder("notes")
+            .field("id", FieldType::String)
+            .field("author", FieldType::String)
+            .primary_key("id")
+            .build()
+            .expect("evolved schema builds");
+        let current =
+            crate::schema_store::put_schema(&store, BASE_PATH, "tenant-1", "default", &current)
+                .await
+                .expect("concurrent schema update succeeds");
+
+        let error = RecordCompactor::new(Arc::clone(&store), BASE_PATH)
+            .compact_group(&db, &group, &[])
+            .await
+            .expect_err("stale group must be left for a later pass");
+        assert!(matches!(error, CompactError::SchemaConflict { .. }));
+        assert_eq!(
+            read_schema(&store, BASE_PATH, "tenant-1", "default", "notes")
+                .await
+                .unwrap(),
+            Some(current)
+        );
+        assert_eq!(db.scan_all_records().await.unwrap().len(), 1);
+        assert!(
+            read_record_manifest(&store, BASE_PATH, "tenant-1", "default", "notes")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

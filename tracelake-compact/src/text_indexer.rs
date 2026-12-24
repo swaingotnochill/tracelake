@@ -605,10 +605,19 @@ pub fn search_path_text_index(
 }
 
 fn clip(text: &str) -> String {
-    match text.char_indices().nth(MAX_INDEXED_TEXT_BYTES) {
-        Some((end, _)) => text[..end].to_string(),
-        None => text.to_string(),
+    utf8_prefix(text, MAX_INDEXED_TEXT_BYTES).to_string()
+}
+
+/// The longest prefix within `max_bytes`, ending on a UTF-8 boundary.
+fn utf8_prefix(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
     }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Flattens every string in a JSON value so a prompt nested in an object is
@@ -616,7 +625,7 @@ fn clip(text: &str) -> String {
 fn json_text(value: &Value) -> String {
     let mut out = String::new();
     push_json_text(value, &mut out);
-    clip(&out)
+    out
 }
 
 fn push_json_text(value: &Value, out: &mut String) {
@@ -626,16 +635,27 @@ fn push_json_text(value: &Value, out: &mut String) {
 
     match value {
         Value::String(text) => {
-            out.push_str(text);
-            out.push(' ');
+            let remaining = MAX_INDEXED_TEXT_BYTES - out.len();
+            if text.len() < remaining && text.len() < MAX_INDEXED_TEXT_BYTES {
+                out.push_str(text);
+                out.push(' ');
+            } else {
+                out.push_str(utf8_prefix(text, remaining));
+            }
         }
         Value::Array(items) => {
             for item in items {
+                if out.len() >= MAX_INDEXED_TEXT_BYTES {
+                    break;
+                }
                 push_json_text(item, out);
             }
         }
         Value::Object(map) => {
             for value in map.values() {
+                if out.len() >= MAX_INDEXED_TEXT_BYTES {
+                    break;
+                }
                 push_json_text(value, out);
             }
         }
@@ -1222,5 +1242,25 @@ mod tests {
 
         let bytes = build_text_index(&traces).expect("oversized fields clip");
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn clipping_is_byte_bounded_and_never_copies_an_oversized_json_leaf() {
+        let multi_byte = "é".repeat(MAX_INDEXED_TEXT_BYTES);
+        let clipped = clip(&multi_byte);
+        assert!(clipped.len() <= MAX_INDEXED_TEXT_BYTES);
+        assert!(multi_byte.is_char_boundary(clipped.len()));
+        assert_eq!(clipped.chars().count(), MAX_INDEXED_TEXT_BYTES / 2);
+
+        let huge_leaf = serde_json::json!({ "body": "🙂".repeat(MAX_INDEXED_TEXT_BYTES) });
+        let flattened = json_text(&huge_leaf);
+        assert_eq!(flattened.len(), MAX_INDEXED_TEXT_BYTES);
+        assert_eq!(flattened.chars().count(), MAX_INDEXED_TEXT_BYTES / 4);
+        assert!(
+            huge_leaf["body"]
+                .as_str()
+                .unwrap()
+                .is_char_boundary(flattened.len())
+        );
     }
 }

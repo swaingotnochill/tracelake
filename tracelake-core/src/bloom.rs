@@ -9,6 +9,9 @@ pub enum BloomError {
     #[error("bloom filter truncated: {len} bytes")]
     Truncated { len: usize },
 
+    #[error("bloom filter hash count {num_hashes} is outside 1..=32")]
+    InvalidHashCount { num_hashes: u32 },
+
     #[error("bloom filter bit count {bits} does not match {words} stored words")]
     BitCountMismatch { bits: u64, words: u64 },
 }
@@ -27,6 +30,9 @@ pub struct BloomFilter {
 
 /// Default target false positive rate used when building segment blooms.
 pub const DEFAULT_FALSE_POSITIVE_RATE: f64 = 0.01;
+
+const MIN_HASH_COUNT: u32 = 1;
+const MAX_HASH_COUNT: u32 = 32;
 
 impl BloomFilter {
     /// Creates an empty filter sized for `expected_items` at roughly the given
@@ -51,7 +57,7 @@ impl BloomFilter {
         let num_bits = (-n * false_positive_rate.ln() / (ln2 * ln2)).ceil() as u64;
         let num_bits = num_bits.max(64);
         let num_hashes = ((num_bits as f64 / n) * ln2).round() as u32;
-        let num_hashes = num_hashes.clamp(1, 32);
+        let num_hashes = num_hashes.clamp(MIN_HASH_COUNT, MAX_HASH_COUNT);
 
         Ok(Self {
             bits: vec![0u64; num_bits.div_ceil(64) as usize],
@@ -101,6 +107,9 @@ impl BloomFilter {
 
         let num_bits = u64::from_le_bytes(bytes[..8].try_into().expect("8 byte slice"));
         let num_hashes = u32::from_le_bytes(bytes[8..12].try_into().expect("4 byte slice"));
+        if !(MIN_HASH_COUNT..=MAX_HASH_COUNT).contains(&num_hashes) {
+            return Err(BloomError::InvalidHashCount { num_hashes });
+        }
         let words_bytes = &bytes[12..];
 
         if !words_bytes.len().is_multiple_of(8) || num_bits == 0 {
@@ -249,6 +258,21 @@ mod tests {
         corrupt[0] = 0xff;
         let error = BloomFilter::decode(&corrupt).expect_err("mismatched words should fail");
         assert!(matches!(error, BloomError::BitCountMismatch { .. }));
+    }
+
+    #[test]
+    fn invalid_encoded_hash_counts_are_rejected() {
+        for num_hashes in [0, 33, u32::MAX] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&64u64.to_le_bytes());
+            bytes.extend_from_slice(&num_hashes.to_le_bytes());
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+
+            assert_eq!(
+                BloomFilter::decode(&bytes),
+                Err(BloomError::InvalidHashCount { num_hashes })
+            );
+        }
     }
 }
 

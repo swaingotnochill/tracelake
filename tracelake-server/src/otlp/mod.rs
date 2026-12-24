@@ -10,8 +10,8 @@ mod json;
 mod mapping;
 
 use axum::Extension;
-use axum::body::Bytes;
-use axum::extract::State;
+use axum::body::{Bytes, to_bytes};
+use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracelake_core::Span;
 use tracelake_ingest::{IngestError, TraceLakeDb};
 use tracelake_query::{QueryError, TraceLakeReader};
@@ -43,9 +43,18 @@ pub const TRACES_ROUTE: &str = "/otlp/v1/traces";
 const UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 
 /// Requests decompressed, decoded, and mapped at the same time. Each can
-/// hold a 32 MiB body and what it decodes to; more wait their turn, so a run
-/// of large or gzip-bomb requests cannot grow memory without bound.
+/// hold a 32 MiB body and what it decodes to; excess requests are rejected
+/// so large or gzip-bomb requests cannot grow memory without bound.
 const MAX_CONCURRENT_DECODES: usize = 4;
+
+/// Distinct traces one export may read for duplicate suppression. Past this
+/// budget, writing every span is safer than an unbounded dedupe pass.
+const MAX_DEDUPE_TRACES: usize = 10_000;
+
+/// Input spans one export may compare with their stored copies.
+const MAX_DEDUPE_SPANS: usize = 100_000;
+const _: () = assert!(MAX_DEDUPE_TRACES > 0);
+const _: () = assert!(MAX_DEDUPE_SPANS > 0);
 
 /// Settings of the OTLP endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,7 +96,7 @@ impl OtlpSettings {
 pub struct OtlpState {
     settings: OtlpSettings,
     rate: SpanRateLimiter,
-    decodes: Semaphore,
+    decodes: Arc<Semaphore>,
 }
 
 impl OtlpState {
@@ -97,7 +106,7 @@ impl OtlpState {
         Self {
             settings,
             rate,
-            decodes: Semaphore::new(MAX_CONCURRENT_DECODES),
+            decodes: Arc::new(Semaphore::new(MAX_CONCURRENT_DECODES)),
         }
     }
 }
@@ -155,18 +164,47 @@ impl From<DecodeError> for Failure {
 pub async fn post_traces(
     State(state): State<AppState>,
     caller: Option<Extension<CallerTenant>>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
     let encoding = match request_encoding(&headers) {
         Ok(encoding) => encoding,
         Err(error) => return failure_response(Encoding::Json, Failure::from(error)),
     };
+    if let Err(failure) = check_writable(&state.db) {
+        return failure_response(encoding, failure);
+    }
+    // Admission precedes body buffering, and there is no unbounded waiter
+    // queue: four occupied decode slots reject another request immediately.
+    let permit = match acquire_decode(&state.otlp) {
+        Ok(permit) => permit,
+        Err(failure) => return failure_response(encoding, failure),
+    };
+    let body = match to_bytes(body, MAX_REQUEST_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return failure_response(
+                encoding,
+                Failure::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("body is larger than {MAX_REQUEST_BYTES} bytes"),
+                ),
+            );
+        }
+    };
     let caller = caller.map(|Extension(CallerTenant(tenant))| tenant);
-    match export(&state, caller, headers, body, encoding).await {
+    match export(&state, caller, headers, body, encoding, permit).await {
         Ok(batch) => export_response(encoding, &batch),
         Err(failure) => failure_response(encoding, failure),
     }
+}
+
+/// Takes one decode slot without queueing behind earlier requests.
+fn acquire_decode(otlp: &Arc<OtlpState>) -> Result<OwnedSemaphorePermit, Failure> {
+    Arc::clone(&otlp.decodes)
+        .try_acquire_owned()
+        .map_err(|_| Failure::unavailable("all OTLP decode slots are occupied; retry shortly"))
 }
 
 async fn export(
@@ -175,11 +213,11 @@ async fn export(
     headers: HeaderMap,
     body: Bytes,
     encoding: Encoding,
+    permit: OwnedSemaphorePermit,
 ) -> Result<MappedBatch, Failure> {
-    check_writable(&state.db)?;
-    let mut batch = read_batch(&state.otlp, caller, headers, body, encoding).await?;
+    let mut batch = read_batch(&state.otlp, caller, headers, body, encoding, permit).await?;
     take_rate(&state.otlp.rate, &batch.spans)?;
-    let changed = changed_spans(&state.reader, std::mem::take(&mut batch.spans)).await?;
+    let changed = changed_spans(state, std::mem::take(&mut batch.spans)).await?;
     store(state, &changed).await?;
     Ok(batch)
 }
@@ -193,14 +231,10 @@ async fn read_batch(
     headers: HeaderMap,
     body: Bytes,
     encoding: Encoding,
+    permit: OwnedSemaphorePermit,
 ) -> Result<MappedBatch, Failure> {
-    let _permit = otlp
-        .decodes
-        .acquire()
-        .await
-        .map_err(|error| Failure::internal(&error))?;
     let otlp = Arc::clone(otlp);
-    tokio::task::spawn_blocking(move || -> Result<MappedBatch, Failure> {
+    spawn_decode(permit, move || -> Result<MappedBatch, Failure> {
         let bytes = decompressed(&headers, &body, MAX_REQUEST_BYTES)?;
         let decoded = decode_request(encoding, &bytes)?;
         Ok(map_request(
@@ -212,6 +246,22 @@ async fn read_batch(
     })
     .await
     .map_err(|error| Failure::internal(&error))?
+}
+
+/// Runs blocking work while owning its admission permit. Dropping the
+/// returned join handle detaches the work but cannot release the permit early.
+fn spawn_decode<T, F>(
+    permit: OwnedSemaphorePermit,
+    work: F,
+) -> tokio::task::JoinHandle<Result<T, Failure>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Failure> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
 }
 
 /// The answer while the hot store cannot take writes until a restart: a
@@ -249,6 +299,9 @@ fn take_rate(rate: &SpanRateLimiter, spans: &[Span]) -> Result<(), Failure> {
     })
 }
 
+/// (tenant, namespace) to the distinct trace ids an export touches.
+type TraceSets<'a> = BTreeMap<(&'a str, &'a str), BTreeSet<String>>;
+
 /// (tenant, namespace, trace id, span id) of a span.
 type SpanIdentity = (String, String, String, String);
 
@@ -264,23 +317,52 @@ fn identity(span: &Span) -> SpanIdentity {
 /// Drops every span identical to the copy already stored, hot or
 /// compacted, so exporting the same batch again writes nothing.
 ///
-/// The stored copies are read for nothing else. When they cannot be read
-/// from the segment store (a file is damaged or missing, or compaction kept
-/// overtaking the read), no span is dropped and the whole batch is written,
-/// as `POST /v1/spans` writes spans: a span stored twice is read once.
-/// Trouble in the segment store must not make an exporter lose its spans.
-/// A failure of the hot store stays a failure: the write could not be
-/// stored either.
-async fn changed_spans(reader: &TraceLakeReader, spans: Vec<Span>) -> Result<Vec<Span>, Failure> {
-    let mut traces: BTreeMap<(&str, &str), BTreeSet<String>> = BTreeMap::new();
+/// The pass has a deadline and fixed trace/span budgets. A timeout or an
+/// over-budget batch writes every span, preserving no-loss export semantics.
+/// When stored copies cannot be read from the segment store (a file is
+/// damaged or missing, or compaction kept overtaking the read), no span is
+/// dropped either: a span stored twice is read once. A failure of the hot
+/// store stays a failure because the replacement write could not be stored.
+async fn changed_spans(state: &AppState, spans: Vec<Span>) -> Result<Vec<Span>, Failure> {
+    let mut traces = TraceSets::new();
     for span in &spans {
         traces
             .entry((span.tenant_id.as_str(), span.namespace.as_str()))
             .or_default()
             .insert(span.trace_id.clone());
     }
-    let mut stored: HashMap<SpanIdentity, Span> = HashMap::new();
-    let mut unread = None;
+    let trace_count = traces.values().map(BTreeSet::len).sum::<usize>();
+    if spans.len() > MAX_DEDUPE_SPANS || trace_count > MAX_DEDUPE_TRACES {
+        eprintln!(
+            "otlp export: dedupe budget exceeded by {} spans in {trace_count} traces, so every span is written",
+            spans.len()
+        );
+        return Ok(spans);
+    }
+    let deadline = state.limits.limits().query_timeout;
+    let stored = match tokio::time::timeout(deadline, stored_spans(&state.reader, traces)).await {
+        Ok(result) => result?,
+        Err(_) => {
+            eprintln!("otlp export: dedupe exceeded {deadline:?}, so every span is written");
+            return Ok(spans);
+        }
+    };
+    let Some(stored) = stored else {
+        return Ok(spans);
+    };
+    Ok(spans
+        .into_iter()
+        .filter(|span| stored.get(&identity(span)) != Some(span))
+        .collect())
+}
+
+/// Reads stored copies for the export's trace sets. `None` means an
+/// unreadable segment store, for which the caller writes all input spans.
+async fn stored_spans(
+    reader: &TraceLakeReader,
+    traces: TraceSets<'_>,
+) -> Result<Option<HashMap<SpanIdentity, Span>>, Failure> {
+    let mut stored = HashMap::new();
     for ((tenant_id, namespace), trace_ids) in traces {
         let trace_ids: Vec<String> = trace_ids.into_iter().collect();
         match reader.get_traces(tenant_id, namespace, &trace_ids).await {
@@ -291,21 +373,14 @@ async fn changed_spans(reader: &TraceLakeReader, spans: Vec<Span>) -> Result<Vec
             }
             Err(QueryError::Hot(error)) => return Err(ingest_failure(&error)),
             Err(error) => {
-                unread = Some(error);
-                break;
+                eprintln!(
+                    "otlp export: the stored copies could not be read, so every span is written: {error}"
+                );
+                return Ok(None);
             }
         }
     }
-    if let Some(error) = unread {
-        eprintln!(
-            "otlp export: the stored copies could not be read, so every span is written: {error}"
-        );
-        return Ok(spans);
-    }
-    Ok(spans
-        .into_iter()
-        .filter(|span| stored.get(&identity(span)) != Some(span))
-        .collect())
+    Ok(Some(stored))
 }
 
 async fn store(state: &AppState, spans: &[Span]) -> Result<(), Failure> {
@@ -411,4 +486,74 @@ fn failure_response(encoding: Encoding, failure: Failure) -> Response {
             .insert(RETRY_AFTER, HeaderValue::from(seconds));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_decodes_hold_every_permit_until_blocking_work_ends() {
+        let otlp = Arc::new(OtlpState::new(OtlpSettings::default()));
+        let permits: Vec<_> = (0..MAX_CONCURRENT_DECODES)
+            .map(|_| acquire_decode(&otlp).expect("a decode slot"))
+            .collect();
+        let (started_tx, mut started_rx) = mpsc::unbounded_channel();
+        let (finished_tx, mut finished_rx) = mpsc::unbounded_channel();
+        let mut releases = Vec::new();
+        let mut tasks = Vec::new();
+        for permit in permits {
+            let (release_tx, release_rx) = oneshot::channel();
+            releases.push(release_tx);
+            let (started_tx, finished_tx) = (started_tx.clone(), finished_tx.clone());
+            tasks.push(spawn_decode(permit, move || {
+                started_tx
+                    .send(())
+                    .map_err(|error| Failure::internal(&error))?;
+                release_rx
+                    .blocking_recv()
+                    .map_err(|error| Failure::internal(&error))?;
+                finished_tx
+                    .send(())
+                    .map_err(|error| Failure::internal(&error))?;
+                Ok(())
+            }));
+        }
+        for _ in 0..MAX_CONCURRENT_DECODES {
+            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+                .await
+                .expect("blocking work starts")
+                .expect("started sender remains open");
+        }
+
+        // Dropping every JoinHandle models client disconnects. It detaches
+        // blocking work; it must not admit a fifth decode.
+        drop(tasks);
+        assert_eq!(otlp.decodes.available_permits(), 0);
+        let busy = acquire_decode(&otlp).expect_err("the fifth is rejected");
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            busy.retry_after,
+            Some(Duration::from_secs(UNAVAILABLE_RETRY_AFTER_SECS))
+        );
+
+        for release in releases {
+            release.send(()).expect("blocking work is still running");
+        }
+        for _ in 0..MAX_CONCURRENT_DECODES {
+            tokio::time::timeout(Duration::from_secs(5), finished_rx.recv())
+                .await
+                .expect("blocking work finishes")
+                .expect("finished sender remains open");
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while otlp.decodes.available_permits() < MAX_CONCURRENT_DECODES {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all permits return after blocking work");
+        assert!(acquire_decode(&otlp).is_ok());
+    }
 }

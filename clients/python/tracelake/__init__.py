@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import (
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+)
 
 __all__ = ["TraceLakeClient", "TraceLakeError", "__version__"]
 __version__ = "0.1.0"
@@ -15,7 +19,11 @@ MAX_RESULT_LIMIT = 1000
 
 
 class TraceLakeError(Exception):
-    """An HTTP or transport failure from TraceLake."""
+    """An HTTP or transport failure from TraceLake.
+
+    HTTP failures retain the decoded body and response headers. Transport
+    failures have no status, body, or headers.
+    """
 
     def __init__(
         self,
@@ -23,10 +31,31 @@ class TraceLakeError(Exception):
         *,
         status: int | None = None,
         body: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.body = body
+        self.headers = headers
+
+
+class _AuthStrippingRedirectHandler(HTTPRedirectHandler):
+    """Follow redirects without forwarding credentials to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is not None and _origin(req.full_url) != _origin(newurl):
+            for header_values in (redirected.headers, redirected.unredirected_hdrs):
+                for name in list(header_values):
+                    if name.lower() in ("authorization", "proxy-authorization"):
+                        del header_values[name]
+        return redirected
+
+
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parts = urlsplit(url)
+    default_port = {"http": 80, "https": 443}.get(parts.scheme.lower())
+    return (parts.scheme.lower(), parts.hostname, parts.port or default_port)
 
 
 def _segment(value: str) -> str:
@@ -51,6 +80,7 @@ class TraceLakeClient:
         self.base_url = base_url.rstrip("/")
         self.api_token = api_token
         self.timeout = float(timeout)
+        self._opener = build_opener(_AuthStrippingRedirectHandler())
 
     def _headers(self, has_body: bool) -> dict[str, str]:
         headers = {"accept": "application/json"}
@@ -80,17 +110,10 @@ class TraceLakeClient:
             headers=self._headers(data is not None),
         )
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 payload = response.read()
         except HTTPError as error:
-            payload = error.read()
-            parsed = self._decode(payload)
-            message = (
-                parsed.get("error") if isinstance(parsed, dict) else None
-            ) or f"HTTP {error.code} from TraceLake"
-            raise TraceLakeError(
-                str(message), status=error.code, body=parsed
-            ) from error
+            raise self._http_error(error) from error
         except (URLError, OSError) as error:
             raise TraceLakeError(f"TraceLake request failed: {error}") from error
 
@@ -132,17 +155,25 @@ class TraceLakeClient:
             headers["authorization"] = f"Bearer {self.api_token}"
         request = Request(url, data=payload, method="POST", headers=headers)
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 return response.read()
         except HTTPError as error:
-            raw = error.read()
-            parsed = self._decode(raw)
-            message = (
-                parsed.get("error") if isinstance(parsed, dict) else None
-            ) or f"HTTP {error.code} from TraceLake"
-            raise TraceLakeError(str(message), status=error.code, body=parsed) from error
+            raise self._http_error(error) from error
         except (URLError, OSError) as error:
             raise TraceLakeError(f"TraceLake request failed: {error}") from error
+
+    def _http_error(self, error: HTTPError) -> TraceLakeError:
+        parsed = self._decode(error.read())
+        message = (
+            parsed.get("error") if isinstance(parsed, dict) else None
+        ) or f"HTTP {error.code} from TraceLake"
+        headers = dict(error.headers.items()) if error.headers is not None else None
+        return TraceLakeError(
+            str(message), status=error.code, body=parsed, headers=headers
+        )
+
+    def whoami(self) -> dict[str, Any]:
+        return self._request("GET", "/v1/whoami")
 
     def get_trace(self, tenant_id: str, namespace: str, trace_id: str) -> dict[str, Any]:
         return self._request(

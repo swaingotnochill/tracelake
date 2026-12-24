@@ -14,6 +14,12 @@ use tracelake_core::{
 use tracelake_ingest::TraceLakeDb;
 
 use crate::merge::merge_spans;
+use crate::trace_search::cache::{ByteLru, budget_from_env};
+
+/// Default byte budget of decoded segment bloom filters.
+const DEFAULT_BLOOM_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Environment variable that overrides [`DEFAULT_BLOOM_CACHE_BYTES`].
+const BLOOM_CACHE_BYTES_ENV: &str = "TRACELAKE_BLOOM_CACHE_BYTES";
 
 /// Errors returned while fetching traces.
 #[derive(Debug, Error)]
@@ -113,7 +119,7 @@ const _: () = assert!(MAX_CACHED_HOT_INDEXES > 0);
 pub(crate) struct HotTextState {
     pub version: u64,
     pub base: Arc<CachedTextIndex>,
-    pub fingerprints: HashMap<String, u64>,
+    pub fingerprints: HashMap<(String, String), u64>,
     pub deltas: Vec<Arc<CachedTextIndex>>,
     pub delta_spans: usize,
 }
@@ -159,7 +165,8 @@ impl HotTextCache {
 }
 
 /// Reads traces by merging the hot SlateDB store with compacted segments.
-/// Cloning shares the hot store, segment store handles, and hot text cache.
+/// Cloning shares the hot store, segment stores, decoded bloom filters,
+/// hot text indexes, and trace-pack metadata.
 #[derive(Clone)]
 pub struct TraceLakeReader {
     pub(crate) db: TraceLakeDb,
@@ -168,6 +175,7 @@ pub struct TraceLakeReader {
     pub(crate) base_path: String,
     pub(crate) hot_text: Arc<HotTextCache>,
     pub(crate) search: Arc<crate::trace_search::cache::SearchCaches>,
+    pub(crate) blooms: Arc<ByteLru<String, BloomFilter>>,
 }
 
 impl TraceLakeReader {
@@ -181,6 +189,10 @@ impl TraceLakeReader {
             base_path: base_path.into(),
             hot_text: Arc::new(HotTextCache::default()),
             search: Arc::new(crate::trace_search::cache::SearchCaches::default()),
+            blooms: Arc::new(ByteLru::new(budget_from_env(
+                BLOOM_CACHE_BYTES_ENV,
+                DEFAULT_BLOOM_CACHE_BYTES,
+            ))),
         }
     }
 
@@ -236,11 +248,10 @@ impl TraceLakeReader {
     ///   that does not exist, which no retry repairs: the read fails with
     ///   that error.
     ///
-    /// Both retries stop after [`MAX_READ_ATTEMPTS`]: `take`'s last pair
-    /// stands, which the read order keeps right against a pass, and a read
-    /// that found another file gone at every attempt fails with
-    /// [`QueryError::Overtaken`], which tells the caller that the same
-    /// request can succeed a moment later.
+    /// Both retries stop after [`MAX_READ_ATTEMPTS`]. An unstable hot-read
+    /// epoch, or a different missing segment file on every attempt, fails with
+    /// [`QueryError::Overtaken`], which tells the caller that the same request
+    /// can succeed a moment later.
     pub(crate) async fn read_beside_compaction<Taken, T, Take, Read>(
         &self,
         mut take: impl FnMut() -> Take,
@@ -282,16 +293,17 @@ impl TraceLakeReader {
     where
         Take: Future<Output = Result<Taken, QueryError>>,
     {
-        for attempt in 1..MAX_READ_ATTEMPTS {
-            assert!(attempt < MAX_READ_ATTEMPTS);
+        for attempt in 1..=MAX_READ_ATTEMPTS {
+            assert!(attempt <= MAX_READ_ATTEMPTS);
             let epoch = self.db.compaction_epoch();
             let taken = take().await?;
             if self.db.compaction_epoch() == epoch {
                 return Ok(taken);
             }
         }
-        let taken = take().await?;
-        Ok(taken)
+        Err(QueryError::Overtaken {
+            attempts: MAX_READ_ATTEMPTS,
+        })
     }
 
     /// The hot store's part of some traces of one namespace: each trace's
@@ -541,17 +553,29 @@ impl TraceLakeReader {
     }
 
     /// A segment's bloom filter, or `None` for a segment without one.
-    async fn read_bloom(&self, entry: &SegmentEntry) -> Result<Option<BloomFilter>, QueryError> {
+    async fn read_bloom(
+        &self,
+        entry: &SegmentEntry,
+    ) -> Result<Option<Arc<BloomFilter>>, QueryError> {
         let Some(bloom_file) = segment_file(entry, SegmentFileKind::Bloom) else {
             return Ok(None);
         };
-        let bytes = self
-            .store
-            .get(&Path::from(bloom_file.path.as_str()))
-            .await?
-            .bytes()
-            .await?;
-        Ok(Some(BloomFilter::decode(&bytes)?))
+        Ok(Some(self.bloom_for_file(&bloom_file.path).await?))
+    }
+
+    /// Reads and decodes one bloom object, reusing a cached decoded filter.
+    pub(crate) async fn bloom_for_file(&self, path: &str) -> Result<Arc<BloomFilter>, QueryError> {
+        if let Some(bloom) = self.blooms.get(&path.to_string()) {
+            return Ok(bloom);
+        }
+        let bytes = self.store.get(&Path::from(path)).await?.bytes().await?;
+        let bloom = Arc::new(BloomFilter::decode(&bytes)?);
+        self.blooms.insert(
+            path.to_string(),
+            Arc::clone(&bloom),
+            bytes.len().saturating_add(path.len()),
+        );
+        Ok(bloom)
     }
 
     /// Reads one trace from a segment's trace pack.
@@ -624,13 +648,97 @@ fn segment_file(entry: &SegmentEntry, kind: SegmentFileKind) -> Option<&SegmentF
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
     use chrono::{TimeZone, Utc};
+    use futures::stream::BoxStream;
     use serde_json::json;
     use slatedb::object_store::memory::InMemory;
+    use slatedb::object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult, Result as StoreResult,
+    };
+    use std::sync::atomic::AtomicUsize;
     use tracelake_compact::Compactor;
     use tracelake_core::{Span, SpanStatus, SpanType};
 
     const BASE_PATH: &str = "tracelake/segments";
+
+    #[derive(Debug)]
+    struct CountingStore {
+        inner: Arc<dyn ObjectStore>,
+        bloom_reads: AtomicUsize,
+        pack_heads: AtomicUsize,
+    }
+
+    impl CountingStore {
+        fn new(inner: Arc<dyn ObjectStore>) -> Self {
+            Self {
+                inner,
+                bloom_reads: AtomicUsize::new(0),
+                pack_heads: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl std::fmt::Display for CountingStore {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "CountingStore({})", self.inner)
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for CountingStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> StoreResult<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> StoreResult<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(&self, location: &Path, options: GetOptions) -> StoreResult<GetResult> {
+            if location.as_ref().ends_with(".bloom") {
+                self.bloom_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn head(&self, location: &Path) -> StoreResult<ObjectMeta> {
+            if location.as_ref().ends_with(".tracepack") {
+                self.pack_heads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.head(location).await
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, StoreResult<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn delete(&self, location: &Path) -> StoreResult<()> {
+            self.inner.delete(location).await
+        }
+
+        async fn copy(&self, from: &Path, to: &Path) -> StoreResult<()> {
+            self.inner.copy(from, to).await
+        }
+
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> StoreResult<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
 
     fn make_span(
         tenant_id: &str,
@@ -674,6 +782,72 @@ mod tests {
             .compact(&db)
             .await
             .expect("compaction should succeed");
+    }
+
+    /// Compacts one trace and returns a reader over an instrumented store.
+    async fn counting_reader(name: &str) -> (Arc<CountingStore>, TraceLakeReader) {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let span = make_span("tenantid-1", "default", "trace-1", "span-a", 1);
+        compact_spans(&inner, std::slice::from_ref(&span)).await;
+        let store = Arc::new(CountingStore::new(inner));
+        let db = TraceLakeDb::open_in_memory(name)
+            .await
+            .expect("db should open");
+        let reader = TraceLakeReader::new(db, store.clone(), BASE_PATH);
+        (store, reader)
+    }
+
+    #[tokio::test]
+    async fn repeated_reads_share_decoded_blooms_and_pack_metadata() {
+        let (store, reader) = counting_reader("/repeated-metadata").await;
+        reader
+            .get_trace("tenantid-1", "default", "trace-1")
+            .await
+            .expect("first read should succeed")
+            .expect("trace should exist");
+        let ids = vec!["trace-1".to_string()];
+        reader
+            .clone()
+            .get_traces("tenantid-1", "default", &ids)
+            .await
+            .expect("read through a clone should succeed");
+
+        assert_eq!(store.bloom_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(store.pack_heads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_zero_bloom_budget_fetches_each_time() {
+        let (store, mut reader) = counting_reader("/disabled-bloom-cache").await;
+        reader.blooms = Arc::new(ByteLru::new(0));
+        for _ in 0..2 {
+            reader
+                .get_trace("tenantid-1", "default", "trace-1")
+                .await
+                .expect("read should succeed")
+                .expect("trace should exist");
+        }
+        assert_eq!(store.bloom_reads.load(Ordering::SeqCst), 2);
+        assert!(reader.blooms.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bloom_decode_error_is_not_cached() {
+        let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        inner
+            .put(&Path::from("bad.bloom"), b"not a bloom".as_slice().into())
+            .await
+            .expect("invalid bloom should write");
+        let store = Arc::new(CountingStore::new(inner));
+        let db = TraceLakeDb::open_in_memory("/invalid-bloom-cache")
+            .await
+            .expect("db should open");
+        let reader = TraceLakeReader::new(db, store.clone(), BASE_PATH);
+        for _ in 0..2 {
+            assert!(reader.bloom_for_file("bad.bloom").await.is_err());
+        }
+        assert_eq!(store.bloom_reads.load(Ordering::SeqCst), 2);
+        assert!(reader.blooms.is_empty());
     }
 
     #[test]
@@ -766,8 +940,13 @@ mod tests {
                 |taken| async move { Ok(taken) },
             )
             .await
-            .expect("the read should succeed");
-        assert_eq!(answer, MAX_READ_ATTEMPTS, "the last take stands");
+            .expect_err("an unstable read must fail instead of accepting its last take");
+        assert!(matches!(
+            answer,
+            QueryError::Overtaken {
+                attempts: MAX_READ_ATTEMPTS
+            }
+        ));
         assert_eq!(takes.load(Ordering::SeqCst), MAX_READ_ATTEMPTS);
     }
 

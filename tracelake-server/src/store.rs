@@ -104,7 +104,15 @@ impl StoreSettings {
         data_dir: PathBuf,
         prefix: String,
     ) -> Result<Self, StoreError> {
-        if kind != StoreKind::Local && bucket.as_deref().is_none_or(str::is_empty) {
+        let normalize = |value: Option<String>| {
+            value
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        };
+        let bucket = normalize(bucket);
+        let region = normalize(region);
+        let endpoint = normalize(endpoint);
+        if kind != StoreKind::Local && bucket.is_none() {
             return Err(StoreError::MissingSetting {
                 name: "TRACELAKE_BUCKET",
                 kind: kind.as_str(),
@@ -351,6 +359,22 @@ mod tests {
         assert_eq!(StoreKind::parse("LOCAL").ok(), Some(StoreKind::Local));
         assert_eq!(StoreKind::parse(" s3 ").ok(), Some(StoreKind::S3));
         assert_eq!(StoreKind::parse("Gcs").ok(), Some(StoreKind::Gcs));
+    }
+
+    #[test]
+    fn empty_region_and_endpoint_are_unset() {
+        let settings = StoreSettings::from_values(
+            StoreKind::S3,
+            Some("bucket".to_string()),
+            Some("  ".to_string()),
+            Some(String::new()),
+            PathBuf::from("./unused"),
+            "tracelake".to_string(),
+        )
+        .expect("settings are valid");
+
+        assert_eq!(settings.region, None);
+        assert_eq!(settings.endpoint, None);
     }
 
     #[tokio::test]

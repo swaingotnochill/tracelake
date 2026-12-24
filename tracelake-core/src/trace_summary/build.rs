@@ -533,7 +533,7 @@ fn names(dict: &Dict, ids: &[u32]) -> Vec<String> {
 
 fn root_span_row(root: SpanRow) -> RootSpan {
     RootSpan {
-        duration_ns: root.end_ns.map(|end| end - root.start_ns),
+        duration_ns: root.end_ns.map(|end| end.saturating_sub(root.start_ns)),
         span_id: root.span_id,
         name: root.name,
         span_type: root.span_type,

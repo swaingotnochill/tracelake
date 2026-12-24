@@ -12,7 +12,7 @@ use tracelake_ingest::{EvalLog, IngestError, eval_sample_schema, sample_records}
 use tracelake_query::{AggregateRequest, AggregateResult, QueryError, RecordQuery};
 
 use crate::AppState;
-use crate::ingest_handler::ErrorBody;
+use crate::ingest_handler::{ErrorBody, check_writable};
 use crate::query_handler::{limit_response, validate_result_limit};
 
 type ApiResult<T> = Result<(StatusCode, Json<T>), (StatusCode, Json<ErrorBody>)>;
@@ -72,6 +72,9 @@ pub async fn put_table_schema(
     Path((tenant_id, namespace, table)): Path<(String, String, String)>,
     Json(schema): Json<TableSchema>,
 ) -> Response {
+    if let Err(refusal) = check_writable(&state) {
+        return refusal.into_response();
+    }
     if let Err(refusal) = check_schema_change(&state, &tenant_id, &namespace, &table, &schema).await
     {
         return refusal.into_response();
@@ -176,6 +179,7 @@ pub async fn post_records(
     Path((tenant_id, namespace, table)): Path<(String, String, String)>,
     Json(body): Json<RecordsBody>,
 ) -> ApiResult<Value> {
+    check_writable(&state)?;
     validate_location(&tenant_id, &namespace, &table)?;
     state
         .limits
@@ -228,6 +232,7 @@ pub async fn delete_record(
     State(state): State<AppState>,
     Path((tenant_id, namespace, table, record_id)): Path<(String, String, String, String)>,
 ) -> ApiResult<Value> {
+    check_writable(&state)?;
     validate_location(&tenant_id, &namespace, &table)?;
     tracelake_core::validate_path_segment("record_id", &record_id)
         .map_err(|error| bad_request(error.to_string()))?;
@@ -303,6 +308,7 @@ pub async fn post_evals(
     State(state): State<AppState>,
     Json(body): Json<EvalsBody>,
 ) -> ApiResult<Value> {
+    check_writable(&state)?;
     validate_location(
         &body.tenant_id,
         &body.namespace,
@@ -312,6 +318,8 @@ pub async fn post_evals(
         .limits
         .check_rate(&body.tenant_id)
         .map_err(limit_response)?;
+    let mut records =
+        sample_records(&body.log, None).map_err(|error| bad_request(error.to_string()))?;
     let schema = put_schema_with(
         &state.store,
         &state.base_path,
@@ -323,8 +331,6 @@ pub async fn post_evals(
     .await
     .map_err(compact_api_error)?;
 
-    let mut records =
-        sample_records(&body.log, None).map_err(|error| bad_request(error.to_string()))?;
     for record in &mut records {
         record.fields.retain(|name, _| schema.field(name).is_some());
     }

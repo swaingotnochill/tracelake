@@ -2,6 +2,14 @@ use crate::path_index::{PathComparison, PathScalar, PathStats};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use thiserror::Error;
+
+/// Errors returned when segment numbering cannot advance safely.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SegmentError {
+    #[error("segment number space is exhausted")]
+    SegmentNumberExhausted,
+}
 
 /// Different schemas must not share packs, so the manifest records the table it
 /// belongs to; trace manifests leave it unset.
@@ -383,11 +391,13 @@ impl SegmentManifest {
     }
 
     /// Next free segment number: one above the highest suffix the manifest
-    /// names now or has named in any published generation.
-    pub fn next_segment_number(&self) -> u32 {
+    /// names now or has named in any published generation. Returns an error
+    /// rather than reusing zero after `u32::MAX`.
+    pub fn next_segment_number(&self) -> Result<u32, SegmentError> {
         self.highest_segment_number
             .max(self.highest_listed_number())
-            + 1
+            .checked_add(1)
+            .ok_or(SegmentError::SegmentNumberExhausted)
     }
 
     /// Raises [`Self::highest_segment_number`] to cover every segment the
@@ -660,13 +670,20 @@ mod tests {
     #[test]
     fn next_segment_number_follows_the_highest_suffix() {
         let mut manifest = SegmentManifest::new("tenant-1", "default");
-        assert_eq!(manifest.next_segment_number(), 1);
+        assert_eq!(manifest.next_segment_number(), Ok(1));
 
         manifest.segments.push(example_entry("segment-000007"));
         manifest.segments.push(example_entry("segment-000002"));
 
-        assert_eq!(manifest.next_segment_number(), 8);
-        assert_eq!(segment_id(manifest.next_segment_number()), "segment-000008");
+        assert_eq!(manifest.next_segment_number(), Ok(8));
+        assert_eq!(
+            segment_id(
+                manifest
+                    .next_segment_number()
+                    .expect("number should advance")
+            ),
+            "segment-000008"
+        );
     }
 
     #[test]
@@ -679,11 +696,11 @@ mod tests {
 
         // A rewrite removes the newest segment, then every segment.
         manifest.segments.pop();
-        assert_eq!(manifest.next_segment_number(), 3);
+        assert_eq!(manifest.next_segment_number(), Ok(3));
         manifest.segments.clear();
         manifest.record_segment_numbers();
         assert_eq!(manifest.highest_segment_number, 2);
-        assert_eq!(manifest.next_segment_number(), 3);
+        assert_eq!(manifest.next_segment_number(), Ok(3));
 
         // A manifest written before the field existed reads as zero and
         // numbers from its listed segments.
@@ -691,6 +708,23 @@ mod tests {
             serde_json::from_str(r#"{"version":1,"tenant_id":"t","namespace":"n","segments":[]}"#)
                 .expect("legacy manifest should decode");
         assert_eq!(legacy.highest_segment_number, 0);
-        assert_eq!(legacy.next_segment_number(), 1);
+        assert_eq!(legacy.next_segment_number(), Ok(1));
+    }
+
+    #[test]
+    fn segment_number_overflow_is_an_error() {
+        let mut manifest = SegmentManifest::new("tenant-1", "default");
+        manifest.highest_segment_number = u32::MAX;
+        assert_eq!(
+            manifest.next_segment_number(),
+            Err(SegmentError::SegmentNumberExhausted)
+        );
+
+        manifest.highest_segment_number = 0;
+        manifest.segments.push(example_entry("segment-4294967295"));
+        assert_eq!(
+            manifest.next_segment_number(),
+            Err(SegmentError::SegmentNumberExhausted)
+        );
     }
 }

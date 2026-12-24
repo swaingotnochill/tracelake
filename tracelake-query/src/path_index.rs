@@ -62,8 +62,14 @@ impl TraceLakeReader {
                 .bytes()
                 .await?,
         )?;
+        let nested = directory.entries.iter().any(|entry| {
+            entry
+                .path
+                .strip_prefix(predicate.path.as_str())
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+        });
         let Some(chunk) = directory.entry(&predicate.path) else {
-            return Ok(if directory.truncated {
+            return Ok(if directory.truncated || nested {
                 PathLookup::Unsupported
             } else {
                 PathLookup::Absent
@@ -72,7 +78,12 @@ impl TraceLakeReader {
 
         let paths_path = Path::from(paths_file.path.as_str());
         let start = chunk.offset;
-        let end = start + chunk.len as u64;
+        let end =
+            start
+                .checked_add(u64::from(chunk.len))
+                .ok_or_else(|| QueryError::InvalidQuery {
+                    reason: format!("path entry '{}' has an invalid byte range", predicate.path),
+                })?;
         let entry_bytes = self.store.get_range(&paths_path, start..end).await?;
         let path_entry = PathIndex::decode_entry(&entry_bytes, directory.doc_count)?;
         let Some(docs) = predicate.matching_entry_docs(&path_entry) else {
@@ -87,20 +98,29 @@ impl TraceLakeReader {
         }
 
         let trace_start = directory.trace_offset;
+        let trace_end = trace_start
+            .checked_add(u64::from(directory.trace_len))
+            .ok_or_else(|| QueryError::InvalidQuery {
+                reason: "path trace mapping has an invalid byte range".to_string(),
+            })?;
         let trace_bytes = self
             .store
-            .get_range(
-                &paths_path,
-                trace_start..trace_start + directory.trace_len as u64,
-            )
+            .get_range(&paths_path, trace_start..trace_end)
             .await?;
         let doc_start = directory.doc_trace_offset;
+        let doc_len = u64::from(directory.doc_count)
+            .checked_mul(4)
+            .ok_or_else(|| QueryError::InvalidQuery {
+                reason: "path document mapping has an invalid byte length".to_string(),
+            })?;
+        let doc_end = doc_start
+            .checked_add(doc_len)
+            .ok_or_else(|| QueryError::InvalidQuery {
+                reason: "path document mapping has an invalid byte range".to_string(),
+            })?;
         let doc_bytes = self
             .store
-            .get_range(
-                &paths_path,
-                doc_start..doc_start + directory.doc_count as u64 * 4,
-            )
+            .get_range(&paths_path, doc_start..doc_end)
             .await?;
         let (trace_ids, doc_trace) = PathIndex::decode_mapping(
             &trace_bytes,
@@ -311,6 +331,17 @@ mod tests {
         assert!(matches!(
             reader.lookup_path(segment, &missing).await.unwrap(),
             PathLookup::Absent
+        ));
+
+        let parent = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::Any,
+            path: "attributes.user".to_string(),
+            op: PathOperator::Exists,
+            value: None,
+        });
+        assert!(matches!(
+            reader.lookup_path(segment, &parent).await.unwrap(),
+            PathLookup::Unsupported
         ));
 
         let unequal = PathFilter::Predicate(PathPredicate {

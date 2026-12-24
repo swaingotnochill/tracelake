@@ -2,8 +2,10 @@ use chrono::{TimeZone, Utc};
 use proptest::prelude::*;
 use proptest::strategy::Strategy;
 use serde_json::{Value, json};
+use std::cmp::Ordering;
 use tracelake_core::{
-    PathColumn, PathComparison, PathIndex, PathScalar, Span, SpanStatus, SpanType,
+    PathColumn, PathComparison, PathEntry, PathIndex, PathScalar, PathType, Span, SpanStatus,
+    SpanType,
 };
 
 fn json_key() -> impl Strategy<Value = String> {
@@ -104,6 +106,53 @@ fn column_values(column: &PathColumn) -> Vec<PathScalar> {
     }
 }
 
+fn edge_i64() -> impl Strategy<Value = i64> {
+    prop_oneof![
+        any::<i64>(),
+        proptest::sample::select(vec![
+            i64::MIN,
+            i64::MAX,
+            9_007_199_254_740_991,
+            9_007_199_254_740_992,
+            9_007_199_254_740_993,
+            9_007_199_254_740_994,
+            -9_007_199_254_740_993,
+            -9_007_199_254_740_994,
+        ]),
+    ]
+}
+
+fn edge_f64() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        any::<f64>(),
+        proptest::sample::select(vec![
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.0,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            9_007_199_254_740_994.0,
+            -9_007_199_254_740_992.0,
+            -9_007_199_254_740_994.0,
+            i64::MIN as f64,
+            i64::MAX as f64,
+        ]),
+    ]
+}
+
+fn check_singleton_index(
+    entry: &PathEntry,
+    comparison: PathComparison,
+    probe: &PathScalar,
+) -> Result<(), TestCaseError> {
+    let docs = entry
+        .matching_docs(comparison, probe)
+        .expect("ordered scalar columns answer");
+    prop_assert_eq!(entry.stats().may_match(comparison, probe), !docs.is_empty());
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -179,5 +228,47 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn mixed_integer_float_comparison_and_pruning_stay_exact(
+        integer in edge_i64(),
+        float in edge_f64(),
+        comparison in proptest::sample::select(vec![
+            PathComparison::Eq,
+            PathComparison::Gt,
+            PathComparison::Ge,
+            PathComparison::Lt,
+            PathComparison::Le,
+        ]),
+    ) {
+        let integer_scalar = PathScalar::I64(integer);
+        let float_scalar = PathScalar::F64(float);
+        let forward = integer_scalar.compare(&float_scalar);
+        prop_assert_eq!(float_scalar.compare(&integer_scalar), forward.map(Ordering::reverse));
+
+        let integer_entry = PathEntry {
+            path: "attributes.n".to_string(),
+            field_type: PathType::I64,
+            column: PathColumn::I64(vec![(0, integer)]),
+        };
+        check_singleton_index(&integer_entry, comparison, &float_scalar)?;
+
+        let float_entry = PathEntry {
+            path: "attributes.n".to_string(),
+            field_type: PathType::F64,
+            column: PathColumn::F64(vec![(0, float)]),
+        };
+        check_singleton_index(&float_entry, comparison, &integer_scalar)?;
+    }
+
+    #[test]
+    fn json_integer_conversion_is_lossless(integer in any::<u64>()) {
+        let expected = i64::try_from(integer).ok().map(PathScalar::I64);
+        prop_assert_eq!(PathScalar::from_json(&json!(integer)), expected);
     }
 }

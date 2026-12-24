@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,12 @@ pub enum SchemaError {
     #[error("field '{name}' is declared more than once")]
     DuplicateField { name: String },
 
+    #[error("field '{name}' default must match its type and be non-null when required")]
+    InvalidDefault { name: String },
+
+    #[error("schema has {fields} fields, more than the {MAX_FIELDS} field limit")]
+    TooManyFields { fields: usize },
+
     #[error("primary key is not set")]
     MissingPrimaryKey,
 
@@ -111,6 +118,9 @@ pub enum EvolutionError {
 
     #[error("new required field '{name}' has no default, so earlier records cannot satisfy it")]
     RequiredWithoutDefault { name: String },
+
+    #[error("next schema is invalid: {0}")]
+    InvalidShape(#[from] SchemaError),
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -182,7 +192,9 @@ impl TableSchema {
 
         for field in &self.fields {
             match record.fields.get(&field.name) {
-                None | Some(Value::Null) if field.required && field.default.is_none() => {
+                None | Some(Value::Null)
+                    if field.required && field.default.as_ref().is_none_or(Value::is_null) =>
+                {
                     return Err(RecordError::MissingRequiredField {
                         name: field.name.clone(),
                     });
@@ -279,6 +291,7 @@ impl TableSchema {
     /// read as. Dropping a field hides its values but leaves them in older
     /// packs. A type change is permitted and must be migrated by the registry.
     pub fn evolve(&self, next: &TableSchema) -> Result<(), EvolutionError> {
+        next.validate_shape()?;
         if self.primary_key != next.primary_key {
             return Err(EvolutionError::PrimaryKeyChanged {
                 from: self.primary_key.clone(),
@@ -288,7 +301,7 @@ impl TableSchema {
 
         for field in &next.fields {
             let added = self.field(&field.name).is_none();
-            if added && field.required && field.default.is_none() {
+            if added && field.required && field.default.as_ref().is_none_or(Value::is_null) {
                 return Err(EvolutionError::RequiredWithoutDefault {
                     name: field.name.clone(),
                 });
@@ -306,8 +319,13 @@ impl TableSchema {
         }
 
         validate_table(&self.table)?;
+        if self.fields.len() > MAX_FIELDS {
+            return Err(SchemaError::TooManyFields {
+                fields: self.fields.len(),
+            });
+        }
 
-        let mut seen: Vec<&str> = Vec::with_capacity(self.fields.len());
+        let mut seen = HashSet::with_capacity(self.fields.len());
         for field in &self.fields {
             if field.name.is_empty() {
                 return Err(SchemaError::EmptyFieldName);
@@ -321,12 +339,16 @@ impl TableSchema {
                     name: field.name.clone(),
                 });
             }
-            if seen.contains(&field.name.as_str()) {
+            if !seen.insert(field.name.as_str()) {
                 return Err(SchemaError::DuplicateField {
                     name: field.name.clone(),
                 });
             }
-            seen.push(&field.name);
+            if !valid_default(field) {
+                return Err(SchemaError::InvalidDefault {
+                    name: field.name.clone(),
+                });
+            }
         }
 
         let key_field = self
@@ -404,6 +426,10 @@ impl SchemaBuilder {
 }
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Most fields one table schema accepts. This bounds load-time validation and
+/// keeps very wide schemas from producing oversized pack descriptors.
+pub const MAX_FIELDS: usize = 1_024;
 
 /// Longest accepted field name. Names become Parquet column names and appear
 /// in aggregation SQL, so the character set is restricted as well.
@@ -486,15 +512,7 @@ pub fn coerce_value(value: &Value, target: FieldType) -> Option<Value> {
             Value::String(text) => text.parse::<i64>().ok().map(Value::from),
             Value::Number(number) => number
                 .as_i64()
-                .or_else(|| {
-                    number
-                        .as_f64()
-                        .filter(|value| value.is_finite() && value.fract() == 0.0)
-                        .and_then(|value| {
-                            (value >= i64::MIN as f64 && value <= i64::MAX as f64)
-                                .then_some(value as i64)
-                        })
-                })
+                .or_else(|| number.as_f64().and_then(f64_to_i64))
                 .map(Value::from),
             Value::Bool(flag) => Some(Value::from(i64::from(*flag))),
             _ => None,
@@ -526,6 +544,19 @@ pub fn coerce_value(value: &Value, target: FieldType) -> Option<Value> {
     }
 }
 
+/// Converts an exactly integral finite float without saturating at `2^63`.
+pub(crate) fn f64_to_i64(value: f64) -> Option<i64> {
+    (value.is_finite()
+        && value.fract() == 0.0
+        && value >= i64::MIN as f64
+        && value < I64_UPPER_EXCLUSIVE_F64)
+        .then_some(value as i64)
+}
+
+/// The exclusive `i64` upper bound as a float. `i64::MAX as f64` rounds up to
+/// this value, so an inclusive comparison would incorrectly accept `2^63`.
+pub(crate) const I64_UPPER_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+
 impl<'a> FieldValue<'a> {
     /// Numeric types order numerically, strings by bytes, and booleans and JSON
     /// return None because only equality is meaningful for them.
@@ -549,6 +580,14 @@ impl<'a> FieldValue<'a> {
             (FieldValue::Json(a), FieldValue::Json(b)) => a == b,
             _ => false,
         }
+    }
+}
+
+fn valid_default(field: &FieldDef) -> bool {
+    match &field.default {
+        None => true,
+        Some(Value::Null) => !field.required,
+        Some(value) => typed_value(field, value).is_ok(),
     }
 }
 
@@ -718,6 +757,101 @@ mod tests {
             .build()
             .expect_err("empty table names are invalid");
         assert_eq!(empty_table, SchemaError::EmptyTable);
+    }
+
+    #[test]
+    fn defaults_are_validated_against_their_fields() {
+        let wrong = TableSchema::builder("t")
+            .field("id", FieldType::String)
+            .required_field_with_default("count", FieldType::I64, json!("not an integer"))
+            .primary_key("id")
+            .build()
+            .expect_err("a mistyped default is invalid");
+        assert_eq!(
+            wrong,
+            SchemaError::InvalidDefault {
+                name: "count".to_string()
+            }
+        );
+
+        let null_required = TableSchema::builder("t")
+            .field("id", FieldType::String)
+            .required_field_with_default("count", FieldType::I64, Value::Null)
+            .primary_key("id")
+            .build()
+            .expect_err("a required null default is invalid");
+        assert_eq!(
+            null_required,
+            SchemaError::InvalidDefault {
+                name: "count".to_string()
+            }
+        );
+
+        let null_optional = TableSchema {
+            version: SCHEMA_VERSION,
+            table: "t".to_string(),
+            primary_key: "id".to_string(),
+            fields: vec![
+                FieldDef {
+                    name: "id".to_string(),
+                    field_type: FieldType::String,
+                    required: false,
+                    default: None,
+                },
+                FieldDef {
+                    name: "count".to_string(),
+                    field_type: FieldType::I64,
+                    required: false,
+                    default: Some(Value::Null),
+                },
+            ],
+        };
+        null_optional
+            .validate_shape()
+            .expect("an optional field may default to null");
+
+        let mut required_fields = null_optional.fields.clone();
+        required_fields[1].required = true;
+        let required_null = TableSchema {
+            fields: required_fields,
+            ..null_optional
+        };
+        assert_eq!(
+            required_null.validate(&Record::new().set("id", json!("r"))),
+            Err(RecordError::MissingRequiredField {
+                name: "count".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn schema_field_count_is_bounded() {
+        let mut builder = TableSchema::builder("t").field("id", FieldType::String);
+        for index in 0..MAX_FIELDS {
+            builder = builder.field(format!("f{index}"), FieldType::Json);
+        }
+        assert_eq!(
+            builder.primary_key("id").build(),
+            Err(SchemaError::TooManyFields {
+                fields: MAX_FIELDS + 1
+            })
+        );
+
+        let mut next = eval_schema();
+        for index in 0..MAX_FIELDS {
+            next.fields.push(FieldDef {
+                name: format!("extra_{index}"),
+                field_type: FieldType::Json,
+                required: false,
+                default: None,
+            });
+        }
+        assert!(matches!(
+            eval_schema().evolve(&next),
+            Err(EvolutionError::InvalidShape(
+                SchemaError::TooManyFields { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -892,6 +1026,36 @@ mod tests {
     }
 
     #[test]
+    fn float_to_i64_coercion_uses_exact_bounds() {
+        assert_eq!(f64_to_i64(I64_UPPER_EXCLUSIVE_F64), None);
+        assert_eq!(f64_to_i64(-I64_UPPER_EXCLUSIVE_F64), Some(i64::MIN));
+        assert_eq!(f64_to_i64(-2.0 * I64_UPPER_EXCLUSIVE_F64), None);
+        assert_eq!(
+            f64_to_i64(f64::from_bits(I64_UPPER_EXCLUSIVE_F64.to_bits() - 1)),
+            Some(9_223_372_036_854_774_784)
+        );
+        for (value, expected) in [
+            (9_007_199_254_740_991.0, 9_007_199_254_740_991),
+            (9_007_199_254_740_992.0, 9_007_199_254_740_992),
+            (9_007_199_254_740_994.0, 9_007_199_254_740_994),
+            (-9_007_199_254_740_994.0, -9_007_199_254_740_994),
+        ] {
+            assert_eq!(f64_to_i64(value), Some(expected));
+            assert_eq!(
+                coerce_value(&json!(value), FieldType::I64),
+                Some(json!(expected))
+            );
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5] {
+            assert_eq!(f64_to_i64(value), None);
+        }
+        assert_eq!(
+            coerce_value(&json!(I64_UPPER_EXCLUSIVE_F64), FieldType::Timestamp),
+            None
+        );
+    }
+
+    #[test]
     fn i64_rejects_fractional_and_f64_accepts_integers() {
         let schema = TableSchema::builder("t")
             .field("id", FieldType::String)
@@ -928,6 +1092,17 @@ mod verify {
 
         if let Some(field_type) = FieldType::from_tag(tag) {
             assert_eq!(field_type.tag(), tag);
+        }
+    }
+
+    /// Successful float-to-integer conversion is exact, finite, and in range.
+    #[kani::proof]
+    fn float_to_i64_is_exact_and_in_range() {
+        let value: f64 = kani::any();
+        if let Some(converted) = f64_to_i64(value) {
+            assert!(value.is_finite());
+            assert!(value >= i64::MIN as f64 && value < I64_UPPER_EXCLUSIVE_F64);
+            assert_eq!(converted as f64, value);
         }
     }
 }

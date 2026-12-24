@@ -7,11 +7,14 @@ use slatedb::object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use tracelake_compact::{RecordPackReader, read_record_manifest, read_schema};
 use tracelake_core::{
-    BloomFilter, FieldDef, FieldType, Record, RecordError, RecordStats, SegmentEntry,
-    SegmentFileKind, TableSchema, typed_value,
+    FieldDef, FieldType, Record, RecordError, RecordStats, SegmentEntry, SegmentFileKind,
+    TableSchema, typed_value,
 };
 
 use crate::trace_fetch::{QueryError, TraceLakeReader, deleted_ids, hot_tombstone_ids};
+
+/// Maximum result rows allowed for record and aggregate queries.
+pub(crate) const MAX_RESULT_LIMIT: usize = 1000;
 
 /// Default result cap when the caller does not set one.
 pub const DEFAULT_RECORD_LIMIT: usize = 100;
@@ -23,6 +26,8 @@ pub struct RecordQuery {
     /// Fields returned per record. The primary key is always included.
     #[serde(default)]
     pub projection: Vec<String>,
+    /// Maximum number of records returned. Effective limits are clamped to
+    /// `1..=1000`, so zero means one.
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -363,13 +368,7 @@ impl TraceLakeReader {
             return Ok(true);
         };
 
-        let bytes = self
-            .store
-            .get(&Path::from(bloom_file.path.as_str()))
-            .await?
-            .bytes()
-            .await?;
-        let bloom = BloomFilter::decode(&bytes)?;
+        let bloom = self.bloom_for_file(&bloom_file.path).await?;
 
         Ok(bloom.contains(record_id.as_bytes()))
     }
@@ -460,6 +459,7 @@ fn filter_and_project_records(
     query: &RecordQuery,
 ) -> Result<Vec<Record>, QueryError> {
     let mut records = Vec::new();
+    let limit = query.limit.clamp(1, MAX_RESULT_LIMIT);
     for record in by_id.values() {
         if let Some(filter) = &query.filter
             && !record_matches(record, schema, filter)?
@@ -468,15 +468,13 @@ fn filter_and_project_records(
         }
 
         records.push(project(record, schema, &query.projection));
-        if records.len() == query.limit {
+        if records.len() == limit {
             break;
         }
     }
 
     assert!(records.len() <= by_id.len());
-    if query.limit > 0 {
-        assert!(records.len() <= query.limit);
-    }
+    assert!(records.len() <= limit);
     Ok(records)
 }
 

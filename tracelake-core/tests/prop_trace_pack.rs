@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use proptest::prelude::*;
 use tracelake_core::{
-    Span, SpanStatus, TokenUsage, Trace, decode_trace_block, decode_trace_block_as,
+    Span, SpanStatus, TokenUsage, Trace, TracePackError, decode_trace_block, decode_trace_block_as,
     decode_trace_pack, encode_trace_pack,
 };
 
@@ -248,5 +248,44 @@ proptest! {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mismatched_span_identities_are_rejected(
+        entries in prop::collection::vec(trace_entry(), 1..=2),
+        mismatch in 0usize..3,
+    ) {
+        let mut traces = build_traces(entries);
+        let span = &mut traces[0].spans[0];
+        match mismatch {
+            0 => span.tenant_id = "other-tenant".to_string(),
+            1 => span.namespace = "other-namespace".to_string(),
+            _ => span.trace_id = "other-trace".to_string(),
+        }
+
+        let rejected = matches!(
+            encode_trace_pack(&traces),
+            Err(TracePackError::SpanTraceMismatch { .. })
+        );
+        prop_assert!(rejected);
+    }
+
+    #[test]
+    fn any_nonzero_count_rejects_an_empty_restamped_block(declared in 1..=u32::MAX) {
+        let block = [0u8];
+        let result = decode_trace_block_as::<serde_json::Value>(
+            &block,
+            declared,
+            crc32fast::hash(&block),
+            true,
+        );
+        let rejected = matches!(
+            result,
+            Err(TracePackError::SpanCountMismatch {
+                expected,
+                found: 0,
+            }) if expected == declared
+        );
+        prop_assert!(rejected);
     }
 }

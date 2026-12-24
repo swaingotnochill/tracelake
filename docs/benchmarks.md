@@ -7,12 +7,13 @@ runs, and the claims the numbers do and do not support.
 
 Three rules apply to every number here:
 
-- Correctness comes first. Each phase asserts a count derived from the corpus.
-  A fast wrong answer is a failed run.
+- Correctness comes first. Each phase checks corpus-derived IDs, ordering,
+  summaries, totals, or aggregates as applicable. A fast wrong answer is a
+  failed run.
 - The dataset shape and store are disclosed next to the result. A number
   without them is not comparable.
-- Warm-cache and cold-cache runs are separate. "Cold" in the harness means a
-  fresh hot store, not a cold object-store connection.
+- Warm-cache and cold-reader runs are separate. "Cold" in the harness names a
+  reader without writable hot data; the object store and OS cache remain shared.
 
 ## Competitor reference
 
@@ -61,16 +62,19 @@ object-store targets.
 
 ## Harness
 
-Run the suite:
+Run the release suite:
 
 ```bash
 cargo run --release -p tracelake-bench -- --dataset smoke
 cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
-cargo run --release -p tracelake-bench -- --dataset smoke --store env
+cargo run --release -p tracelake-bench -- --dataset smoke --store env --scorecard target/smoke-env.json
 ```
 
-The default corpus, with no `--dataset` flag, is 2,000 traces x 10 spans x
-2 KiB per payload field. A named preset replaces that shape.
+`--help` prints all arguments. Parsing is strict: unknown or positional arguments,
+unknown datasets and stores, missing values, invalid numbers, and zero sizes are
+errors rather than being silently ignored. The default corpus, with no
+`--dataset` flag, is 2,000 traces x 10 spans x 2 KiB per payload field. Later
+shape flags override a named preset.
 
 | Flag | Meaning |
 |---|---|
@@ -78,52 +82,175 @@ The default corpus, with no `--dataset` flag, is 2,000 traces x 10 spans x
 | `--dataset d1` | 10,000 traces, 20 spans, 1 KiB |
 | `--dataset d2` | 3.9M traces, 20 spans, 10 KiB |
 | `--dataset d3` | 50M traces, 20 spans, 10 KiB |
-| `--traces N` | Override the trace count |
-| `--spans N` | Override spans per trace |
-| `--payload N` | Override bytes per input and output field |
-| `--iterations N` | Concurrent-search iterations. Default 20. |
+| `--traces N` | Override the trace count; must be positive |
+| `--spans N` | Override spans per trace; must be positive |
+| `--payload N` | Override bytes per input and output field; must be positive |
+| `--iterations N` | Exact concurrent-search iteration count. Default 20. |
 | `--concurrency N` | Concurrent-search workers. Default 4. |
-| `--store memory` | In-memory object store. This is the default. |
+| `--store memory` | Fresh in-memory object and hot stores. This is the default. |
 | `--store env` | Use `TRACELAKE_STORE` and its settings |
+| `--reuse` | Explicitly permit a non-empty local `TRACELAKE_DATA_DIR`; existing data can corrupt the oracle |
 | `--scorecard PATH` | Machine-readable result. Default `target/tracelake-bench-scorecard.json`. |
 
-The generator uses one tenant (`tenant-bench`), one namespace (`default`), two
-models, and `user_id` values `user-0` through `user-49`. Every ninth trace has
-one error span with the text `tool timeout after 30s`. Input and output payloads
-repeat realistic sentences, so the text index has real terms to tokenize.
+Without `--reuse`, a local environment store must be new or empty. This prevents
+an accidental second run from querying an earlier corpus. It does not clear
+remote buckets, OS caches, or an explicitly reused directory.
+
+The generator uses one tenant (`tenant-bench`), one namespace (`default`), four
+models and providers, and agent, LLM, tool, retriever, and chain spans. Models
+vary within a trace. The deterministic `user_id` mapping is independent of model
+parity, with values `user-0` through `user-49`. Every ninth trace has one error
+span with `tool timeout after 30s`. Each input and output has a deterministic
+trace/span-specific sentence repeated to the requested byte length: token mixtures
+vary between spans, while each field remains compressible. Costs and latencies
+also vary deterministically. These changes do not alter configured trace, span,
+or payload sizes.
 
 The oracle is computed from the generated corpus before any query runs. It
-records:
+derives exact ordered trace identifiers and summary status/span count for traces
+with an error span, traces with `attributes.user_id=user-1`, and traces whose
+text contains `timeout`.
 
-- Traces with an error span.
-- Traces with a span whose `attributes.user_id` is `user-1`.
-- Traces whose text contains `timeout`.
-- Model groups among the `user-1` traces.
+Legacy searches are ordered by latest matching span; `search_page` is ordered by
+earliest trace start, so their expected orders are derived independently. Every
+single-shot search compares the complete returned ID sequence, truncated at the
+page limit. `search_page` also checks exact/capped total and `total_capped`.
+Every concurrent iteration runs the same exact assertions. A wrong count alone
+cannot pass, and neither can a page containing the right number of wrong IDs.
 
-Every single-shot search phase compares its result count to `min(oracle, limit)`.
-The concurrent phase reports latency only. The aggregate compares its group
-count exactly. A mismatch fails the run.
+The aggregate oracle derives every model group's exact count, cost sum, and p95
+latency, both with and without the path filter. A separate ungrouped, unfiltered
+aggregate checks total count and cost. Aggregate execution is synchronous after
+compaction; only its execution is inside the recorded timer.
 
-Phases, in order:
+Phases:
 
-1. Ingest the whole corpus in one batch.
-2. Fetch 100 traces from the hot store.
-3. Search `status=error` on the hot store.
-4. Search `attributes.user_id=user-1` on the hot store.
-5. Compact.
-6. Fetch one trace from a fresh empty hot store.
-7. Fetch 100 traces from that reader.
-8. Search `status=error` on the compacted data.
-9. Run concurrent searches.
-10. Search the path filter on the compacted data.
-11. Search `timeout` through the text index.
-12. Aggregate spans grouped by model with the path filter.
+1. Ingest the whole corpus directly through `TraceLakeDb::put_spans`.
+2. Fetch at most 100 traces from the hot store.
+3. Run legacy status and path searches plus `search_page` status and path searches on hot data.
+4. Compact once.
+5. Create `cold_reader` with no writable hot data and fetch one trace, recording its duration once.
+6. Fetch the sample and run legacy status/path/text searches.
+7. Distribute exactly `--iterations` legacy status queries across workers, checking every response.
+8. Run `search_page_cold`, `path_search_page_cold`, and `text_search_page_cold` using the engine behind HTTP search.
+9. Run path-filtered grouped, unfiltered grouped, and unfiltered ungrouped aggregates.
 
-"Cold" here means a reader with no hot data. In the default run the object store
-is still in memory, so the timings exclude network latency. A production S3 run
-adds one or more GETs per range, roughly 20 to 80 ms each on a cold connection.
+`search_page` phases call `TraceLakeReader::search_page` directly with the same
+`SearchRequest` used by `POST /v1/traces/search`; they do not serialize HTTP JSON,
+traverse Axum middleware, use a network socket, or include server limiter overhead.
+Ingest likewise uses the database API directly, not the HTTP ingest endpoint,
+OTLP, or an SDK.
+
+"Cold" identifies the reader, not a cold machine or remote object store. In the
+default run a fresh in-memory hot store backs `cold_reader`, while the in-memory
+object store and OS page cache remain shared with earlier phases. Environment
+mode opens a read-only reader at the same hot path. Thus these runs exclude
+remote network latency and do not prove an OS-cache-cold result. A production S3
+run also adds object-store GET latency and request cost.
+
+Scorecards retain `commit`, `dataset`, `store`, and `results`, and add `dirty`,
+UTC `timestamp_utc`, `build_profile`, OS, architecture, CPU, memory, logical CPU
+count, concurrency options, and a store/cache description. Fetch timing divides
+by the actual number sampled, including datasets smaller than 100 traces. Use a
+unique scorecard path to preserve earlier runs.
 
 ## Measured runs
+
+### 2026-12-24, GA-readiness harness, fresh baseline
+
+Commit `ae84029` plus the uncommitted GA-readiness changes (the scorecards
+record `dirty: true`). Machine: Apple M3, 8 GiB RAM, Darwin 24.4, arm64,
+release profile, in-memory object store, with other work on the machine
+(load average around 6 to 8 during the runs). "Cold" means a fresh reader
+with an empty hot store and shared in-memory object store; it is not a cold
+S3 or OS-cache-cold measurement.
+
+Harness oracle: exact ordered trace IDs, summaries and totals for every
+search; exact IDs/order for the concurrent phase; exact group counts, sums,
+and approximate p95 (within a 5% / 1 ms band, matching the documented
+approximate-percentile contract) for the span aggregates.
+
+**Smoke, 200 traces x 10 spans, 1024 B payload fields, three runs**
+(scorecards `target/ga-fresh-smoke-r{1,2,3}.json`; values are the median of
+the three runs, with all three in parentheses):
+
+| Phase | Median | Runs |
+|---|---|---|
+| ingest (direct `put_spans`) | 21,063 spans/s | 20,269; 21,063; 21,677 |
+| compact | 7,299 spans/s | 5,808; 7,299; 7,953 |
+| fetch_hot | 81 us/trace | 51; 81; 117 |
+| fetch_cold_first | 0.3 ms | 0.2; 0.3; 0.3 |
+| fetch_cold_warm | 61 us/trace | 52; 61; 109 |
+| search_hot (legacy engine) | 14.8 ms | 9.4; 14.8; 17.6 |
+| search_cold (legacy engine) | 5.5 ms | 4.5; 5.5; 7.7 |
+| search_page_hot | 3.7 ms | 3.5; 3.7; 5.3 |
+| search_page_cold | 0.7 ms | 0.6; 0.7; 1.5 |
+| path_search_page_cold | 0.2 ms | 0.2; 0.2; 0.3 |
+| text_search_page_cold | 3.3 ms | 2.6; 3.3; 4.9 |
+| text_search_cold (legacy engine) | 134.4 ms | 128.9; 134.4; 199.8 |
+| search_concurrent p50 / p95 | 4.9 / 6.8 ms | 4.3-8.2; 5.2-9.7 |
+| aggregate_spans (path-filtered, 4 groups) | 16.7 ms | 7.2; 16.7; 25.1 |
+| aggregate_spans_unfiltered_grouped (4 groups, 2000 spans) | 8.4 ms | 6.6; 8.4; 10.8 |
+| aggregate_spans_unfiltered (2000 spans) | 6.0 ms | 4.7; 6.0; 7.1 |
+
+**D1 subset, 1,000 traces x 10 spans (10,000 spans), 1024 B payload fields**
+(scorecard `target/ga-fresh-d1.json`, single run, fewer iterations):
+
+| Phase | Result |
+|---|---|
+| ingest (direct `put_spans`) | 61,457 spans/s (163 ms for 10,000 spans) |
+| compact | 14,348 spans/s (697 ms, 1 segment) |
+| fetch_hot | 85 us/trace |
+| fetch_cold_first | 0.3 ms |
+| fetch_cold_warm | 53 us/trace |
+| search_page_hot | 5.1 ms (100 of 112, exact IDs/order) |
+| search_page_cold | 3.5 ms (100 of 112, exact IDs/order) |
+| path_search_page_hot | 23.4 ms (20 of 20) |
+| path_search_page_cold | 1.6 ms (20 of 20) |
+| text_search_page_cold | 3.8 ms (100 of 112) |
+| search_concurrent p50 / p95 | 16.9 / 19.9 ms, 10 exact iterations, concurrency 2 |
+| aggregate_spans (path-filtered, 4 groups, 200 spans) | 12.2 ms |
+| aggregate_spans_unfiltered_grouped (4 groups, 10,000 spans) | 15.3 ms |
+| aggregate_spans_unfiltered (10,000 spans) | 8.5 ms |
+
+`fetch_cold_first` is 0.2-0.3 ms on both corpora after the decoded
+trace-pack metadata and bloom caches; the metadata cache removes the pack
+HEAD/header/directory reads for repeated fetches, and the bloom cache removes
+repeated `.bloom` GETs. The legacy `search_traces` text engine is slower than
+the production `search_page` engine because it rechecks text against the
+merged live copy of every candidate trace.
+
+### 2026-12-24, external OTel GenAI OTLP benchmark
+
+`benchmark/otel-genai-otlp/` is a repo-local benchmark protocol built on the
+OpenTelemetry GenAI semantic conventions and OTLP/HTTP. It exports a
+deterministic corpus of 1,000 agent traces x 10 spans (10,000 spans, 1 KiB
+payload fields, 111 failing traces) as 167 OTLP/JSON batches of 64 spans to a
+fresh release server, then checks exact oracles for recency, failed-trace
+search, full-text search, full trace fetch, span aggregates (count, token and
+cost sums, approximate p95), compaction, and a 10 s mixed workload. Script,
+metric definitions, and commands are in
+[benchmark/otel-genai-otlp/README.md](../benchmark/otel-genai-otlp/README.md).
+The same server version and host as above; scorecard
+`target/otel-genai-benchmark.json`, all oracle checks passed.
+
+| Phase | Result |
+|---|---|
+| OTLP ingest (167 requests, 64 spans each, concurrency 4; HTTP JSON decode+mapping+storage) | 2,230 spans/s; request p50 102 ms, p95 111 ms; 0 rejected |
+| Freshness (ACK to complete read of a trace written last) | 3.6 ms |
+| Compaction after ingest | 2 passes, 1 segment, 2.89 s |
+| fetch (50 traces, one pass) | median 0.66 ms, p95 0.99 ms |
+| recent search (limit 100) | median 2.3 ms |
+| failed search (status=error, paginated, 111 traces) | median 2.75 ms |
+| text search (`timeout`, paginated, 111 traces) | median 3.6 ms |
+| aggregate by model (count/sum/p95 over 10,000 spans) | median 30.9 ms |
+| mixed 10 s, concurrency 4 (40% fetch, 20% recent, 20% failed, 10% text, 10% aggregate) | 430 req/s, 0 errors; overall p50 3.4 ms, p95 35 ms, p99 72 ms |
+
+OTLP ingest is dominated by JSON decode, mapping, and per-span storage; it
+is not an SDK-exporter end-to-end latency and does not claim durable S3
+latency. The server answers 503 with `Retry-After: 5` when all four decode
+slots are busy; a client with more than four concurrent exporters retries
+like an OTel exporter.
 
 ### 2026-12-20, filtered span aggregation column fast path
 
@@ -352,7 +479,11 @@ add one GET per scanned pack.
   The S3 code path has been exercised against an S3-compatible emulator, not
   benchmarked at scale.
 - Threads filtering. The API has no thread field yet.
-- OTLP and SDK ingest.
+- OTLP/SDK exporter end-to-end ingest and HTTP transport/middleware overhead for the
+  `tracelake-bench` phases. Search phases call the production `search_page` query
+  engine directly, not its HTTP endpoint; ingest calls `put_spans` directly. The
+  separate OTel GenAI OTLP benchmark above exercises the HTTP OTLP endpoint and the
+  HTTP query endpoints.
 - Cache hit rate, object-store operation counts, CPU, memory, and storage
   amplification per file kind.
 - Compaction throughput at sustained ingest. The runs above compact a fixed
@@ -370,13 +501,19 @@ work, not as passing tests.
 
 A published result includes:
 
-- The commit.
+- The commit and whether the source tree was dirty.
+- The UTC timestamp, build profile, OS/architecture, CPU, memory, and concurrent load caveat.
 - The dataset shape. The generator is deterministic and has no seed flag.
 - The store and whether it is memory, local disk, or remote.
-- The cache state and how it was cleared.
-- The oracle and whether it passed.
-- The unit. "100 traces" is not "100 traces per second."
+- The reader and cache state, including what was fresh and what remained shared.
+- The oracle and whether exact IDs/order, summaries, totals, and aggregates passed.
+- The measurement path: direct database/query API versus an HTTP/SDK endpoint.
+- The unit and actual sample/iteration counts. "100 traces" is not "100 traces per second."
 - The competitor number with its source and date.
+
+Single runs are diagnostic, not distribution estimates. When reporting medians,
+name the number of runs and preserve each run's scorecard; do not present direct
+in-memory engine measurements as HTTP end-to-end or remote-cold results.
 
 Do not claim TraceLake beats SmithDB or Brainstore unless the workload shape
 matches, the dataset scale is disclosed, correctness passed, and warm and cold
@@ -385,12 +522,12 @@ behavior are separated. The competitor table is reference, not a result.
 ## Reproduce
 
 ```bash
-cargo run --release -p tracelake-bench -- --dataset smoke
-cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024
-cargo run --release -p tracelake-bench -- --dataset smoke --store env
+cargo run --release -p tracelake-bench -- --dataset smoke --iterations 5 --concurrency 2 --scorecard target/ga-audit-smoke.json
+cargo run --release -p tracelake-bench -- --dataset d1 --traces 1000 --spans 10 --payload 1024 --iterations 5 --concurrency 2 --scorecard target/ga-audit-d1-subset.json
+cargo run --release -p tracelake-bench -- --dataset smoke --store env --scorecard target/smoke-env.json
 cargo run --release -p schema-tour
 ```
 
-The output states the dataset shape, elapsed time, rate, a correctness count
-derived from the corpus, and the scorecard path. Keep the scorecard with any
-result you publish.
+The output states the dataset shape, elapsed time, rate, exact correctness result,
+and scorecard path. Keep the scorecard with any result you publish. Scorecards
+record source dirtiness but do not identify the contents of uncommitted changes.

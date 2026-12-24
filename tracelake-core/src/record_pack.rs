@@ -505,6 +505,11 @@ fn read_pack_fields(
     pos: &mut usize,
     field_count: usize,
 ) -> Result<Vec<PackField>, RecordPackError> {
+    // A descriptor needs at least a name length and a type tag. Validate the
+    // count against the actual pack before using it as an allocation size.
+    if field_count > bytes.len().saturating_sub(*pos) / 3 {
+        return Err(RecordPackError::Truncated { len: bytes.len() });
+    }
     let mut fields = Vec::with_capacity(field_count);
 
     for _ in 0..field_count {
@@ -814,6 +819,39 @@ mod tests {
     }
 
     #[test]
+    fn projection_skips_an_unwanted_type_changed_field_without_losing_alignment() {
+        let old = TableSchema::builder("t")
+            .field("id", FieldType::String)
+            .field("a", FieldType::I64)
+            .field("b", FieldType::I64)
+            .primary_key("id")
+            .build()
+            .expect("old schema should build");
+        let record = Record::new()
+            .set("id", json!("r"))
+            .set("a", json!(7))
+            .set("b", json!(11));
+        let bytes = encode_record_pack(&old, &[record]).expect("pack should encode");
+        let pack = decode_record_pack(&bytes).expect("pack should decode");
+
+        let evolved = TableSchema::builder("t")
+            .field("id", FieldType::String)
+            .field("a", FieldType::String)
+            .field("b", FieldType::I64)
+            .primary_key("id")
+            .build()
+            .expect("evolved schema should build");
+        old.evolve(&evolved).expect("type changes can evolve");
+
+        let projected = pack
+            .read_record_with(&evolved, "r", &["b"])
+            .expect("projection should keep stored offsets aligned")
+            .expect("record should exist");
+        assert_eq!(projected.get("a"), None);
+        assert_eq!(projected.get("b"), Some(&json!(11)));
+    }
+
+    #[test]
     fn a_dropped_field_is_hidden_from_the_new_schema() {
         let old = schema();
         let bytes = encode_record_pack(&old, &[sample_record("a", 0.5)]).unwrap();
@@ -917,8 +955,11 @@ mod tests {
 
 #[cfg(kani)]
 mod verify {
+    #[cfg(feature = "heavy-proofs")]
     use super::*;
 
+    /// Only the opt-in heavy decoder harness uses this builder.
+    #[cfg(feature = "heavy-proofs")]
     fn minimal_pack(record_id: &str, payload: &[u8]) -> Vec<u8> {
         let mut header = Vec::new();
         header.extend_from_slice(&MAGIC);
@@ -949,7 +990,8 @@ mod verify {
 
     /// Any ASCII corruption with the footer checksum restamped either errors or
     /// walks the header and directory without panicking. Schema decode stays
-    /// out of the solver by design.
+    /// out of the solver by design. Heavy: opt in with `--features heavy-proofs`.
+    #[cfg(feature = "heavy-proofs")]
     #[kani::proof]
     #[kani::unwind(96)]
     fn restamped_corruptions_never_panic_in_decode_or_directory() {

@@ -4,10 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -20,10 +25,205 @@ jobs:
 
   miri:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo +nightly miri test -p tracelake-core
+      # The Zstd codec calls C FFI (ZSTD_createCCtx etc.), which Miri cannot
+      # execute; skip the modules that reach it and check the rest of core.
+      - run: cargo +nightly miri test -p tracelake-core --lib -- --skip trace_pack --skip trace_summary
+
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: tracelake-ui/package-lock.json
+      - working-directory: tracelake-ui
+        run: npm ci
+      - working-directory: tracelake-ui
+        run: npm run typecheck
+      - working-directory: tracelake-ui
+        run: npm test
+      - working-directory: tracelake-ui
+        run: npm run build
+
+  sdk-typescript:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: clients/typescript/package-lock.json
+      - working-directory: clients/typescript
+        run: npm ci
+      - name: Verify generated SDK is current
+        working-directory: clients/typescript
+        run: |
+          npm run generate
+          git diff --exit-code -- src/generated
+      - working-directory: clients/typescript
+        run: npm run typecheck
+      - working-directory: clients/typescript
+        run: npm test
+      - working-directory: clients/typescript
+        run: npm run build
+
+  sdk-python:
+    # Python 3.9 has setup-python builds for Ubuntu 24.04 but not 26.04,
+    # which is what ubuntu-latest points at now.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run Python SDK unit tests
+        working-directory: clients/python
+        run: python -m unittest discover -s tests -v
+
+  deploy-static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check deployment shell script
+        run: |
+          bash -n deploy/selfhost.sh
+          shellcheck deploy/selfhost.sh
+      - name: Validate Compose configuration
+        env:
+          TRACELAKE_API_TOKEN: ci-smoke-token
+          TRACELAKE_DOMAIN: localhost
+          TRACELAKE_STORE: s3
+          TRACELAKE_BUCKET: ci-smoke-bucket
+          TRACELAKE_REGION: us-east-1
+          TRACELAKE_ENDPOINT: https://s3.example.test
+        run: |
+          docker compose -f compose.yaml config --quiet
+          docker compose -f compose.yaml -f compose.tls.yaml config --quiet
+      - name: Check generated documentation is current
+        run: |
+          python3 site/build.py
+          git diff --exit-code -- site
+
+  deploy-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build server and UI image
+        run: docker build --tag tracelake:ci .
+      - name: Start container with a temporary data volume
+        run: |
+          docker volume create tracelake-ci-data
+          docker run --detach \
+            --name tracelake-ci \
+            --publish 127.0.0.1:18080:8080 \
+            --env TRACELAKE_API_TOKEN=ci-smoke-token \
+            --env TRACELAKE_COMPACT_INTERVAL_MS=0 \
+            --volume tracelake-ci-data:/data \
+            --stop-timeout 30 \
+            tracelake:ci
+      - name: Exercise health, ingest, trace fetch, search, and UI
+        env:
+          BASE_URL: http://127.0.0.1:18080
+          API_TOKEN: ci-smoke-token
+        run: |
+          set -euo pipefail
+          ready=0
+          for _ in {1..60}; do
+            if curl --fail --silent --show-error "$BASE_URL/health" >/dev/null; then
+              ready=1
+              break
+            fi
+            if [[ "$(docker inspect --format '{{.State.Running}}' tracelake-ci)" != "true" ]]; then
+              docker logs tracelake-ci
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$ready" != 1 ]]; then
+            echo "TraceLake did not become healthy" >&2
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            --header "Authorization: Bearer $API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data '{
+              "spans": [{
+                "tenant_id": "acme",
+                "namespace": "prod",
+                "trace_id": "ci-trace",
+                "span_id": "ci-span",
+                "parent_span_id": null,
+                "span_type": "llm",
+                "name": "ci-smoke",
+                "start_time": "2026-01-01T00:00:00Z",
+                "end_time": "2026-01-01T00:00:01Z",
+                "status": "ok",
+                "attributes": {},
+                "input": {"prompt": "hello"},
+                "output": {"text": "world"}
+              }]
+            }' \
+            "$BASE_URL/v1/spans" | python3 -c 'import json, sys; assert json.load(sys.stdin)["written"] == 1'
+
+          curl --fail --silent --show-error \
+            --header "Authorization: Bearer $API_TOKEN" \
+            "$BASE_URL/v1/traces/acme/prod/ci-trace" >"$RUNNER_TEMP/trace.json"
+          python3 - "$RUNNER_TEMP/trace.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              trace = json.load(source)
+          assert trace["trace_id"] == "ci-trace"
+          assert [span["span_id"] for span in trace["spans"]] == ["ci-span"]
+          PY
+
+          curl --fail --silent --show-error \
+            --header "Authorization: Bearer $API_TOKEN" \
+            --header "Content-Type: application/json" \
+            --data '{"tenant_id":"acme","namespace":"prod"}' \
+            "$BASE_URL/v1/traces/search" >"$RUNNER_TEMP/search.json"
+          python3 - "$RUNNER_TEMP/search.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              result = json.load(source)
+          assert [trace["trace_id"] for trace in result["traces"]] == ["ci-trace"]
+          PY
+
+          curl --fail --silent --show-error "$BASE_URL/ui" | grep --fixed-strings '<div id="root"></div>' >/dev/null
+      - name: Verify graceful SIGTERM shutdown
+        run: |
+          docker stop --time 30 tracelake-ci
+          exit_code="$(docker inspect --format '{{.State.ExitCode}}' tracelake-ci)"
+          if [[ "$exit_code" != "0" ]]; then
+            echo "TraceLake exited with $exit_code after SIGTERM" >&2
+            exit 1
+          fi
+      - name: Collect logs and clean up
+        if: always()
+        run: |
+          docker logs tracelake-ci || true
+          docker rm --force tracelake-ci || true
+          docker volume rm tracelake-ci-data || true

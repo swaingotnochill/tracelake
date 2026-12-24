@@ -16,6 +16,22 @@ fn stats() -> impl Strategy<Value = NamespaceStats> {
     )
 }
 
+/// Counts whose three-way sums cannot overflow in either association.
+fn bounded_stats() -> impl Strategy<Value = NamespaceStats> {
+    (
+        -1_000_000i64..=1_000_000,
+        prop::option::of(any::<i64>()),
+        -1_000_000i64..=1_000_000,
+    )
+        .prop_map(
+            |(hot_spans, last_write_ms, hot_span_ceiling)| NamespaceStats {
+                hot_spans,
+                last_write_ms,
+                hot_span_ceiling,
+            },
+        )
+}
+
 proptest! {
     /// NS-RT: decode(encode(stats)) recovers the value.
     #[test]
@@ -25,10 +41,10 @@ proptest! {
         prop_assert_eq!(NamespaceStats::decode(&bytes).expect("encoded stats decode"), value);
     }
 
-    /// NS-ASSOC: merging is associative, so the hot store may fold operands in
-    /// any grouping, during a read, a flush, or a compaction.
+    /// NS-ASSOC: merging is associative wherever three-way sums stay in
+    /// range. Saturated overflow has separate monotonicity coverage below.
     #[test]
-    fn merge_is_associative(a in stats(), b in stats(), c in stats()) {
+    fn merge_is_associative(a in bounded_stats(), b in bounded_stats(), c in bounded_stats()) {
         prop_assert_eq!(a.merge(b).merge(c), a.merge(b.merge(c)));
     }
 
@@ -93,6 +109,39 @@ proptest! {
 
             prop_assert_eq!(merged.hot_spans, live);
             prop_assert!(merged.hot_span_ceiling >= live);
+        }
+    }
+
+    /// NS-OVERFLOW: saturated additions equal exact i128 sums clamped to
+    /// i64. Non-negative ceilings never decrease or wrap below a full count.
+    #[test]
+    fn overflow_saturates_without_wrapping_the_ceiling(
+        left_count in any::<i64>(),
+        right_count in any::<i64>(),
+        left_ceiling in 0i64..=i64::MAX,
+        right_ceiling in 0i64..=i64::MAX,
+    ) {
+        let reference = |left: i64, right: i64| {
+            (i128::from(left) + i128::from(right))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        };
+        let merged = NamespaceStats {
+            hot_spans: left_count,
+            last_write_ms: None,
+            hot_span_ceiling: left_ceiling,
+        }
+        .merge(NamespaceStats {
+            hot_spans: right_count,
+            last_write_ms: None,
+            hot_span_ceiling: right_ceiling,
+        });
+
+        prop_assert_eq!(merged.hot_spans, reference(left_count, right_count));
+        prop_assert_eq!(merged.hot_span_ceiling, reference(left_ceiling, right_ceiling));
+        prop_assert!(merged.hot_span_ceiling >= left_ceiling);
+        prop_assert!(merged.hot_span_ceiling >= right_ceiling);
+        if i128::from(left_ceiling) + i128::from(right_ceiling) > i128::from(i64::MAX) {
+            prop_assert_eq!(merged.hot_span_ceiling, i64::MAX);
         }
     }
 

@@ -6,6 +6,7 @@ use axum::http::StatusCode;
 use serde::Serialize;
 
 use crate::AppState;
+use std::sync::atomic::Ordering;
 
 /// Health response returned by `/health` and `/health/live`.
 #[derive(Debug, Serialize)]
@@ -18,7 +19,7 @@ pub struct HealthBody {
 }
 
 /// Readiness probe: 200 once the hot store has finished loading, 503 while
-/// it is still loading or after its load failed.
+/// it is still loading, after its load failed, or after another writer fenced it.
 pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<HealthBody>) {
     let body = |status, reason| HealthBody {
         status,
@@ -26,6 +27,12 @@ pub async fn get_health(State(state): State<AppState>) -> (StatusCode, Json<Heal
         read_only: state.db.is_read_only(),
         reason,
     };
+    if state.fenced.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(body("unavailable", Some("fenced by another writer"))),
+        );
+    }
     if state.db.hot_ready() {
         return (StatusCode::OK, Json(body("ok", None)));
     }

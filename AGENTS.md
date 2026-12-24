@@ -194,9 +194,15 @@ tracelake/
 
 ---
 
-## 4. STEP-BY-STEP BUILD ORDER
+## 4. STEP-BY-STEP BUILD ORDER (HISTORICAL)
 
-Each step produces working, testable code. No step depends on a future step.
+This section records the original implementation sequence, not the remaining
+scope or current deployment surface. The product now also includes tenant-token
+authentication, retention, OTLP/HTTP ingest, a web viewer, and Python and
+TypeScript clients. Current capabilities and scope live in `README.md` and
+`docs/release.md`.
+
+Each step produced working, testable code.
 
 ### Step 1: tracelake-core — Data Types and Key Encoding
 
@@ -338,10 +344,11 @@ and separates warm-cache, cold-cache, ingest, search, hydration, and freshness r
 `.columns` Parquet files are written for every span and record segment.
 `aggregate_spans` and `aggregate_records` register those files in DataFusion and
 answer grouped count, sum, avg, min, max, and p50/p95/p99 queries. An unfiltered
-span aggregate reads the column files. A path-filtered span aggregate collects
-matching traces through the path index and builds a temporary Parquet batch, so
-it does not use the segment columns. Record aggregation includes hot records and
-rejects path filters.
+span aggregate reads the column files. For an indexed single-span
+`attributes.*` predicate, filtered aggregation reads segment columns and the
+hot Parquet batch across hot-only, cold single/multi-segment, and hot+cold
+layouts. Other predicate shapes and legacy segments use an exact pack-hydration
+fallback. Record aggregation includes hot records and rejects path filters.
 
 ### Step 11: Custom Table Schemas and Eval Storage
 
@@ -403,14 +410,16 @@ Changes to make before implementation:
 
 ### YAGNI
 
-- Do NOT build: user authentication, RBAC, multi-region replication,
-  custom retention policies, vector search, SQL parser, admin UI,
-  alerting integrations, export to CSV/JSON, GraphQL API, WebSocket streams.
-- Do NOT over-engineer: The query planner is a match statement, not an optimizer
-  with cost models. The segment format is a flat binary file, not a self-describing
-  container with version negotiation. The API is three endpoints, not a query language.
-- Build what's needed for Steps 1-10. Nothing more.
-- When in doubt, leave it out. We can always add it later.
+- Do NOT build: user accounts or general RBAC, multi-region replication,
+  vector search, a SQL parser, additional admin interfaces, alerting
+  integrations, CSV/JSON export, GraphQL, or WebSocket streams without a
+  concrete consumer. Tenant-token auth, cutoff retention, typed tables, OTLP
+  ingest, and the bundled viewer already exist.
+- Do NOT over-engineer: the query planner selects among concrete paths rather
+  than running a cost optimizer, and the API is programmatic JSON, not a query
+  language.
+- Keep additions tied to a demonstrated workload. When in doubt, leave them
+  out.
 
 ### Clean Code
 
@@ -435,7 +444,9 @@ To be explicit about scope boundaries:
 - We do NOT build a vector database. If semantic search is needed, add it later.
 - We do NOT build a log storage system. We store agent traces, not generic logs.
 - We do NOT build a real-time streaming system. CDC is a future optimization.
-- We do NOT build a schema registry. Attributes are opaque JSON.
+- We do NOT build a separate schema-registry service. TraceLake's own typed
+  tables and namespace path schemas are implemented; unindexed payload fields
+  remain JSON.
 - We do NOT build SQL. The API is programmatic (search + aggregate structs).
 - We do NOT build multi-region replication. Object storage handles durability.
 - We do NOT build automatic scaling. That's a deployment concern, not a database concern.
@@ -475,48 +486,15 @@ Steps 2 and 3. The answer determines whether we adjust, not whether we build.
 
 | Tool | What It Profiles | Install | How to Use |
 |------|-----------------|---------|------------|
-| `cargo-flamegraph` | CPU time, on-CPU flame graphs | `cargo install flamegraph` | `cargo flamegraph -o flame.svg --bin tracelake-server -- --profile profiling` |
-| `samply` | CPU + wall-clock sampling profiler (tokio-aware, modern replacement for pprof) | `cargo install samply` | `samply record -- ./target/profiling/tracelake-server` |
-| `tracy` | Frame-level CPU + GPU + memory profiling, real-time viewer | `cargo install tracy` | Build with `tracy` feature, connect Tracy client | 
-| `tokio-console` | Async task state, wakers, pending I/O | `cargo install tokio-console` | Set `RUSTFLAGS="--cfg tokio_unstable"` then `tokio-console` |
-| `tracing` | Structured event logging (already a dependency) | In-tree | Use `tracing::instrument` on hot paths. Emit span timing for ingest/compaction/query |
-| `criterion` | Microbenchmarking with statistical analysis | Dev dependency | `cargo bench -p tracelake-bench` — HTML reports + flamegraph support |
+| `cargo-flamegraph` | CPU time, on-CPU flame graphs | `cargo install flamegraph` | `cargo flamegraph --bin tracelake-server` |
+| `samply` | CPU + wall-clock sampling | `cargo install samply` | `samply record -- ./target/release/tracelake-server` |
+| `tokio-console` | Async task state, wakers, pending I/O | `cargo install tokio-console` | Set `RUSTFLAGS="--cfg tokio_unstable"`, rebuild, then run `tokio-console` |
+| `tracing` | Structured event logging | In-tree | Use `tracing::instrument` on hot paths and emit timing events |
 
-### 9.2 Cargo Profiling Profile
-
-DataFusion's approach: a dedicated Cargo profile that inherits release optimizations
-but keeps debug info for external profilers. We do the same.
-
-```toml
-# In workspace Cargo.toml
-[profile.profiling]
-inherits = "release"
-debug = true
-strip = false   # keep debug info for flamegraphs/samply
-```
-
-Build with: `cargo build --profile profiling --bin tracelake-server`
-
-### 9.3 Allocator
-
-DataFusion defaults to `mimalloc` in benchmarks for better allocation performance.
-We do the same for tracelake-bench.
-
-```toml
-# In tracelake-bench/Cargo.toml
-[features]
-default = ["mimalloc"]
-mimalloc = ["dep:mimalloc"]
-
-[dependencies]
-mimalloc = { version = "0.1", optional = true }
-```
-
-In bench binary:
-```rust
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-```
+There is no dedicated `profiling` Cargo profile or Criterion benchmark harness
+in the tree. Build with `cargo build --release --bin tracelake-server` for
+profiling. The root, server, and chaos binaries use `mimalloc` directly;
+`tracelake-bench` has no separate allocator feature.
 
 ### 9.2 Debugging Tools
 
@@ -525,8 +503,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 | `cargo-expand` | Shows macro expansion | Debugging derive macros, async_trait expansion |
 | `cargo-rr` | Record/replay debugging | Reproducing flaky race conditions in compaction or merge |
 | `cargo-nextest` | Parallel test runner, better output | Faster CI, better failure output than `cargo test` |
-| `insta` | Snapshot testing | Comparing trace pack binary output, segment manifest JSON |
-| `miri` | Undefined behavior detection | If we add unsafe code (should be rare — only in trace pack serialization) |
+| `miri` | Undefined behavior detection | Non-blocking nightly CI on `tracelake-core`; the codebase has no `unsafe` today |
 
 ### 9.3 Object Store Testing
 
@@ -542,8 +519,8 @@ Local development needs an S3-compatible store. No real S3 credentials in dev.
 | Tool | Purpose | Config |
 |------|---------|--------|
 | `rustfmt` | Code formatting | `rustfmt.toml` at workspace root (match SlateDB style) |
-| `clippy` | Linting | `clippy.toml` at workspace root |
-| `cargo-deny` | License and dependency audit | `deny.toml` at workspace root |
+| `rustfmt` + `clippy` | Formatting and linting | `rustfmt.toml`; Clippy warnings denied by command |
+| `cargo audit` | RustSec advisory audit | `.cargo/audit.toml` |
 
 ### 9.5 CI Requirements
 
@@ -594,12 +571,8 @@ Every PR must pass:
 
 | Crate | Purpose |
 |-------|---------|
-| `criterion` | Microbenchmarking (HTML reports + flamegraph support) |
-| `insta` | Snapshot testing for binary formats |
-| `tempfile` | Temp directories for test databases |
+| `tempfile` | Temporary object-store and test directories |
 | `proptest` | Property-based testing for key encoding, serialization |
-| `rstest` | Parameterized tests |
-| `mimalloc` | Fast allocator for benchmark binaries (default in bench feature) |
 
 No other dependencies without justification.
 

@@ -27,5 +27,10 @@ async-trait = "0.1"
 futures = "0.3"
 proptest = "1.11"
 
+[features]
+# Opt-in Kani harnesses whose solver time exceeds the PR CI budget (merge
+# L3/L4). Run them with `cargo kani -p tracelake-query --features heavy-proofs`.
+heavy-proofs = []
+
 [lints]
 workspace = true

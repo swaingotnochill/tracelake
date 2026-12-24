@@ -93,7 +93,7 @@ rejected the status is still 200 and the response carries
 | 413 | Body over 32 MiB as sent (plain-text body) or once decompressed (error body) | see left |
 | 415 | Another `Content-Type` or `Content-Encoding` | error; JSON when the `Content-Type` itself is refused |
 | 429 | The tenant is over its span rate; `Retry-After` is set | error |
-| 500 | The hot store could not be read when the server started, for example because one of its files is missing (the reason is in the server log); no `Retry-After`, since only a restart helps. A span the server cannot decode is not such a failure: it is set aside and everything else is served (see "Unreadable spans" in [api.md](api.md)) | error |
+| 500 | The hot store could not be read when the server started, for example because one of its files is missing (the reason is in the server log); no `Retry-After`, since only a restart helps. A span the server cannot decode is not such a failure: it is set aside and everything else is served (see [Unreadable spans](api.md#unreadable-spans) in the API guide) | error |
 | 503 | The server cannot write: read-only, or its hot store is still loading after a start; `Retry-After: 5` | error |
 
 An error body is `{"error": "..."}` for a JSON request and a
@@ -363,11 +363,11 @@ The span count stays exact while the spans are hot: a span that replaces a
 hot copy under the same key (same ids and start time) is not counted again,
 unlike `POST /v1/spans`, and this holds for two requests writing the same
 new span at the same moment. Two cases follow the rules of
-`POST /v1/spans` described under "List namespaces" in
-[the API reference](api.md): a changed span whose first copy is already
-compacted is counted in both places until the older segment is rewritten,
-and a changed span with a different start time is a new key, so both copies
-are stored and counted (reads return one of them per span id).
+`POST /v1/spans` described under [List namespaces](api.md#list-namespaces): a
+changed span whose first copy is already compacted is counted in both places
+until the older segment is rewritten, and a changed span with a different start
+time is a new key, so both copies are stored and counted (reads return one of
+them per span id).
 
 ## Rate limits and availability
 

@@ -27,7 +27,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 use tracelake_ingest::TraceLakeDb;
 use tracelake_server::otlp::{MAX_ATTRIBUTE_BYTES, OtlpSettings};
-use tracelake_server::{AppState, build_router};
+use tracelake_server::{AppState, MAX_REQUEST_BYTES, build_router};
 
 const BASE_PATH: &str = "tracelake/segments";
 const ROUTE: &str = "/otlp/v1/traces";
@@ -1261,7 +1261,46 @@ async fn unsupported_and_malformed_bodies_are_refused() {
 }
 
 #[tokio::test]
-async fn concurrent_gzip_bombs_each_get_413() {
+async fn an_oversized_raw_body_gets_413_at_the_bounded_read() {
+    let app = app().await;
+    let reply = post(
+        &app,
+        vec![b' '; MAX_REQUEST_BYTES + 1],
+        &[("content-type", JSON)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(reply.body.len() < 512);
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .is_some_and(|error| error.contains(&MAX_REQUEST_BYTES.to_string()))
+    );
+}
+
+#[tokio::test]
+async fn a_large_invalid_json_value_has_a_bounded_error_response() {
+    let app = app().await;
+    let body = json!({"resourceSpans": [{"scopeSpans": [{"spans": [{
+        "startTimeUnixNano": "x".repeat(1024 * 1024)
+    }]}]}]});
+    let reply = post(
+        &app,
+        body.to_string().into_bytes(),
+        &[("content-type", JSON)],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert!(reply.body.len() < 1024, "{} bytes", reply.body.len());
+    assert!(
+        reply.json()["error"]
+            .as_str()
+            .is_some_and(|error| error.contains('…'))
+    );
+}
+
+#[tokio::test]
+async fn concurrent_gzip_bombs_are_bounded_by_admission_and_decompression_caps() {
     let app = app().await;
     let bomb = gzip(&vec![0u8; 40 * 1024 * 1024]);
     let replies = futures_join_all((0..8).map(|_| {
@@ -1276,9 +1315,18 @@ async fn concurrent_gzip_bombs_each_get_413() {
         }
     }))
     .await;
+    let mut rejected = 0;
     for reply in replies {
-        assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+        match reply.status {
+            StatusCode::PAYLOAD_TOO_LARGE => {}
+            StatusCode::SERVICE_UNAVAILABLE => {
+                rejected += 1;
+                assert_eq!(reply.headers["retry-after"], "5");
+            }
+            status => panic!("unexpected response {status}: {}", reply.json()),
+        }
     }
+    assert!(rejected > 0, "excess requests do not queue for a decode");
     assert_eq!(
         export(&app, &request(vec![span(1, 1, None, 0, 1)]))
             .await

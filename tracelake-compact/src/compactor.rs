@@ -47,8 +47,14 @@ pub enum CompactError {
     #[error("trace summary failed: {0}")]
     Summary(#[from] tracelake_core::TraceSummaryError),
 
+    #[error("schema registry changed while updating table '{table}'")]
+    SchemaConflict { table: String },
+
     #[error("manifest generation conflict: expected {expected}, found {actual}")]
     ManifestConflict { expected: u64, actual: u64 },
+
+    #[error(transparent)]
+    Segment(#[from] tracelake_core::SegmentError),
 
     /// This compactor may not write in the directory now. Its lock file
     /// names another compactor, whose lease has not run out or who took the
@@ -851,7 +857,7 @@ impl Compactor {
         .await?
         .unwrap_or_else(|| SegmentManifest::new(&group.tenant_id, &group.namespace));
 
-        let segment_id = tracelake_core::segment_id(manifest.next_segment_number());
+        let segment_id = tracelake_core::segment_id(manifest.next_segment_number()?);
         let entry = self.write_segment_files(group, &segment_id, hold).await?;
         lifecycle.apply(LifecycleEvent::SegmentStaged)?;
 
@@ -1054,7 +1060,7 @@ impl Compactor {
             .iter()
             .map(|tombstone| tombstone.id.clone())
             .collect();
-        let mut next_segment = manifest.next_segment_number();
+        let mut next_segment = manifest.next_segment_number()?;
         let mut segments = Vec::with_capacity(manifest.segments.len());
         let mut removed_files = Vec::new();
         let mut changed = false;
@@ -1078,7 +1084,12 @@ impl Compactor {
             }
 
             let segment_id = tracelake_core::segment_id(next_segment);
-            next_segment += 1;
+            next_segment = next_segment.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "segment number overflow during trace rewrite",
+                )
+            })?;
             let group = TraceGroup {
                 tenant_id: tenant_id.to_string(),
                 namespace: namespace.to_string(),
@@ -1160,8 +1171,9 @@ impl Compactor {
             .files
             .iter()
             .find(|file| file.kind == SegmentFileKind::TracePack)
-            .ok_or_else(|| CompactError::MissingRecordPack {
+            .ok_or_else(|| CompactError::MissingSegmentFile {
                 segment_id: entry.segment_id.clone(),
+                kind: SegmentFileKind::TracePack.extension(),
             })?;
         let bytes = self
             .store
@@ -1220,12 +1232,12 @@ impl Compactor {
             group.namespace,
             kind.extension()
         );
+        let written = hold.write_path(&path);
+        let path = hold.published_path(&path);
         let crc32 = crc32fast::hash(&bytes);
         let size_bytes = bytes.len() as u64;
 
-        self.store
-            .put(&Path::from(hold.write_path(&path)), bytes.into())
-            .await?;
+        self.store.put(&Path::from(written), bytes.into()).await?;
 
         Ok(SegmentFile {
             kind,
@@ -1548,6 +1560,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_object_store_writer_cannot_overwrite_published_segment_files() {
+        let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+        let compactor = Compactor::new(Arc::clone(&store), BASE_PATH);
+        let group = |trace_id: &str, span_id: &str| TraceGroup {
+            tenant_id: "tenant-1".to_string(),
+            namespace: "default".to_string(),
+            traces: vec![Trace {
+                tenant_id: "tenant-1".to_string(),
+                namespace: "default".to_string(),
+                trace_id: trace_id.to_string(),
+                spans: vec![make_span("tenant-1", "default", trace_id, span_id, 1)],
+            }],
+        };
+        let first_hold = compactor.hold("tenant-1", "default").await.unwrap();
+        let stale_hold = compactor.hold("tenant-1", "default").await.unwrap();
+        let first = compactor
+            .write_segment_files(&group("trace-a", "span-a"), "segment-000001", &first_hold)
+            .await
+            .unwrap();
+        let mut manifest = SegmentManifest::new("tenant-1", "default");
+        manifest.segments.push(first);
+        publish_held(&store, BASE_PATH, &manifest, &first_hold)
+            .await
+            .expect("first writer publishes");
+        let mut saved = Vec::with_capacity(manifest.segments[0].files.len());
+        for file in &manifest.segments[0].files {
+            saved.push((file.path.clone(), store_get(&store, &file.path).await));
+        }
+
+        // Both attempts read generation zero and chose segment one. The stale
+        // writer finishes only after the first writer has published.
+        let stale = compactor
+            .write_segment_files(&group("trace-b", "span-b"), "segment-000001", &stale_hold)
+            .await
+            .unwrap();
+        assert!(
+            manifest.segments[0]
+                .files
+                .iter()
+                .zip(&stale.files)
+                .all(|(published, stale)| published.path != stale.path)
+        );
+        let mut rejected = SegmentManifest::new("tenant-1", "default");
+        rejected.segments.push(stale);
+        let error = publish_held(&store, BASE_PATH, &rejected, &stale_hold)
+            .await
+            .expect_err("stale manifest is rejected");
+        assert!(matches!(error, CompactError::ManifestConflict { .. }));
+
+        let current = read_manifest(&store, BASE_PATH, "tenant-1", "default")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.segments, manifest.segments);
+        for (path, bytes) in saved {
+            assert_eq!(store_get(&store, &path).await, bytes, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn ten_k_span_segment_publishes_pack_bloom_stats_and_manifest() {
         const TRACE_COUNT: usize = 100;
         const SPANS_PER_TRACE: usize = 100;
@@ -1586,11 +1658,18 @@ mod tests {
             .map(|file| (file.kind, file.path.as_str()))
             .collect();
         for (kind, path) in &kinds {
-            let expected = format!(
-                "{BASE_PATH}/tenantid-1/default/segment-000001.{}",
-                kind.extension()
+            let (stem, extension) = (
+                format!("{BASE_PATH}/tenantid-1/default/segment-000001"),
+                kind.extension(),
             );
-            assert_eq!(*path, expected.as_str());
+            let token = path
+                .strip_prefix(&format!("{stem}."))
+                .and_then(|rest| rest.strip_suffix(&format!(".{extension}")))
+                .unwrap_or_default();
+            assert!(
+                !token.is_empty() && !token.contains('/'),
+                "unexpected unique object path: {path}"
+            );
         }
 
         // Manifest reread from the store matches what compaction published.
@@ -2180,7 +2259,7 @@ mod tests {
             .expect("manifest should read")
             .expect("manifest should exist");
         assert_eq!(manifest.segments.len(), 2);
-        assert_eq!(manifest.next_segment_number(), 3);
+        assert_eq!(manifest.next_segment_number(), Ok(3));
 
         // Each pack holds only its own compaction batch.
         let reader = crate::TracePackWriter::new(Arc::clone(&store));
@@ -2658,7 +2737,7 @@ mod tests {
         );
         let manifest = manifest_of(&store, "default").await;
         assert_eq!(manifest.highest_segment_number, 5);
-        assert_eq!(manifest.next_segment_number(), 6);
+        assert_eq!(manifest.next_segment_number(), Ok(6));
     }
 
     #[tokio::test]

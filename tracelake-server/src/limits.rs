@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Default longest a single read request may run.
 pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -10,7 +10,11 @@ pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default number of concurrent read requests allowed per tenant.
 pub const DEFAULT_TENANT_CONCURRENCY: usize = 16;
 
-/// Upper bound on tenant entries a limiter keeps before clearing its map.
+/// Default total number of read or write requests admitted process-wide.
+pub const DEFAULT_MAX_CONCURRENT_TOTAL: usize = 256;
+
+/// Upper bound on tenant entries a limiter keeps. Live entries are never
+/// cleared; only idle entries may be evicted to admit a new tenant.
 const MAX_TRACKED_TENANTS_PER_LIMITER: usize = 4096;
 const _: () = assert!(MAX_TRACKED_TENANTS_PER_LIMITER > 0);
 
@@ -48,34 +52,57 @@ struct RateBucket {
     last: Instant,
 }
 
-/// Clears a tenant map before a new tenant would push it past `limit`.
-fn clear_entries_if_full<V>(entries: &mut HashMap<String, V>, limit: usize, has_new_tenant: bool) {
-    assert!(limit > 0);
-    let before = entries.len();
-    if has_new_tenant && before >= limit {
-        entries.clear();
-        assert!(entries.is_empty());
-    }
-    if has_new_tenant {
-        assert!(entries.len() < limit);
-    } else {
-        assert_eq!(entries.len(), before);
-    }
+struct TenantSemaphore {
+    semaphore: Arc<Semaphore>,
+    last_used: Instant,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Evicts the least-recently-used full token bucket, if one exists. Buckets
+/// still carrying rate debt stay live and keep their debt.
+fn evict_full_bucket(
+    entries: &mut HashMap<String, RateBucket>,
+    refill_per_second: f64,
+    capacity: f64,
+    now: Instant,
+) -> bool {
+    let candidate = entries
+        .iter()
+        .filter(|(_, bucket)| {
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            bucket.tokens + elapsed * refill_per_second >= capacity
+        })
+        .min_by_key(|(_, bucket)| bucket.last)
+        .map(|(tenant, _)| tenant.clone());
+    candidate.is_some_and(|tenant| entries.remove(&tenant).is_some())
 }
 
 /// Per-tenant concurrency and a timeout applied to read requests. One process
 /// owns its own limits; a second process has its own caps.
 pub struct TenantLimiter {
     limits: Limits,
-    tenants: Mutex<HashMap<String, Arc<Semaphore>>>,
+    max_concurrent_total: usize,
+    total: Arc<Semaphore>,
+    tenants: Mutex<HashMap<String, TenantSemaphore>>,
     rates: Mutex<HashMap<String, RateBucket>>,
 }
 
 impl TenantLimiter {
     pub fn new(limits: Limits) -> Self {
+        Self::with_max_concurrent_total(limits, DEFAULT_MAX_CONCURRENT_TOTAL)
+    }
+
+    /// Builds a limiter with an explicit process-wide admission cap.
+    pub fn with_max_concurrent_total(limits: Limits, max_concurrent_total: usize) -> Self {
         assert!(limits.max_reads_per_second == 0 || f64::from(limits.max_reads_per_second) >= 1.0);
+        assert!(max_concurrent_total > 0);
         Self {
             limits,
+            max_concurrent_total,
+            total: Arc::new(Semaphore::new(max_concurrent_total)),
             tenants: Mutex::new(HashMap::new()),
             rates: Mutex::new(HashMap::new()),
         }
@@ -88,92 +115,133 @@ impl TenantLimiter {
     /// Consumes one write token for a tenant. Read and write budgets share the
     /// same per-tenant bucket.
     pub fn check_rate(&self, tenant: &str) -> Result<(), LimitError> {
-        if self.take_token(tenant) {
-            Ok(())
-        } else {
-            Err(LimitError::RateLimited)
-        }
+        self.take_token(tenant, Instant::now())
     }
 
-    /// Runs one read request under the tenant's concurrency cap and the query
-    /// timeout. The permit is released when this returns.
+    /// Runs one read request under process-wide and per-tenant concurrency
+    /// caps and the query timeout. Permits are released when this returns.
     pub async fn run<F: Future>(&self, tenant: &str, future: F) -> Result<F::Output, LimitError> {
-        if !self.take_token(tenant) {
-            return Err(LimitError::RateLimited);
+        let _global = self.acquire_global()?;
+        self.take_token(tenant, Instant::now())?;
+        let _permit = self.acquire_tenant(tenant)?;
+        self.run_with_timeout(future).await
+    }
+
+    /// Runs one batch write under the same bounded admission. The caller
+    /// supplies sorted, deduplicated tenants so each tenant is acquired once.
+    pub async fn run_write<F: Future>(
+        &self,
+        tenants: &[&str],
+        future: F,
+    ) -> Result<F::Output, LimitError> {
+        let _global = self.acquire_global()?;
+        let mut permits = Vec::with_capacity(tenants.len());
+        for tenant in tenants {
+            self.take_token(tenant, Instant::now())?;
+            permits.push(self.acquire_tenant(tenant)?);
         }
-        let semaphore = self.semaphore(tenant);
-        let permit = Arc::clone(&semaphore)
+        let result = self.run_with_timeout(future).await;
+        drop(permits);
+        result
+    }
+
+    async fn run_with_timeout<F: Future>(&self, future: F) -> Result<F::Output, LimitError> {
+        tokio::time::timeout(self.limits.query_timeout, future)
+            .await
+            .map_err(|_| LimitError::Timeout)
+    }
+
+    fn acquire_global(&self) -> Result<OwnedSemaphorePermit, LimitError> {
+        let permit = Arc::clone(&self.total)
             .try_acquire_owned()
             .map_err(|_| LimitError::Busy)?;
-        assert!(self.limits.max_concurrent_per_tenant > 0);
-        assert!(semaphore.available_permits() <= self.limits.max_concurrent_per_tenant);
-
-        let result = tokio::time::timeout(self.limits.query_timeout, future).await;
-        drop(permit);
-        assert!(semaphore.available_permits() <= self.limits.max_concurrent_per_tenant);
-
-        result.map_err(|_| LimitError::Timeout)
+        assert!(self.total.available_permits() < self.max_concurrent_total);
+        Ok(permit)
     }
 
-    fn take_token(&self, tenant: &str) -> bool {
+    fn acquire_tenant(&self, tenant: &str) -> Result<OwnedSemaphorePermit, LimitError> {
+        let semaphore = self.semaphore(tenant)?;
+        Arc::clone(&semaphore)
+            .try_acquire_owned()
+            .map_err(|_| LimitError::Busy)
+    }
+
+    fn take_token(&self, tenant: &str, now: Instant) -> Result<(), LimitError> {
+        self.take_token_with_cap(tenant, now, MAX_TRACKED_TENANTS_PER_LIMITER)
+    }
+
+    fn take_token_with_cap(
+        &self,
+        tenant: &str,
+        now: Instant,
+        tenant_cap: usize,
+    ) -> Result<(), LimitError> {
+        assert!(tenant_cap > 0);
         let rate = f64::from(self.limits.max_reads_per_second);
-        if rate <= 0.0 {
-            return true;
+        if rate == 0.0 {
+            return Ok(());
         }
-
-        assert!(rate > 0.0);
-        let now = Instant::now();
-        let mut rates = match self.rates.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let has_new_tenant = !rates.contains_key(tenant);
-        clear_entries_if_full(&mut rates, MAX_TRACKED_TENANTS_PER_LIMITER, has_new_tenant);
-        let accepted = {
-            let bucket = rates.entry(tenant.to_string()).or_insert(RateBucket {
-                tokens: rate,
-                last: now,
-            });
-            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
-            assert!(elapsed >= 0.0);
-            bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
-            bucket.last = now;
-            assert!(bucket.tokens >= 0.0);
-            assert!(bucket.tokens <= rate);
-
-            if bucket.tokens >= 1.0 {
-                bucket.tokens -= 1.0;
-                assert!(bucket.tokens >= 0.0);
-                true
-            } else {
-                assert!(bucket.tokens < 1.0);
-                false
-            }
-        };
-        assert!(rates.len() <= MAX_TRACKED_TENANTS_PER_LIMITER);
-        accepted
+        let mut rates = lock(&self.rates);
+        if !rates.contains_key(tenant)
+            && rates.len() >= tenant_cap
+            && !evict_full_bucket(&mut rates, rate, rate, now)
+        {
+            return Err(LimitError::Busy);
+        }
+        let bucket = rates.entry(tenant.to_string()).or_insert(RateBucket {
+            tokens: rate,
+            last: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(rate);
+        bucket.last = now;
+        if bucket.tokens < 1.0 {
+            return Err(LimitError::RateLimited);
+        }
+        bucket.tokens -= 1.0;
+        Ok(())
     }
 
-    fn semaphore(&self, tenant: &str) -> Arc<Semaphore> {
-        let mut tenants = match self.tenants.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    fn semaphore(&self, tenant: &str) -> Result<Arc<Semaphore>, LimitError> {
+        self.semaphore_with_cap(tenant, MAX_TRACKED_TENANTS_PER_LIMITER)
+    }
 
-        let has_new_tenant = !tenants.contains_key(tenant);
-        clear_entries_if_full(
-            &mut tenants,
-            MAX_TRACKED_TENANTS_PER_LIMITER,
-            has_new_tenant,
+    fn semaphore_with_cap(
+        &self,
+        tenant: &str,
+        tenant_cap: usize,
+    ) -> Result<Arc<Semaphore>, LimitError> {
+        assert!(tenant_cap > 0);
+        let now = Instant::now();
+        let mut tenants = lock(&self.tenants);
+        if let Some(entry) = tenants.get_mut(tenant) {
+            entry.last_used = now;
+            return Ok(Arc::clone(&entry.semaphore));
+        }
+        if tenants.len() >= tenant_cap && !self.evict_idle_semaphore(&mut tenants) {
+            return Err(LimitError::Busy);
+        }
+        let semaphore = Arc::new(Semaphore::new(self.limits.max_concurrent_per_tenant));
+        tenants.insert(
+            tenant.to_string(),
+            TenantSemaphore {
+                semaphore: Arc::clone(&semaphore),
+                last_used: now,
+            },
         );
-        let semaphore = tenants
-            .entry(tenant.to_string())
-            .or_insert_with(|| Arc::new(Semaphore::new(self.limits.max_concurrent_per_tenant)))
-            .clone();
-        assert!(tenants.len() <= MAX_TRACKED_TENANTS_PER_LIMITER);
-        assert!(tenants.contains_key(tenant));
-        assert!(Arc::strong_count(&semaphore) >= 1);
-        semaphore
+        Ok(semaphore)
+    }
+
+    fn evict_idle_semaphore(&self, tenants: &mut HashMap<String, TenantSemaphore>) -> bool {
+        let candidate = tenants
+            .iter()
+            .filter(|(_, entry)| {
+                entry.semaphore.available_permits() == self.limits.max_concurrent_per_tenant
+                    && Arc::strong_count(&entry.semaphore) == 1
+            })
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(tenant, _)| tenant.clone());
+        candidate.is_some_and(|tenant| tenants.remove(&tenant).is_some())
     }
 }
 
@@ -210,24 +278,34 @@ impl SpanRateLimiter {
     }
 
     fn take_at(&self, spans_by_tenant: &[(&str, usize)], now: Instant) -> Result<(), Duration> {
+        self.take_at_with_cap(spans_by_tenant, now, MAX_TRACKED_TENANTS_PER_LIMITER)
+    }
+
+    fn take_at_with_cap(
+        &self,
+        spans_by_tenant: &[(&str, usize)],
+        now: Instant,
+        tenant_cap: usize,
+    ) -> Result<(), Duration> {
+        assert!(tenant_cap > 0);
         if self.spans_per_second <= 0.0 {
             assert_eq!(self.spans_per_second, 0.0);
             return Ok(());
         }
         assert!(self.spans_per_second >= 1.0);
         assert!(self.burst > 0.0);
-        let mut buckets = match self.buckets.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let has_new_tenant = spans_by_tenant
-            .iter()
-            .any(|(tenant, _)| !buckets.contains_key(*tenant));
-        clear_entries_if_full(
-            &mut buckets,
-            MAX_TRACKED_TENANTS_PER_LIMITER,
-            has_new_tenant,
-        );
+        let mut buckets = lock(&self.buckets);
+        let mut new_tenants = Vec::new();
+        for (tenant, _) in spans_by_tenant {
+            if !buckets.contains_key(*tenant) && !new_tenants.contains(tenant) {
+                new_tenants.push(*tenant);
+            }
+        }
+        while buckets.len().saturating_add(new_tenants.len()) > tenant_cap {
+            if !evict_full_bucket(&mut buckets, self.spans_per_second, self.burst, now) {
+                return Err(Duration::from_secs(1));
+            }
+        }
         let mut wait_seconds: f64 = 0.0;
         for (tenant, spans) in spans_by_tenant {
             let bucket = self.refilled(&mut buckets, tenant, now);
@@ -248,11 +326,7 @@ impl SpanRateLimiter {
                 assert!(bucket.tokens <= self.burst);
             }
         }
-        if buckets.len() > MAX_TRACKED_TENANTS_PER_LIMITER {
-            buckets.clear();
-            assert!(buckets.is_empty());
-        }
-        assert!(buckets.len() <= MAX_TRACKED_TENANTS_PER_LIMITER);
+        assert!(buckets.len() <= tenant_cap);
         Ok(())
     }
 
@@ -432,17 +506,98 @@ mod tests {
     }
 
     #[test]
-    fn tenant_maps_clear_when_a_new_tenant_exceeds_the_cap() {
-        let mut entries = HashMap::new();
-        entries.insert("a".to_string(), 1u8);
-        entries.insert("b".to_string(), 2u8);
+    fn live_rate_debt_is_never_cleared_to_admit_a_new_tenant() {
+        let limiter = TenantLimiter::with_max_concurrent_total(
+            Limits {
+                query_timeout: Duration::from_secs(1),
+                max_concurrent_per_tenant: 4,
+                max_reads_per_second: 1,
+            },
+            4,
+        );
+        let start = Instant::now();
+        assert_eq!(limiter.take_token_with_cap("debt", start, 1), Ok(()));
+        assert_eq!(
+            limiter.take_token_with_cap("other", start, 1),
+            Err(LimitError::Busy)
+        );
+        assert_eq!(
+            limiter.take_token_with_cap("debt", start, 1),
+            Err(LimitError::RateLimited),
+            "the full map did not reset the original tenant's debt"
+        );
+        assert_eq!(
+            limiter.take_token_with_cap("other", start + Duration::from_secs(1), 1),
+            Ok(()),
+            "a fully refilled idle bucket can be evicted"
+        );
+    }
 
-        clear_entries_if_full(&mut entries, 2, false);
-        assert_eq!(entries.len(), 2);
+    #[tokio::test]
+    async fn semaphore_eviction_does_not_reset_live_permits() {
+        let limiter = limiter(Duration::from_secs(1), 1);
+        let first = limiter.semaphore_with_cap("first", 1).expect("first entry");
+        let permit = Arc::clone(&first).try_acquire_owned().expect("permit");
+        assert_eq!(
+            limiter.semaphore_with_cap("second", 1).err(),
+            Some(LimitError::Busy)
+        );
+        assert_eq!(first.available_permits(), 0, "the live permit is unchanged");
+        drop((permit, first));
+        limiter
+            .semaphore_with_cap("second", 1)
+            .expect("an idle semaphore can be evicted");
+    }
 
-        clear_entries_if_full(&mut entries, 2, true);
-        assert!(entries.is_empty());
-        assert!(entries.len() < 2);
+    #[tokio::test]
+    async fn process_wide_admission_cap_rejects_before_another_tenant_runs() {
+        let limiter = Arc::new(TenantLimiter::with_max_concurrent_total(
+            Limits {
+                query_timeout: Duration::from_secs(5),
+                max_concurrent_per_tenant: 4,
+                max_reads_per_second: 0,
+            },
+            1,
+        ));
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let held = tokio::spawn({
+            let limiter = Arc::clone(&limiter);
+            async move {
+                limiter
+                    .run("first", async {
+                        started_tx.send(()).ok();
+                        release_rx.await.ok();
+                    })
+                    .await
+            }
+        });
+        started_rx.await.expect("first request starts");
+        assert_eq!(
+            limiter.run("second", async {}).await,
+            Err(LimitError::Busy),
+            "the cap is process-wide, not just per tenant"
+        );
+        release_tx.send(()).ok();
+        held.await
+            .expect("held request joins")
+            .expect("request runs");
+    }
+
+    #[test]
+    fn span_eviction_preserves_live_debt() {
+        let limiter = SpanRateLimiter::new(100, 100);
+        let start = Instant::now();
+        assert_eq!(limiter.take_at_with_cap(&[("debt", 300)], start, 1), Ok(()));
+        assert_eq!(
+            limiter.take_at_with_cap(&[("other", 1)], start, 1),
+            Err(Duration::from_secs(1))
+        );
+        assert_eq!(
+            limiter.take_at_with_cap(&[("debt", 300)], start, 1),
+            Err(Duration::from_secs(3)),
+            "eviction pressure cannot erase span debt"
+        );
     }
 
     #[test]

@@ -512,8 +512,8 @@ impl<'a> Exec<'a> {
         let plan = self.plan;
         self.start_server(plan.mode.failpoint_spec())?;
         self.wait_ready().await?;
-        for index in 0..plan.steps.len() {
-            if self.quiet() && plan.steps[index] != Step::Verify {
+        for (index, step) in plan.steps.iter().enumerate() {
+            if self.quiet() && *step != Step::Verify {
                 self.event(&format!("step {index} is left out: the run ends quietly"));
                 continue;
             }

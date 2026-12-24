@@ -24,6 +24,17 @@ jobs:
           node-version: "24"
           registry-url: https://registry.npmjs.org
 
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/ts-sdk-v')
+        shell: bash
+        run: |
+          expected="${GITHUB_REF_NAME#ts-sdk-v}"
+          actual="$(node -p "require('./clients/typescript/package.json').version")"
+          test "$actual" = "$expected" || {
+            echo "Tag version '$expected' does not match package.json version '$actual'"
+            exit 1
+          }
+
       - name: Verify generated SDK is current
         working-directory: clients/typescript
         run: |
@@ -33,6 +44,22 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+
+      - name: Verify package contents
+        working-directory: clients/typescript
+        shell: bash
+        run: |
+          pack_json="$(npm pack --dry-run --json)"
+          printf '%s\n' "$pack_json"
+          PACK_JSON="$pack_json" node -e '
+            const report = JSON.parse(process.env.PACK_JSON)[0];
+            if (!report.files.some((file) => file.path === "LICENSE")) {
+              throw new Error("npm package is missing LICENSE");
+            }
+            if (!report.files.some((file) => file.path === "dist/index.js")) {
+              throw new Error("npm package is missing dist/index.js");
+            }
+          '
 
       - name: Publish
         working-directory: clients/typescript

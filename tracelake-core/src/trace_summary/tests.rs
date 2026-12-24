@@ -219,6 +219,29 @@ fn previews_cut_at_a_char_boundary() {
 }
 
 #[test]
+fn extreme_timestamp_durations_saturate_instead_of_overflowing() {
+    let mut increasing = span("t1", "a", None, 0);
+    increasing.start_time = DateTime::from_timestamp_nanos(i64::MIN);
+    increasing.end_time = Some(DateTime::from_timestamp_nanos(i64::MAX));
+    let table = SummaryTable::from_spans(&[increasing]).expect("extreme timestamps build");
+    assert_eq!(table.trace_duration_ns(0), Some(i64::MAX));
+    assert_eq!(table.span_duration_ns(0), Some(i64::MAX));
+    let row = table.trace_row(0);
+    assert_eq!(row.duration_ns, Some(i64::MAX));
+    assert_eq!(row.root.duration_ns, Some(i64::MAX));
+
+    let mut decreasing = span("t1", "a", None, 0);
+    decreasing.start_time = DateTime::from_timestamp_nanos(i64::MAX);
+    decreasing.end_time = Some(DateTime::from_timestamp_nanos(i64::MIN));
+    let table = SummaryTable::from_spans(&[decreasing]).expect("extreme timestamps build");
+    assert_eq!(table.trace_duration_ns(0), Some(i64::MIN));
+    assert_eq!(table.span_duration_ns(0), Some(i64::MIN));
+    let row = table.trace_row(0);
+    assert_eq!(row.duration_ns, Some(i64::MIN));
+    assert_eq!(row.root.duration_ns, Some(i64::MIN));
+}
+
+#[test]
 fn codec_round_trips_and_rejects_corruption() {
     let spans = vec![
         span("t2", "a", None, 0),

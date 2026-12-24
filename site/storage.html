@@ -36,6 +36,7 @@
 <li><a href="goal.html">Goal</a></li>
 <li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
+<li><a href="verification-run-2026-12-19.html">Verification run 2026-12-19</a></li>
 </ul>
 <p class="nav-section">Research</p><ul>
 <li><a href="research.html">Research notes</a></li>
@@ -68,6 +69,7 @@
   manifest.json
   spans/schema.json
   segment-000001.tracepack
+  segment-000001.summary
   segment-000001.bloom
   segment-000001.stats
   segment-000001.text
@@ -83,7 +85,7 @@
   segment-000001.stats
   segment-000001.columns</code></pre>
 <p><code>spans/schema.json</code> is the inferred path schema. It sits beside the collection it describes, not beside the segment. A table has one <code>schema.json</code> and one <code>manifest.json</code> under its own directory.</p>
-<p>Every published segment is immutable. A rewrite produces a new segment id and deletes the old files only after the new manifest is published.</p>
+<p>Every published segment is immutable. A rewrite produces a new segment id and deletes the old files only after the new manifest is published. The names above are the local-store logical names. On S3 and GCS each compaction attempt appends a unique token to every segment file path; the manifest records those exact paths, so concurrent attempts cannot overwrite each other's files.</p>
 <h2 id="manifest">Manifest</h2>
 <p><code>manifest.json</code> is a <code>SegmentManifest</code>:</p>
 <pre><code class="language-json">{
@@ -108,7 +110,7 @@
   ]
 }</code></pre>
 <p>A table manifest sets the top-level <code>"table"</code>, and each of its segment entries carries a <code>record_stats</code> object. A trace manifest omits both.</p>
-<p>The generation is a fencing token. A publisher must present the generation it read; a successful publish increments it. S3 and the in-memory store use a conditional PUT. A local filesystem falls back to a plain PUT, so concurrent writers on one directory are unsupported.</p>
+<p>The generation is a fencing token. A publisher must present the generation it read; a successful publish increments it. S3, GCS, and the in-memory store use a conditional PUT. A local filesystem falls back to a plain PUT, so concurrent writers on one directory are unsupported.</p>
 <p>The owner identifies the compactor process. Span and record compaction both publish a null watermark and compact every hot key; a non-null watermark on either manifest is a legacy value that the compactor ignores and clears. Both use <code>hot_deletes_pending</code> to recover a crash between manifest publish and hot-key deletion.</p>
 <p><code>deleted</code> holds ids that must stay hidden from older segments and from any hot copy that can reappear. After a rewrite, a tombstone is retained only while a hot copy of the id still exists. The <code>apply_tombstones</code> method only adds or refreshes an entry; <code>rewrite_segments</code> drops the entries that no longer mask a hot copy.</p>
 <h2 id="trace-pack">Trace pack</h2>
@@ -160,13 +162,22 @@ start_time_ns, end_time_ns, latency_ms, cost_usd, tokens_total, error</code></pr
 <p>A declared <code>attributes.*</code> path with <code>materialize: true</code> is appended as one nullable column with its declared Arrow type. Array paths and <code>json</code> paths are not materialized.</p>
 <p>Record columns are every declared field except <code>json</code>, which has no fixed Arrow type and stays in the record pack.</p>
 <p>Aggregation reads these files through DataFusion. Hot spans or records are written to a temporary Parquet batch and unioned with the segment files, so a query sees both sources.</p>
+<h2 id="summary-table">Summary table</h2>
+<p>File extension <code>.summary</code>. A trace segment's summary table stores its derived trace values, compact span columns, root previews, and the span ordinals shared with the path index. HTTP search merges these tables across segments and the hot layer, so ordinary structural and text searches need not decode payloads from trace packs.</p>
+<pre><code>[magic: "TLSUMM01"]
+[version: u32 = 1]
+[codec: u8 = 1 (Zstd)]
+[uncompressed body length: u64]
+[Zstd-compressed dictionary, span and trace columns, previews, trace-id order]
+[footer: crc32 over every preceding byte]</code></pre>
+<p>Integers are little-endian. The decoder validates counts, ids, ordinals, the body length, and the checksum before returning a table. A segment written before summaries existed falls back to a table built from its trace pack and cached in the process; a writer's startup maintenance backfills the missing <code>.summary</code> file.</p>
 <h2 id="text-index">Text index</h2>
 <p>File extension <code>.text</code>. The container format is:</p>
 <pre><code>[magic: "TRCTEXT1"]
 [file count: u32]
 [for each file: name length u16, name, byte length u32, bytes]
 [footer: crc32 u32]</code></pre>
-<p>The files are a complete Tantivy index. <code>.lock</code> files are skipped. A reader unpacks the container into a temporary directory, opens the index, runs the query, and drops the directory. Container names must be relative and free of <code>..</code>, so a crafted object cannot write outside that directory.</p>
+<p>The files are a complete Tantivy index. <code>.lock</code> files are skipped. HTTP trace search unpacks an index into a temporary directory and retains the opened index and directory in a bounded process cache (1,024 entries by default), evicting least-recently-used entries. The legacy <code>TraceLakeReader::search_traces</code> path unpacks, queries, and drops a temporary directory per segment per query. Container names must be relative and free of <code>..</code>, so a crafted object cannot write outside its directory.</p>
 <p>The index schema:</p>
 <table><thead><tr><th>Field</th><th>Tantivy type</th></tr></thead><tbody><tr><td><code>trace_id</code></td><td>string, stored</td></tr><tr><td><code>span_id</code></td><td>string, stored</td></tr><tr><td><code>name</code></td><td>text</td></tr><tr><td><code>input</code></td><td>text</td></tr><tr><td><code>output</code></td><td>text</td></tr><tr><td><code>error</code></td><td>text</td></tr><tr><td><code>attributes</code></td><td>JSON, text</td></tr></tbody></table>
 <p><code>input</code> and <code>output</code> are flattened to their string leaves. <code>name</code>, <code>input</code>, <code>output</code>, and <code>error</code> are clipped at 256 KiB (<code>MAX_INDEXED_TEXT_BYTES</code>). A prompt larger than that stays searchable in its first 256 KiB. Attribute JSON is indexed as written; the declared <code>max_indexed_bytes</code> budget is not enforced by the current indexer.</p>
@@ -211,7 +222,7 @@ start_time_ns, end_time_ns, latency_ms, cost_usd, tokens_total, error</code></pr
 <p>Each segment records a tier: <code>hot</code>, <code>warm</code>, or <code>cold</code>. The default is <code>hot</code>; <code>TRACELAKE_SEGMENT_TIER</code> sets the tier on new segments. The tier does not move files. It controls the local pack cache.</p>
 <p>With <code>TRACELAKE_PACK_CACHE</code> set, a reader caches hot and warm trace blocks on local disk under a key derived from the pack path and trace id. Cold segments always read object storage. The cache is disposable: a lost entry costs one refetch.</p>
 <h2 id="compatibility">Compatibility</h2>
-<table><thead><tr><th>Format</th><th>Current</th><th>Older data</th></tr></thead><tbody><tr><td>Trace pack</td><td>v3 (<code>TRCPAK03</code>)</td><td>v2 (<code>TRCPAK02</code>) decodes</td></tr><tr><td>Record pack</td><td>v1 (<code>TRCREC01</code>)</td><td>No older version</td></tr><tr><td>Path index</td><td>v1 (<code>TLPATH01</code>)</td><td>No older version</td></tr><tr><td>Path directory</td><td>v1 (<code>TLPATHD1</code>)</td><td>Optional; absent means decode the whole index</td></tr><tr><td>Manifest</td><td>version 1</td><td>Older manifests default missing fields</td></tr><tr><td>Parquet columns</td><td>Schema by name</td><td>A missing materialized column reads as null</td></tr></tbody></table>
+<table><thead><tr><th>Format</th><th>Current</th><th>Older data</th></tr></thead><tbody><tr><td>Trace pack</td><td>v3 (<code>TRCPAK03</code>)</td><td>v2 (<code>TRCPAK02</code>) decodes</td></tr><tr><td>Record pack</td><td>v1 (<code>TRCREC01</code>)</td><td>No older version</td></tr><tr><td>Summary table</td><td>v1 (<code>TLSUMM01</code>)</td><td>Absent file falls back to pack-built summaries</td></tr><tr><td>Path index</td><td>v1 (<code>TLPATH01</code>)</td><td>No older version</td></tr><tr><td>Path directory</td><td>v1 (<code>TLPATHD1</code>)</td><td>Optional; absent means decode the whole index</td></tr><tr><td>Manifest</td><td>version 1</td><td>Older manifests default missing fields</td></tr><tr><td>Parquet columns</td><td>Schema by name</td><td>A missing materialized column reads as null</td></tr></tbody></table>
 <p>Forward compatibility is not promised. An older binary that meets a newer file kind in a manifest can fail to deserialize the manifest. Pin one binary version to one data directory, or test the upgrade before switching.</p>
 <h2 id="sizing-notes">Sizing notes</h2>
 <ul><li>A trace pack holds one block per trace. Its size is dominated by the input and output payloads. A 100,000-span segment with 1 KiB per payload field is hundreds of megabytes before compression; Zstd helps when text repeats.</li><li>Parquet columns are uncompressed by default. They are the first place to look if storage cost matters more than scan speed.</li><li>The text index is built per segment. Index size tracks the indexed text, not the number of spans alone. The 256 KiB clip bounds each fixed text field; attribute JSON is not clipped.</li><li>The manifest grows with the number of segments and with live tombstones. A segment rewrite replaces an entry; it does not append a second one.</li><li>The local pack cache is one file per trace block. It has no eviction today; point it at a disposable directory and clear it when disk pressure matters.</li></ul>

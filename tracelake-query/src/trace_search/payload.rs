@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tracelake_compact::read_manifest;
-use tracelake_core::{BloomFilter, SegmentEntry, SegmentFileKind, SegmentManifest, trace_prefix};
+use tracelake_core::{SegmentEntry, SegmentFileKind, SegmentManifest, trace_prefix};
 use tracelake_ingest::HotNamespace;
 
 use crate::trace_fetch::{QueryError, TraceLakeReader};
@@ -145,7 +145,7 @@ impl TraceLakeReader {
         else {
             return Ok(true);
         };
-        let bloom = BloomFilter::decode(&self.fetch_object(&file.path).await?)?;
+        let bloom = self.bloom_for_file(&file.path).await?;
         Ok(bloom.contains(trace_id.as_bytes()))
     }
 }

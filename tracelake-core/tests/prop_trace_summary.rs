@@ -187,7 +187,9 @@ fn reference_root_row(root: &Span) -> tracelake_core::trace_summary::RootSpan {
         status: status_of(&root.status),
         start_ns: nanos(root.start_time),
         end_ns: root.end_time.map(nanos),
-        duration_ns: root.end_time.map(|end| nanos(end) - nanos(root.start_time)),
+        duration_ns: root
+            .end_time
+            .map(|end| nanos(end).saturating_sub(nanos(root.start_time))),
         previews: None,
     }
 }
@@ -212,7 +214,7 @@ fn reference_row(trace_id: &str, spans: &[&Span]) -> TraceRow {
         root: reference_root_row(root),
         start_ns: start,
         end_ns: end,
-        duration_ns: end.map(|end| end - start),
+        duration_ns: end.map(|end| end.saturating_sub(start)),
         status: live
             .iter()
             .map(|span| status_of(&span.status))

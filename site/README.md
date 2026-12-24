@@ -15,12 +15,14 @@ paragraphs, fenced code, tables, lists, blockquotes, inline code, bold, and
 links. Links to Markdown pages are rewritten to the generated HTML pages. Add a
 page by adding it to `PAGES` in `build.py`.
 
-Generated pages:
+Generated pages (`PAGES` produces 28 content pages plus the index):
 
 - `index.html`
-- `overview.html`, `development.html`, `evals.html`, `schema-tour.html`
-- `api.html`, `schemas.html`, `storage.html`
-- `architecture.html`, `internals.html`
-- `benchmarks.html`, `release.html`, `verification.html`
-- `research.html`, `gap-analysis.html`, `adr.html`, `grounding.html`,
+- Guides: `overview.html`, `development.html`, `evals.html`,
+  `evaris-evals.html`, `schema-tour.html`, `tracelake-gen.html`
+- Reference: `api.html`, `otlp.html`, `schemas.html`, `storage.html`
+- Architecture: `durability.html`, `architecture.html`, `internals.html`
+- Operations: `benchmarks.html`, `chaos.html`, `deploy.html`, `goal.html`,
+  `release.html`, `verification.html`, `verification-run-2026-12-19.html`
+- Research: `research.html`, `gap-analysis.html`, `adr.html`, `grounding.html`,
   `adr-path-schema.html`, `fv-brief.html`, `rocq.html`, `fv-report.html`

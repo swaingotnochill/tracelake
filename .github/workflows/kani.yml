@@ -13,12 +13,20 @@ on:
       - "tracelake-query/**"
       - ".github/workflows/kani.yml"
 
+permissions:
+  contents: read
+
 jobs:
   proofs:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Run Kani proofs
         uses: model-checking/kani-github-action@v1
         with:
+          # Runs the default tier. Harnesses whose solver time exceeds a CI
+          # job budget (timestamp codec round-trip/ordering, pack corruption,
+          # merge L3/L4) are gated behind `--features heavy-proofs` and run
+          # on demand: `cargo kani -p tracelake-core --features heavy-proofs`.
           command: cargo kani -p tracelake-core -p tracelake-query

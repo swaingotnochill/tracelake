@@ -40,6 +40,7 @@ PAGES = [
     ("docs/goal.md", "goal.html", "Goal", "Operations"),
     ("docs/release.md", "release.html", "Release", "Operations"),
     ("docs/verification.md", "verification.html", "Verification", "Operations"),
+    ("docs/verification-run-2026-12-19.md", "verification-run-2026-12-19.html", "Verification run 2026-12-19", "Operations"),
     ("docs/research/README.md", "research.html", "Research notes", "Research"),
     ("docs/research/gap-analysis.md", "gap-analysis.html", "Gap analysis", "Research"),
     ("docs/research/adr-custom-schemas.md", "adr.html", "Custom schemas decision", "Research"),
