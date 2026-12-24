@@ -32,7 +32,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo +nightly miri test -p tracelake-core
+      # The Zstd codec calls C FFI (ZSTD_createCCtx etc.), which Miri cannot
+      # execute; skip the modules that reach it and check the rest of core.
+      - run: cargo +nightly miri test -p tracelake-core --lib -- --skip trace_pack --skip trace_summary
 
   ui:
     runs-on: ubuntu-latest
@@ -78,7 +80,9 @@ jobs:
         run: npm run build
 
   sdk-python:
-    runs-on: ubuntu-latest
+    # Python 3.9 has setup-python builds for Ubuntu 24.04 but not 26.04,
+    # which is what ubuntu-latest points at now.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
