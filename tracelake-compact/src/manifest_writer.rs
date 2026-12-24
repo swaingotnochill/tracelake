@@ -1,5 +1,5 @@
 use crate::compactor::CompactError;
-use crate::manifest_lock::{HeldDirectory, LocalManifests};
+use crate::manifest_lock::{HeldDirectory, LocalManifests, hold_token};
 use slatedb::object_store::{
     Error as ObjectStoreError, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path,
 };
@@ -20,6 +20,8 @@ pub(crate) struct ManifestHold {
     /// Object store path of the held directory.
     directory: String,
     local: Option<HeldDirectory>,
+    /// Unique suffix for permanent segment file names on object stores.
+    token: String,
 }
 
 impl ManifestHold {
@@ -39,7 +41,11 @@ impl ManifestHold {
             Some(local) => Some(local.hold(local.directory(&directory)).await?),
             None => None,
         };
-        Ok(Self { directory, local })
+        Ok(Self {
+            directory,
+            local,
+            token: hold_token(),
+        })
     }
 
     /// The held directory, on a local filesystem.
@@ -47,16 +53,48 @@ impl ManifestHold {
         self.local.as_ref()
     }
 
-    /// Where to write a segment file that a manifest published under this
-    /// hold will name as `path`. On a local filesystem that is a staged
-    /// name only this hold uses, and the publish gives the file its name
-    /// ([`HeldDirectory::staged_path`]); elsewhere it is `path` itself.
-    /// Every file a manifest is going to name must be written through
-    /// this: on a local filesystem the publish fails otherwise.
+    /// The permanent file name produced for this attempt. Local files keep
+    /// their established names and are published by atomic rename; on every
+    /// other store the attempt token is part of the manifest path forever.
+    /// The token goes before the extension, so `segment-000001.tok.bloom`
+    /// still ends in `.bloom` for readers and tests that match the extension.
+    pub(crate) fn published_path(&self, path: &str) -> String {
+        if self.local.is_some() {
+            path.to_string()
+        } else {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            match name.rsplit_once('.') {
+                Some((stem, extension)) => {
+                    let prefix_len = path.len() - name.len();
+                    format!(
+                        "{}.{}.{}",
+                        &path[..prefix_len + stem.len()],
+                        self.token,
+                        extension
+                    )
+                }
+                None => format!("{path}.{}", self.token),
+            }
+        }
+    }
+
+    /// Where to write a segment file. On a local filesystem this is a staged
+    /// name only this hold uses and publish renames it to [`Self::published_path`].
+    /// Elsewhere the unique permanent name is written directly, so a rejected
+    /// writer cannot overwrite files named by another compactor's manifest.
     pub(crate) fn write_path(&self, path: &str) -> String {
         match &self.local {
             Some(held) => held.staged_path(path),
-            None => path.to_string(),
+            None => self.published_path(path),
+        }
+    }
+
+    /// The physical path of a file whose manifest path was already produced
+    /// by [`Self::published_path`]. Used only to remove an unpublished file.
+    pub(crate) fn written_path(&self, published_path: &str) -> String {
+        match &self.local {
+            Some(held) => held.staged_path(published_path),
+            None => published_path.to_string(),
         }
     }
 }

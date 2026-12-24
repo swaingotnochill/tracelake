@@ -55,6 +55,7 @@ The pack formats begin only at compaction.
   manifest.json
   spans/schema.json
   segment-000001.tracepack
+  segment-000001.summary
   segment-000001.bloom
   segment-000001.stats
   segment-000001.text
@@ -76,7 +77,10 @@ it describes, not beside the segment. A table has one `schema.json` and one
 `manifest.json` under its own directory.
 
 Every published segment is immutable. A rewrite produces a new segment id and
-deletes the old files only after the new manifest is published.
+deletes the old files only after the new manifest is published. The names above
+are the local-store logical names. On S3 and GCS each compaction attempt appends
+a unique token to every segment file path; the manifest records those exact
+paths, so concurrent attempts cannot overwrite each other's files.
 
 ## Manifest
 
@@ -110,8 +114,8 @@ A table manifest sets the top-level `"table"`, and each of its segment entries
 carries a `record_stats` object. A trace manifest omits both.
 
 The generation is a fencing token. A publisher must present the generation it
-read; a successful publish increments it. S3 and the in-memory store use a
-conditional PUT. A local filesystem falls back to a plain PUT, so concurrent
+read; a successful publish increments it. S3, GCS, and the in-memory store use
+a conditional PUT. A local filesystem falls back to a plain PUT, so concurrent
 writers on one directory are unsupported.
 
 The owner identifies the compactor process. Span and record compaction both
@@ -234,6 +238,29 @@ Aggregation reads these files through DataFusion. Hot spans or records are
 written to a temporary Parquet batch and unioned with the segment files, so a
 query sees both sources.
 
+## Summary table
+
+File extension `.summary`. A trace segment's summary table stores its derived
+trace values, compact span columns, root previews, and the span ordinals shared
+with the path index. HTTP search merges these tables across segments and the
+hot layer, so ordinary structural and text searches need not decode payloads
+from trace packs.
+
+```
+[magic: "TLSUMM01"]
+[version: u32 = 1]
+[codec: u8 = 1 (Zstd)]
+[uncompressed body length: u64]
+[Zstd-compressed dictionary, span and trace columns, previews, trace-id order]
+[footer: crc32 over every preceding byte]
+```
+
+Integers are little-endian. The decoder validates counts, ids, ordinals, the
+body length, and the checksum before returning a table. A segment written
+before summaries existed falls back to a table built from its trace pack and
+cached in the process; a writer's startup maintenance backfills the missing
+`.summary` file.
+
 ## Text index
 
 File extension `.text`. The container format is:
@@ -245,10 +272,13 @@ File extension `.text`. The container format is:
 [footer: crc32 u32]
 ```
 
-The files are a complete Tantivy index. `.lock` files are skipped. A reader
-unpacks the container into a temporary directory, opens the index, runs the
-query, and drops the directory. Container names must be relative and free of
-`..`, so a crafted object cannot write outside that directory.
+The files are a complete Tantivy index. `.lock` files are skipped. HTTP trace
+search unpacks an index into a temporary directory and retains the opened index
+and directory in a bounded process cache (1,024 entries by default), evicting
+least-recently-used entries. The legacy
+`TraceLakeReader::search_traces` path unpacks, queries, and drops a temporary
+directory per segment per query. Container names must be relative and free of
+`..`, so a crafted object cannot write outside its directory.
 
 The index schema:
 
@@ -376,6 +406,7 @@ refetch.
 |---|---|---|
 | Trace pack | v3 (`TRCPAK03`) | v2 (`TRCPAK02`) decodes |
 | Record pack | v1 (`TRCREC01`) | No older version |
+| Summary table | v1 (`TLSUMM01`) | Absent file falls back to pack-built summaries |
 | Path index | v1 (`TLPATH01`) | No older version |
 | Path directory | v1 (`TLPATHD1`) | Optional; absent means decode the whole index |
 | Manifest | version 1 | Older manifests default missing fields |

@@ -7,11 +7,23 @@ use axum::http::header::RETRY_AFTER;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Arc;
 use tracelake_core::Span;
 use tracelake_ingest::IngestError;
 
 use crate::AppState;
 use crate::query_handler::limit_response;
+
+/// Uniform error returned by the JSON API handlers.
+pub(crate) type ApiError = (StatusCode, Json<ErrorBody>);
+
+/// Refuses every mutation before it can touch either the hot or segment store.
+pub(crate) fn check_writable(state: &AppState) -> Result<(), ApiError> {
+    if state.db.is_read_only() {
+        return Err(ingest_error_response(&IngestError::ReadOnly));
+    }
+    Ok(())
+}
 
 /// Body of `POST /v1/spans`.
 #[derive(Debug, Deserialize)]
@@ -35,7 +47,8 @@ pub struct ErrorBody {
 pub async fn post_spans(
     State(state): State<AppState>,
     Json(body): Json<SpansBody>,
-) -> Result<(StatusCode, Json<WrittenBody>), (StatusCode, Json<ErrorBody>)> {
+) -> Result<(StatusCode, Json<WrittenBody>), ApiError> {
+    check_writable(&state)?;
     let mut tenants: Vec<&str> = body
         .spans
         .iter()
@@ -43,14 +56,11 @@ pub async fn post_spans(
         .collect();
     tenants.sort_unstable();
     tenants.dedup();
-    for tenant in tenants {
-        state.limits.check_rate(tenant).map_err(limit_response)?;
-    }
-
     state
-        .db
-        .put_spans(&body.spans)
+        .limits
+        .run_write(&tenants, state.db.put_spans(&body.spans))
         .await
+        .map_err(limit_response)?
         .map_err(|error| ingest_error_response(&error))?;
     state.metrics.record_ingest_spans(body.spans.len());
 
@@ -72,7 +82,8 @@ pub async fn post_spans(
 pub async fn delete_trace(
     State(state): State<AppState>,
     Path((tenant_id, namespace, trace_id)): Path<(String, String, String)>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    check_writable(&state)?;
     let deleted_spans = state
         .db
         .delete_trace(&tenant_id, &namespace, &trace_id)
@@ -99,10 +110,8 @@ pub struct RetentionBody {
 pub async fn post_retention(
     State(state): State<AppState>,
     Json(body): Json<RetentionBody>,
-) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorBody>)> {
-    if state.db.is_read_only() {
-        return Err(ingest_error_response(&IngestError::ReadOnly));
-    }
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    check_writable(&state)?;
     // Held from the read of the segments to the write in the hot store. A
     // compaction pass in between could move a trace's newest span out of the
     // hot store after the segments were read, and the trace would look
@@ -138,19 +147,27 @@ pub async fn post_retention(
 /// Compacts the hot store into segments on the segment store. Runs one
 /// compaction per (tenant, namespace) present in the hot store.
 pub async fn post_compact(State(state): State<AppState>) -> Response {
-    if state.db.is_read_only() {
+    if let Err(error) = check_writable(&state) {
+        return error.into_response();
+    }
+    // The pass runs in a tracked task so a disconnect cannot stop it halfway.
+    // Shutdown refuses new passes and joins this task before closing the DB.
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let background = Arc::clone(&state.background);
+    let spawned = background.spawn(async move {
+        let result = state.compact_once().await;
+        result_tx.send(result).ok();
+    });
+    if !spawned {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody {
-                error: "database is read-only".to_string(),
+                error: "server is shutting down".to_string(),
             }),
         )
             .into_response();
     }
-    // The pass runs in a task of its own: the server drops this handler when
-    // the client disconnects, and a pass must not stop half way for that.
-    let pass = tokio::spawn(async move { state.compact_once().await });
-    match pass.await {
+    match result_rx.await {
         Ok(Ok((segments, record_segments))) => (
             StatusCode::OK,
             Json(json!({ "segments": segments, "record_segments": record_segments })),

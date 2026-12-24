@@ -36,6 +36,7 @@
 <li><a href="goal.html">Goal</a></li>
 <li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
+<li><a href="verification-run-2026-12-19.html">Verification run 2026-12-19</a></li>
 </ul>
 <p class="nav-section">Research</p><ul>
 <li><a href="research.html">Research notes</a></li>
@@ -55,14 +56,15 @@
 <p>All request and response bodies are JSON. Error bodies have the shape <code>{"error":"message"}</code>. Timestamps are RFC 3339 strings in UTC. Token counts and costs are numbers.</p>
 <p>The OpenAPI 3.1 contract is checked in at <a href="../openapi/tracelake.openapi.json"><code>openapi/tracelake.openapi.json</code></a> and served as public <code>GET /openapi.json</code>. Clients are in <a href="../clients/typescript/README.md">clients/typescript</a> (generated with <code>@hey-api/openapi-ts</code>) and <a href="../clients/python/README.md">clients/python</a>.</p>
 <h2 id="authentication">Authentication</h2>
-<p>Authentication is optional. With neither token variable set, the server trusts the network. It binds to loopback by default regardless of auth.</p>
+<p>Authentication is optional. With neither token variable set, the server trusts the network. It binds to loopback by default regardless of auth. Invalid token syntax, a blank configured token, or a duplicate token fails startup instead of silently disabling authentication.</p>
 <table><thead><tr><th>Variable</th><th>Meaning</th></tr></thead><tbody><tr><td><code>TRACELAKE_API_TOKEN</code></td><td>Admin bearer token. Required on every route when set. Reaches every tenant.</td></tr><tr><td><code>TRACELAKE_TENANT_TOKENS</code></td><td>Comma-separated <code>tenant:token[:read]</code> grants.</td></tr></tbody></table>
 <p>Send the token as <code>Authorization: Bearer &amp;lt;token&amp;gt;</code>.</p>
 <p>A tenant token may touch only its own tenant. A <code>read</code> grant may call GET routes and the read-shaped POST routes: <code>/v1/traces/search</code>, any path ending in <code>/query</code>, and any path ending in <code>/aggregate</code>. Every other POST and every DELETE need a write grant for that tenant. <code>/v1/compact</code> needs the admin token.</p>
-<p>A request with no token, or an unknown token, returns 401. A token for another tenant, a read token on a write route, or a tenant token on <code>/v1/compact</code> returns 403.</p>
+<p>A request with no token, or an unknown token, returns 401. A token for another tenant, a read token on a write route, or a tenant token on <code>/v1/compact</code> returns 403. Authentication errors use the same JSON <code>{"error":"message"}</code> envelope as other errors.</p>
+<p>A process started with <code>TRACELAKE_READ_ONLY=1</code> serves reads and returns 503 on every mutation route, including ingest, OTLP, schema changes, eval ingest, deletes, retention, and compaction.</p>
 <p>The viewer under <code>/ui</code>, <code>/health</code>, <code>/health/live</code>, and <code>/metrics</code> are public and skip the token check so probes, static assets, and scrapers can load.</p>
 <h2 id="limits">Limits</h2>
-<table><thead><tr><th>Limit</th><th>Default</th><th>Configuration</th></tr></thead><tbody><tr><td>Request body</td><td>32 MiB</td><td>fixed</td></tr><tr><td>Query timeout</td><td>30 s</td><td><code>TRACELAKE_QUERY_TIMEOUT_MS</code></td></tr><tr><td>Concurrent reads per tenant</td><td>16</td><td><code>TRACELAKE_TENANT_CONCURRENCY</code></td></tr><tr><td>Reads and ingest per tenant per second</td><td>disabled</td><td><code>TRACELAKE_TENANT_RATE</code></td></tr><tr><td>Search results</td><td>100</td><td>request <code>limit</code>, maximum 1000</td></tr><tr><td>Aggregate groups</td><td>100</td><td>request <code>limit</code>, maximum 1000</td></tr><tr><td>Record results</td><td>100</td><td>request <code>limit</code>, maximum 1000</td></tr></tbody></table>
+<table><thead><tr><th>Limit</th><th>Default</th><th>Configuration</th></tr></thead><tbody><tr><td>Request body</td><td>32 MiB</td><td>fixed</td></tr><tr><td>Query timeout</td><td>30 s</td><td><code>TRACELAKE_QUERY_TIMEOUT_MS</code></td></tr><tr><td>Concurrent reads per tenant</td><td>16</td><td><code>TRACELAKE_TENANT_CONCURRENCY</code></td></tr><tr><td>Reads and ingest per tenant per second</td><td>disabled</td><td><code>TRACELAKE_TENANT_RATE</code></td></tr><tr><td>Search results</td><td>50</td><td>request <code>limit</code>, maximum 1000</td></tr><tr><td>Aggregate groups</td><td>100</td><td>request <code>limit</code>, maximum 1000</td></tr><tr><td>Record results</td><td>100</td><td>request <code>limit</code>, maximum 1000</td></tr></tbody></table>
 <p>The timeout and the concurrency cap apply to trace fetch, search, record query, record aggregate, and span aggregate. Ingest is rate-capped but not concurrency-capped. A request over the concurrency or rate cap returns 429. A request past the timeout returns 504.</p>
 <p>A <code>limit</code> over 1000 returns 400.</p>
 <h2 id="health">Health</h2>
@@ -78,6 +80,24 @@
 <p>Object-store request counts and byte counters are not exposed yet. The server hands its <code>Arc&amp;lt;dyn ObjectStore&amp;gt;</code> directly to the query and compaction crates, so counting those calls would need a wrapper across crates rather than a server counter.</p>
 <h2 id="errors">Errors</h2>
 <table><thead><tr><th>Code</th><th>Meaning</th></tr></thead><tbody><tr><td>200</td><td>Success</td></tr><tr><td>400</td><td>Invalid identifier, key, filter, schema, query, or limit</td></tr><tr><td>401</td><td>Missing or wrong bearer token</td></tr><tr><td>403</td><td>Token is for another tenant, or a read token tried to write</td></tr><tr><td>404</td><td>Trace, record, or schema not found</td></tr><tr><td>409</td><td>Incompatible schema change</td></tr><tr><td>413</td><td>Request body over 32 MiB</td></tr><tr><td>415</td><td>Missing or wrong <code>content-type</code></td></tr><tr><td>422</td><td>JSON parsed but a field is missing or has the wrong type</td></tr><tr><td>429</td><td>Tenant at its concurrency or rate cap</td></tr><tr><td>500</td><td>Internal error. Every path returns <code>{"error":"internal error"}</code> and logs the detail to stderr.</td></tr><tr><td>503</td><td>The process is read-only, the database is read-only, or the hot store is still loading</td></tr><tr><td>504</td><td>Query exceeded its timeout</td></tr></tbody></table>
+<h2 id="token-identity">Token identity</h2>
+<pre><code>GET /v1/whoami</code></pre>
+<p>Returns the permissions established by authentication:</p>
+<pre><code class="language-json">{"auth":"tenant","tenant_id":"acme","can_write":false}</code></pre>
+<p><code>auth</code> is <code>none</code> when tokens are not configured, <code>admin</code> for the admin token, or <code>tenant</code> for a tenant token. <code>tenant_id</code> is null for <code>none</code> and <code>admin</code>. A missing or unknown token receives 401 when authentication is configured.</p>
+<h2 id="list-namespaces">List namespaces</h2>
+<pre><code>GET /v1/namespaces
+GET /v1/namespaces?tenant_id=acme</code></pre>
+<p>Returns every tenant/namespace with hot data, compacted data, tombstones, a table schema, or a path schema. A tenant token always sees only its own tenant; an open or admin caller may use <code>tenant_id</code> to narrow the list. Entries are sorted by tenant, then namespace.</p>
+<pre><code class="language-json">{
+  "namespaces": [{
+    "tenant_id": "acme",
+    "namespace": "prod",
+    "span_count": 120,
+    "last_write_time": "2026-10-01T12:00:00.000Z"
+  }]
+}</code></pre>
+<p><code>span_count</code> combines hot span keys and compacted segment counts. <code>last_write_time</code> is null until the namespace records a write.</p>
 <h2 id="ingest-spans">Ingest spans</h2>
 <pre><code>POST /v1/spans</code></pre>
 <pre><code class="language-json">{
@@ -144,6 +164,9 @@
   ]
 }</code></pre>
 <p>Spans are sorted by <code>start_time</code>, then <code>span_id</code>. Hot spans override compacted copies with the same <code>span_id</code>. Returns 404 when no source holds the trace or when it has been deleted.</p>
+<h3 id="unreadable-spans">Unreadable spans</h3>
+<p>When a writer opens the hot store, a hot span it cannot decode, a span stored under a key that is not its own, a span that cannot be summarized, or an invalid trace-tombstone key is moved unchanged into the quarantine key family and removed from normal reads. Startup continues after that batch is durable. Read-only servers quarantine nothing: they skip unreadable hot entries and log up to 20 keys. A trace with no readable hot or compacted spans therefore returns</p>
+<ol><li>Unreadable record values are not quarantined, and damaged compacted segment files still return a server error rather than partial data.</li></ol>
 <h2 id="delete-a-trace">Delete a trace</h2>
 <pre><code>DELETE /v1/traces/{tenant_id}/{namespace}/{trace_id}</code></pre>
 <p>Response: <code>{"deleted_spans": 2}</code>.</p>
@@ -163,7 +186,7 @@
 <p>Every filter is optional. <code>tenant_id</code> and <code>namespace</code> are required, and unknown fields are rejected.</p>
 <table><thead><tr><th>Field</th><th>Type</th><th>Meaning</th></tr></thead><tbody><tr><td><code>time_start</code>, <code>time_end</code></td><td>timestamp</td><td>Inclusive trace-start bounds</td></tr><tr><td><code>status</code></td><td>string or array</td><td><code>ok</code>, <code>error</code>, or <code>timeout</code></td></tr><tr><td><code>model</code> / <code>models</code></td><td>string or array</td><td>A span used this exact model</td></tr><tr><td><code>span_type</code> / <code>span_types</code></td><td>string or array</td><td>A span has this type (<code>llm</code>, <code>tool</code>, <code>retriever</code>, <code>agent</code>, <code>chain</code>, <code>eval</code>, <code>system</code>, or <code>custom:&amp;lt;name&amp;gt;</code>)</td></tr><tr><td><code>tag</code> / <code>tags</code></td><td>string or array</td><td>A span carries this tag</td></tr><tr><td><code>root_name_prefix</code></td><td>string or array</td><td>Root span name starts with a prefix</td></tr><tr><td><code>span_latency_ms</code>, <code>trace_latency_ms</code></td><td>range</td><td>Span or trace duration in milliseconds</td></tr><tr><td><code>span_cost_usd</code>, <code>trace_cost_usd</code></td><td>range</td><td>Span or trace cost in USD</td></tr><tr><td><code>scores</code></td><td>array</td><td><code>{"name", "scope": "span" or "trace", "min", "max"}</code>; every entry must match</td></tr><tr><td><code>text_query</code></td><td>string</td><td>Tantivy query over span name, input, output, and error</td></tr><tr><td><code>filter</code></td><td>path filter</td><td>Predicate tree over custom paths</td></tr><tr><td><code>sort</code></td><td>object</td><td><code>by</code>: <code>date</code> (default), <code>duration</code>, <code>cost</code>, <code>tokens</code>, <code>errors</code>, or <code>score</code>; <code>order</code>: <code>desc</code> (default) or <code>asc</code>; optional <code>score_name</code></td></tr><tr><td><code>limit</code></td><td>integer</td><td>Page size, default 50, maximum 1000</td></tr><tr><td><code>cursor</code></td><td>string</td><td><code>next_cursor</code> from the previous page</td></tr></tbody></table>
 <p>A range is <code>{"min": number, "max": number}</code> with either end optional. A trace matches when at least one span satisfies every structural filter. A path filter is evaluated against the whole trace according to its scope. <code>text_query</code> uses Tantivy query syntax and combines with the structural filters.</p>
-<p>Single-layer compacted traces are decided from segment summary tables without reading trace packs. Traces split across several segments or hot and compacted layers are rebuilt from their trace packs.</p>
+<p>Structural, full-text, and supported custom-path searches merge segment and hot summary tables without reading trace packs, including traces split across segments or hot and compacted layers. A custom filter an index cannot answer or a declared rollup can still decode values or spans from a pack; older segments without summaries use the legacy-summary fallback.</p>
 <p>Response:</p>
 <pre><code class="language-json">{
   "traces": [
@@ -232,7 +255,7 @@
   "limit": 100
 }</code></pre>
 <p><code>group_by</code> names span columns or materialized attribute paths. <code>metrics</code> accepts <code>count</code>, <code>sum</code>, <code>avg</code>, <code>min</code>, <code>max</code>, <code>p50</code>, <code>p95</code>, and <code>p99</code>. A numeric metric needs a numeric field.</p>
-<p>The filter is optional. When set, it selects whole traces; every span of a matching trace is aggregated. An indexed single-span <code>attributes.*</code> predicate over cold single-segment traces, or over a hot-only namespace, reads the segment <code>.columns</code> or hot Parquet directly. Hot-cold traces, multi-segment traces, and predicates that need span attributes still work by hydrating the matching traces from their packs; both paths return exact results.</p>
+<p>The filter is optional. When set, it selects whole traces; every span of a matching trace is aggregated. An indexed single-span <code>attributes.*</code> predicate reads the segment <code>.columns</code> and hot Parquet directly for hot-only, single-segment, multi-segment, and hot+cold layouts. Predicates or scopes that need span attributes still hydrate matching traces from their packs; the direct and fallback paths both return exact results, and legacy segments without a summary or path index use the fallback.</p>
 <p>Response:</p>
 <pre><code class="language-json">{
   "rows": [
@@ -277,7 +300,7 @@
   },
   "truncated": false
 }</code></pre>
-<p><code>field_type</code> is <code>bool</code>, <code>i64</code>, <code>f64</code>, <code>timestamp</code>, <code>string</code>, <code>json</code>, or an array such as <code>[]string</code>. Returns 404 until the namespace has observed or declared at least one path.</p>
+<p><code>field_type</code> is <code>bool</code>, <code>i64</code>, <code>f64</code>, <code>timestamp</code>, <code>string</code>, <code>json</code>, or an array such as <code>[]string</code>. Returns 404 only for an empty namespace. A namespace that has spans but no observed or declared paths returns 200 with an empty <code>paths</code> object.</p>
 <h3 id="declare-paths">Declare paths</h3>
 <pre><code>PUT /v1/namespaces/{tenant_id}/{namespace}/schema</code></pre>
 <pre><code class="language-json">{
@@ -291,7 +314,8 @@
   }
 }</code></pre>
 <p>A new path requires <code>field_type</code>. Unspecified flags keep their inferred values. Declared paths pin their type; an incompatible observed value increments <code>conflicts</code> instead of changing the declared type.</p>
-<p>Span paths must start with <code>attributes</code>, <code>input</code>, or <code>output</code>. A <code>trace.*</code> path must declare a <code>rollup</code>:</p>
+<p>Path declarations may start with <code>attributes</code>, <code>input</code>, or <code>output</code>. For <code>POST /v1/traces/search</code>, however, span-scoped filter paths must start with <code>attributes</code>; <code>input.*</code>, <code>output.*</code>, and non-attribute span paths return 400 because HTTP search never reads payload values. Trace-scoped filter paths start with <code>trace</code>. The legacy library <code>TraceLakeReader::search_traces</code> accepts payload filter paths and <code>TraceSearch.include_paths</code>; the HTTP search body has no <code>include_paths</code> field and rejects it as unknown.</p>
+<p>A <code>trace.*</code> path must declare a <code>rollup</code>:</p>
 <pre><code class="language-json">{
   "paths": {
     "trace.max_score": {
@@ -300,7 +324,7 @@
     }
   }
 }</code></pre>
-<p><code>rollup</code> supports <code>root</code>, <code>max</code>, <code>min</code>, <code>sum</code>, and <code>count</code> over a span path. The result is available as <code>trace.max_score</code> in filters and <code>include_paths</code>.</p>
+<p><code>rollup</code> supports <code>root</code>, <code>max</code>, <code>min</code>, <code>sum</code>, and <code>count</code> over a span path. The result is available as <code>trace.max_score</code> in filters and in the legacy library's <code>include_paths</code> projections.</p>
 <p>Set <code>"materialize": true</code> on an <code>attributes.*</code> path to write it as a Parquet column during compaction. The path must have an ordered scalar type and no <code>[]</code>. A materialized path can be used in span aggregation <code>group_by</code> and metrics.</p>
 <p>Set <code>"full_text_search": true</code> on an <code>attributes.*</code> path to include it in the segment text index. A namespace with a path schema indexes only the paths that set this flag. A namespace without a schema indexes every attribute.</p>
 <p>Response: the updated <code>NamespaceSchema</code>.</p>
@@ -430,7 +454,7 @@
 <p>Scopes: <code>span</code>, <code>root</code>, <code>any</code>, <code>all</code>, <code>trace</code>. The default is <code>any</code>.</p>
 <p>Operators:</p>
 <table><thead><tr><th>Operator</th><th>Value</th><th>Meaning</th></tr></thead><tbody><tr><td><code>eq</code>, <code>ne</code></td><td>scalar</td><td>Equality or inequality</td></tr><tr><td><code>gt</code>, <code>ge</code>, <code>lt</code>, <code>le</code></td><td>scalar</td><td>Ordered comparison</td></tr><tr><td><code>in</code></td><td>array of scalars</td><td>Any listed value</td></tr><tr><td><code>exists</code></td><td>none</td><td>Path is present</td></tr><tr><td><code>contains_any</code></td><td>array of scalars</td><td>Any element matches</td></tr><tr><td><code>contains_all</code></td><td>array of scalars</td><td>Every element matches</td></tr><tr><td><code>text</code></td><td>string</td><td>Case-insensitive token match</td></tr></tbody></table>
-<p>Span-scoped paths start with <code>attributes</code>, <code>input</code>, or <code>output</code>. Trace-scoped paths start with <code>trace</code>.</p>
+<p>For HTTP trace search, span-scoped paths must start with <code>attributes</code>; payload paths are rejected with 400. Trace-scoped paths start with <code>trace</code>. Declarations and the legacy library search also permit <code>input</code> and <code>output</code> span paths.</p>
 <p>The trace view exposes:</p>
 <table><thead><tr><th>Path</th><th>Type</th></tr></thead><tbody><tr><td><code>trace.trace_id</code></td><td>string</td></tr><tr><td><code>trace.span_count</code></td><td>i64</td></tr><tr><td><code>trace.status</code></td><td>string</td></tr><tr><td><code>trace.error</code></td><td>string or null</td></tr><tr><td><code>trace.error_count</code></td><td>i64</td></tr><tr><td><code>trace.has_error</code></td><td>bool</td></tr><tr><td><code>trace.models</code></td><td>string array</td></tr><tr><td><code>trace.span_types</code></td><td>string array</td></tr><tr><td><code>trace.tool_calls</code></td><td>i64</td></tr><tr><td><code>trace.total_cost</code></td><td>f64</td></tr><tr><td><code>trace.total_tokens</code></td><td>i64</td></tr><tr><td><code>trace.duration_ms</code></td><td>i64</td></tr><tr><td><code>trace.max_latency_ms</code></td><td>i64</td></tr><tr><td><code>trace.max_score</code></td><td>f64 or null</td></tr><tr><td><code>trace.min_score</code></td><td>f64 or null</td></tr><tr><td><code>trace.attributes.*</code></td><td>Root span attributes</td></tr></tbody></table>
 <p>A declared <code>trace.*</code> rollup adds its own field.</p>

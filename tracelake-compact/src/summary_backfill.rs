@@ -223,7 +223,7 @@ impl Compactor {
                 // The segment was compacted away meanwhile. The file this
                 // step wrote is under a name of its own, which nothing lists.
                 self.store
-                    .delete(&Path::from(hold.write_path(&file.path)))
+                    .delete(&Path::from(hold.written_path(&file.path)))
                     .await?;
             }
         }
@@ -247,6 +247,8 @@ impl Compactor {
             entry.segment_id,
             SegmentFileKind::Summary.extension()
         );
+        let written = hold.write_path(&path);
+        let path = hold.published_path(&path);
         let bytes = table.encode()?;
         let file = SegmentFile {
             kind: SegmentFileKind::Summary,
@@ -254,9 +256,7 @@ impl Compactor {
             size_bytes: bytes.len() as u64,
             crc32: crc32fast::hash(&bytes),
         };
-        self.store
-            .put(&Path::from(hold.write_path(&path)), bytes.into())
-            .await?;
+        self.store.put(&Path::from(written), bytes.into()).await?;
         Ok(file)
     }
 

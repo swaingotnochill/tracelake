@@ -36,7 +36,7 @@ rows = client.aggregate_spans(
 
 ## Methods
 
-- `health()`, `liveness()`, `metrics()`
+- `health()`, `liveness()`, `metrics()`, `whoami()`
 - `ingest_spans(spans)`, `ingest_otlp(payload, content_type=...)`
 - `get_trace`, `delete_trace`, `get_span_payload`
 - `search`, `search_all`, `aggregate_spans`
@@ -45,11 +45,16 @@ rows = client.aggregate_spans(
 - `put_records`, `get_record`, `delete_record`, `query_records`, `aggregate_records`
 - `ingest_eval`, `retention`, `compact`, `list_namespaces`
 
-Every non-2xx response raises `TraceLakeError` with `.status` and `.body`.
+Every non-2xx response raises `TraceLakeError` with `.status`, `.body`, and
+`.headers`. Response headers are a string dictionary when the server supplied
+them, including `Retry-After`; transport failures set all three attributes to
+`None`.
 Path identifiers are URL-encoded, JSON bodies are sent with
 `content-type: application/json`, and a configured token is sent as
-`Authorization: Bearer <token>`. The client uses only the Python standard
-library.
+`Authorization: Bearer <token>`. Redirects are followed, but both
+`Authorization` and `Proxy-Authorization` are removed whenever the scheme,
+host, or effective port changes. Same-origin redirects retain credentials.
+The client uses only the Python standard library.
 
 ## Run tests
 

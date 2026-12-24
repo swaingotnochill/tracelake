@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createTraceLakeClient } from '../src/index.js';
+import { createTraceLakeClient, parseLosslessJson, stringifyLosslessJson } from '../src/index.js';
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -119,15 +119,71 @@ describe('TraceLake TypeScript client', () => {
     expect(evalResult.data?.written).toBe(2);
   });
 
-  it('uses a custom fetch for OTLP bytes', async () => {
-    const fetch = vi.fn<typeof globalThis.fetch>(async () => response({ partialSuccess: {} }));
-    const api = createTraceLakeClient({ fetch, apiToken: 'token' });
+  it('uses a custom fetch for OTLP bytes, merged headers, and a normalized URL', async () => {
+    const raw = response({ partialSuccess: {} });
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => raw);
+    const api = createTraceLakeClient({
+      baseUrl: 'https://traces.example.com///',
+      fetch,
+      apiToken: 'token',
+      headers: { 'x-configured': 'yes', 'x-precedence': 'configured' },
+    });
     const payload = new Uint8Array([1, 2, 3]);
-    await api.ingestOtlp(payload, 'application/x-protobuf');
+    const actual = await api.ingestOtlp(payload, 'application/x-protobuf', {
+      'content-encoding': 'gzip',
+      'x-precedence': 'per-call',
+    });
+    expect(actual).toBe(raw);
     const [url, init] = fetch.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe('http://127.0.0.1:8080/otlp/v1/traces');
+    expect(url).toBe('https://traces.example.com/otlp/v1/traces');
     expect(init.method).toBe('POST');
     expect((init.headers as Headers).get('authorization')).toBe('Bearer token');
     expect((init.headers as Headers).get('content-type')).toBe('application/x-protobuf');
+    expect((init.headers as Headers).get('content-encoding')).toBe('gzip');
+    expect((init.headers as Headers).get('x-configured')).toBe('yes');
+    expect((init.headers as Headers).get('x-precedence')).toBe('per-call');
+  });
+
+  it('preserves int64 response literals through the generated client', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      new Response(
+        '{"records":[{"timestamp":1767225600000000001}],"scanned_segments":9007199254740993,"pruned_segments":0}',
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    const api = createTraceLakeClient({ fetch });
+
+    const result = await api.queryRecords('acme', 'prod', 'events', {});
+    expect(result.data?.records[0]?.timestamp).toBe(1767225600000000001n);
+    expect(result.data?.scanned_segments).toBe(9007199254740993n);
+    expect(result.data?.pruned_segments).toBe(0);
+  });
+
+  it('serializes bigint request values as JSON integer literals', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () =>
+      response({ written: 1, table: 'inspect_ai_samples' }),
+    );
+    const api = createTraceLakeClient({ fetch });
+
+    await api.ingestEvals({
+      tenant_id: 'acme',
+      namespace: 'evals',
+      log: { timestamp: 1767225600000000001n },
+    });
+    const request = fetch.mock.calls[0]?.[0] as Request;
+    const body = await request.text();
+    expect(body).toContain('"timestamp":1767225600000000001');
+    expect(body).not.toContain('"timestamp":"1767225600000000001"');
+  });
+
+  it('exports lossless JSON helpers without changing safe values', () => {
+    expect(parseLosslessJson('{"large":9007199254740993,"safe":42,"float":1.5}')).toEqual({
+      large: 9007199254740993n,
+      safe: 42,
+      float: 1.5,
+    });
+    expect(stringifyLosslessJson({ large: 9007199254740993n, safe: 42 })).toBe(
+      '{"large":9007199254740993,"safe":42}',
+    );
   });
 });

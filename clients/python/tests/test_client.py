@@ -11,8 +11,8 @@ class Recorder:
         self.requests = []
         self.responses = []
 
-    def push(self, status, body, content_type="application/json"):
-        self.responses.append((status, body, content_type))
+    def push(self, status, body, content_type="application/json", headers=None):
+        self.responses.append((status, body, content_type, headers or {}))
 
 
 def make_server(recorder):
@@ -31,10 +31,10 @@ def make_server(recorder):
                     "body": raw,
                 }
             )
-            status, body, content_type = (
+            status, body, content_type, headers = (
                 recorder.responses.pop(0)
                 if recorder.responses
-                else (200, b"{}", "application/json")
+                else (200, b"{}", "application/json", {})
             )
             if isinstance(body, (dict, list)):
                 body = json.dumps(body).encode()
@@ -43,6 +43,8 @@ def make_server(recorder):
             self.send_response(status)
             self.send_header("content-type", content_type)
             self.send_header("content-length", str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -88,12 +90,63 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.last()["path"], "/v1/traces/tenant%20a/ns%2F1/t%2F1")
 
     def test_error_status_is_mapped(self):
-        self.recorder.push(400, {"error": "bad filter"})
+        self.recorder.push(
+            429, {"error": "slow down"}, headers={"Retry-After": "5"}
+        )
         with self.assertRaises(TraceLakeError) as caught:
             self.client.search("acme", "prod", status="error")
-        self.assertEqual(caught.exception.status, 400)
-        self.assertEqual(caught.exception.body, {"error": "bad filter"})
-        self.assertIn("bad filter", str(caught.exception))
+        self.assertEqual(caught.exception.status, 429)
+        self.assertEqual(caught.exception.body, {"error": "slow down"})
+        self.assertEqual(caught.exception.headers.get("Retry-After"), "5")
+        self.assertIn("slow down", str(caught.exception))
+
+    def test_whoami(self):
+        self.recorder.push(200, {"auth": "admin", "tenant_id": None, "can_write": True})
+        result = self.client.whoami()
+        self.assertEqual(self.last()["path"], "/v1/whoami")
+        self.assertEqual(result["auth"], "admin")
+
+    def test_same_origin_redirect_preserves_authorization(self):
+        self.recorder.push(307, b"", headers={"Location": "/v1/whoami"})
+        self.recorder.push(200, {"auth": "admin", "tenant_id": None, "can_write": True})
+        self.client.whoami()
+        self.assertEqual(self.last()["headers"]["authorization"], "Bearer secret")
+
+    def test_cross_origin_redirect_strips_authorization(self):
+        target = Recorder()
+        target.push(200, {"auth": "none", "tenant_id": None, "can_write": True})
+        server, thread = make_server(target)
+        host, port = server.server_address
+        self.recorder.push(
+            307, b"", headers={"Location": f"http://{host}:{port}/v1/whoami"}
+        )
+        try:
+            self.client.whoami()
+            self.assertNotIn("authorization", target.requests[-1]["headers"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_otlp_cross_origin_redirect_strips_authorization(self):
+        target = Recorder()
+        target.push(200, b"{}")
+        server, thread = make_server(target)
+        host, port = server.server_address
+        self.recorder.push(
+            303,
+            b"",
+            headers={"Location": f"http://{host}:{port}/otlp/v1/traces"},
+        )
+        try:
+            self.client.ingest_otlp(b"payload", content_type="application/x-protobuf")
+            request = target.requests[-1]
+            self.assertNotIn("authorization", request["headers"])
+            self.assertEqual(request["method"], "GET")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
 
     def test_search_and_pagination(self):
         self.recorder.push(

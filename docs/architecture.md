@@ -130,12 +130,14 @@ key is deleted only while it still equals the compacted record, so a newer
 record written during compaction stays hot for the next pass.
 
 Manifest publication carries a generation and an owner. A publisher must present
-the generation it read. S3 and the in-memory store use a conditional PUT, so a
-stale writer is rejected. A local filesystem has no conditional PUT, so each
-directory is published through a lease lock file, an advisory directory lock,
-and staged file names; see [durability.md](durability.md). SlateDB still allows
-one writer per hot store, so one writer per data directory or bucket prefix is
-the supported topology.
+the generation it read. S3, GCS, and the in-memory store use a conditional PUT,
+so a stale writer is rejected. Each object-store attempt also appends a unique
+token to every segment file's final path, preventing concurrent compactors from
+overwriting one another's files. A local filesystem has no conditional PUT, so
+each directory is published through a lease lock file, an advisory directory
+lock, and staged file names; see [durability.md](durability.md). SlateDB still
+allows one writer per hot store, so one writer per data directory or bucket
+prefix is the supported topology.
 
 ## Read paths
 
@@ -174,16 +176,13 @@ The result is a list of `TraceSummary` objects, not full traces. A caller that
 needs payloads calls the fetch endpoint per trace.
 
 A structural search reads segment summary tables and merges layered traces
-from their summary parts without trace packs. Custom path filters that the path
-index cannot answer and declared rollups may still decode attributes/spans from
-a pack. Filtered span aggregation uses segment columns across layers for
-indexed single-span `attributes.*` predicates, with a pack fallback for other
-predicate shapes. The
-time filter prunes at the segment level. Status and model filters are applied
-after the pack is decoded. A path index removes most of that cost when the query
-has a path filter, because it returns candidate trace ids. A text index narrows
-which spans survive the filter, but a query with only text still decodes the
-segment pack.
+from their summary parts without trace packs, including across hot and cold
+layers. Custom path filters an index cannot answer and declared rollups may
+still decode attributes or spans from a pack. Filtered span aggregation uses
+segment columns for indexed single-span `attributes.*` predicates across
+hot-only, single-segment, multi-segment, and hot+cold layouts, with an exact
+pack fallback for unsupported predicates and legacy segments. Text queries use
+the segment and hot indexes; only those fallback paths read pack values.
 
 ### Aggregate spans
 
@@ -191,18 +190,20 @@ segment pack.
 POST /v1/spans/aggregate
   → unfiltered: read the `.columns` Parquet files and the hot spans as one
     temporary Parquet batch
-  → filtered: collect matching traces through the path index, build a
-    temporary batch from their spans
+  → filtered and index-supported: use segment `.columns` and hot Parquet across
+    all hot/cold and single/multi-segment layouts
+  → filtered fallback: collect matching traces and build a temporary batch
   → register the batches in DataFusion
   → run grouped count, sum, avg, min, max, p50, p95, p99
   → exclude tombstones and deduplicate hot/compacted pairs by (trace_id, span_id)
 ```
 
 An unfiltered aggregation reads the fixed columns and does not decode span
-payloads. A filtered aggregation reads spans from the pack to decide trace
-membership, then builds a temporary batch of the same fixed columns. The
-columns include identifiers, time, latency, cost, tokens, status, model,
-provider, error, and any declared materialized attribute path.
+payloads. An indexed single-span `attributes.*` filter reads only candidate
+rows from the same columns and the hot batch. Other filters read stored values
+or spans to decide trace membership, then build a temporary batch of the fixed
+columns. Those columns include identifiers, time, latency, cost, tokens,
+status, model, provider, error, and any declared materialized attribute path.
 
 ### Query records
 
@@ -259,9 +260,9 @@ column or a typed path entry.
 - No multi-region replication.
 - No user accounts or attribute-based access control. Tenant tokens with read
   and write roles are optional.
-- No client SDKs beyond Python. A dependency-free Python client covers spans,
-  search, aggregates, tables, records, evals, and OTLP; other clients use the
-  JSON API or OTLP/HTTP.
+- No client SDKs beyond Python and TypeScript. The dependency-free Python
+  client and generated TypeScript SDK cover the JSON API; other clients use
+  that API or OTLP/HTTP.
 - No cross-process multi-writer coordination. One writer owns the hot store;
   read-only replicas can serve reads beside it.
 - No automatic tiering to cheaper storage. The tier is recorded on the segment;
@@ -273,7 +274,8 @@ column or a typed path entry.
 |---|---|
 | Compaction crashes after writing files, before manifest publish | Orphan files. No reader sees the segment. The next pass writes a new segment. |
 | Compaction crashes after manifest publish, before hot-key delete | Both copies exist. The next pass finishes the pending hot-key deletion; reads deduplicate. |
-| Two writers publish one namespace | The conditional PUT rejects the stale generation on S3 and in-memory stores. On a local filesystem, the last writer wins; do not run two writers. |
+| Two compactors publish one object-store namespace | The conditional manifest PUT rejects the stale generation. Attempt-specific file paths prevent either compactor from overwriting the other's segment objects; rejected attempts may leave unreferenced objects. |
+| Two writers publish one local namespace | The plain-PUT fallback has no generation fence; run only one writer per local data directory. |
 | Hot store is lost | Published segments remain readable. Spans that were only in the hot store are lost. |
 | Segment file is corrupted | The pack CRC, block CRC, or container CRC rejects it. The query returns an error; it does not return partial rows. |
 | Late span below a legacy watermark | It is compacted on the next span pass; the legacy watermark is ignored and cleared. |

@@ -74,14 +74,17 @@ that instance, and record the endpoint and operator steps.
   `input_preview`/`output_preview` fields (512 bytes with truncation flags);
   `docs/api.md` now documents the current search request/response shape and the
   full-payload endpoint.
-- **Structural search columns path.** Single-layer compacted traces are searched
-  through segment summary tables without reading trace packs; a regression test
-  deletes trace packs and still answers status and model filters. Layered traces
-  still hydrate from packs and are documented as such.
+- **Structural search columns path.** Segment and hot summary tables answer
+  structural searches without reading trace packs, including for traces split
+  across several segments or hot and compacted layers. The regression suite
+  deletes trace packs and still answers structural, text-index, and supported
+  path-index filters. Unsupported custom filters and declared rollups retain
+  the exact pack fallback.
 - **Filtered span aggregation fast path.** Indexed single-span `attributes.*`
-  predicates read segment `.columns` for cold single-segment traces and hot
-  Parquet for hot-only namespaces; hot-cold, multi-segment, and span-attribute
-  predicates keep the exact pack fallback.
+  predicates read segment `.columns` and hot Parquet across hot-only,
+  single-segment, multi-segment, and hot+cold layouts. Unsupported predicates
+  and legacy segments without the needed summary or path index keep the exact
+  pack fallback.
 - **Client SDKs and contract.** `openapi/tracelake.openapi.json` is the OpenAPI
   3.1 contract served at public `GET /openapi.json`. `clients/typescript` is
   generated from it with `@hey-api/openapi-ts` and wraps it with
@@ -119,9 +122,9 @@ and reporting rules in [benchmarks.md](benchmarks.md).
 |---|---|---|---|
 | P0 | Baseline on release head | Current recorded runs predate the recent commits and use memory stores | Record smoke, D1 subset, schema tour, and local-store smoke with commit and hardware |
 | P0 | Cold object-store reads | S3/MinIO and live GCS runs have no measured latency or operation counts | Run the harness against MinIO and record cold fetch/search latency and GET counts |
-| P1 | Structural search over compacted traces | Reads whole packs and applies status/model filters after decode | Reduce pack bytes read per filtered search and record before/after on disclosed corpus |
-| P1 | Text search | Index is unpacked and opened per segment per query on cold paths | Cache or reuse segment indexes and record search latency and memory cost |
-| P1 | Filtered span aggregation | Single span-scoped indexed path predicates read candidate trace rows from segment `.columns`; hot/multi-segment and other scopes hydrate from packs (done in `30ec3a6`, see [benchmarks.md](benchmarks.md)) | Keep oracle correct; measured modest win on small synthetic corpus, limiter is DataFusion setup |
+| P1 | Structural search over compacted traces | Unsupported custom path filters and declared rollups still decode stored values or spans | Reduce fallback pack bytes and record before/after on a disclosed corpus |
+| P1 | Text search | Opened segment indexes are process-cached on the HTTP path; cache hit rate and memory cost are not measured | Measure search latency and cache memory; keep the legacy per-query unpack path distinct in reports |
+| P1 | Filtered span aggregation | Indexed single-span predicates use `.columns` across hot-only, cold, multi-segment, and hot+cold layouts; other filters use packs | Keep the oracle correct and measure the column fast path and fallback separately |
 | P2 | Hot path filters | Scans hot spans directly with no hot path index | Measure at realistic hot sizes; add an index only if the measured cost blocks the target |
 | P2 | Record queries | JSON decode and allocation dominate wide row scans | Improve projection/typed decode and record before/after without changing query semantics |
 | P2 | Compaction throughput and lag | Single-threaded passes and fixed interval; sustained lag is not measured | Measure sustained ingest plus compaction lag and document the operating envelope |
@@ -174,14 +177,14 @@ and reporting rules in [benchmarks.md](benchmarks.md).
 
 ### 2026-12-20
 
-- Filtered span aggregation landed in `30ec3a6`: indexed single-span path
-  filters aggregate from segment `.columns` with candidate trace filtering,
-  skipping trace-pack payload decode; hot/multi-segment traces and non-indexed
-  predicates keep the exact hydration fallback. Smoke median 6.84 ms to
-  5.97 ms, D1 6.53 ms to 6.36 ms on three alternating runs (oracle passed;
-  see [benchmarks.md](benchmarks.md)). Added column-path tests for payload-free
-  reads, unrelated segments, pruned segments, dedupe, deletion, and scope/text
-  fallbacks, plus exact span/cost oracle checks in the benchmark harness.
+- The 2026-12-20 filtered-aggregation fast path landed in `30ec3a6` for indexed
+  single-span path filters over cold single-segment traces, with the exact
+  hydration fallback retained elsewhere. Subsequent entries record hot-only and
+  layered coverage. The original smoke median was 6.84 ms to 5.97 ms and D1 was
+  6.53 ms to 6.36 ms on three alternating runs (oracle passed; see
+  [benchmarks.md](benchmarks.md)). Tests cover payload-free reads, unrelated
+  and pruned segments, dedupe, deletion, fallback behavior, and exact span/cost
+  benchmark oracles.
 
 ### 2026-12-19
 
@@ -200,10 +203,11 @@ and reporting rules in [benchmarks.md](benchmarks.md).
   compaction counters and duration sums, integrated with server routing and
   background/manual compaction, with endpoint, counter, failure, and
   cardinality tests.
-- Span late-key docs corrected to match the current compactor: every hot span
-  is compacted and a legacy manifest watermark is ignored and cleared; record
-  compaction remains watermark-based. The existing regression test
-  `a_span_that_sorts_below_the_old_watermark_is_compacted` passes.
+- Span late-key docs match the current compactor: every hot span is compacted
+  and a legacy manifest watermark is ignored and cleared. Record compaction
+  received the same behavior on 2026-12-23; both span and record paths now
+  compact every hot key and clear legacy watermarks. The existing regression
+  test `a_span_that_sorts_below_the_old_watermark_is_compacted` passes.
 - Production-readiness verification on `verify/production-readiness` (base
   `18bb21a`), recorded in `docs/verification-run-2026-12-19.md`:
   `cargo fmt --check`, clippy, 941 workspace tests (5 ignored), `cargo audit`

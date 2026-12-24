@@ -236,9 +236,10 @@ metrics at `/metrics`, an OpenAPI 3.1 contract at `openapi/tracelake.openapi.jso
 (served at `/openapi.json`), a generated TypeScript SDK in `clients/typescript`,
 a dependency-free Python client in `clients/python`, and the web viewer.
 
-Known gaps: GCS is configuration-tested only; some filtered span aggregation and
-layered-trace search paths read whole packs; no multi-region replication,
-vector search, or SDKs beyond Python. The full list and release criteria are in
+Known gaps: GCS is configuration-tested only; some custom-filter and filtered
+span-aggregation paths read stored values or packs as a fallback; no
+multi-region replication, vector search, or SDKs beyond Python and TypeScript.
+The full list and release criteria are in
 [docs/release.md](docs/release.md).
 
 Chaos tests:

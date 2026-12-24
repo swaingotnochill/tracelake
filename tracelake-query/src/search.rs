@@ -14,8 +14,8 @@ use tracelake_compact::{
     search_text_index, validate_text_query,
 };
 use tracelake_core::{
-    BloomFilter, NamespaceSchema, SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus,
-    SpanType, Trace, TracePack, TracePackError, decode_trace_pack, namespace_prefix,
+    NamespaceSchema, SegmentEntry, SegmentFileKind, SegmentStats, Span, SpanStatus, SpanType,
+    Trace, TracePack, TracePackError, decode_trace_pack, namespace_prefix,
 };
 
 use crate::path_filter::PathFilter;
@@ -216,12 +216,12 @@ impl TraceLakeReader {
     ///
     /// Segments whose stats cannot overlap the time filter are skipped when
     /// looking for matches. A remaining pack is read once: only the traces a
-    /// text query hit, and only the fields a summary needs unless a path
-    /// filter or projection asks for more. The traces that end up listed are
-    /// then looked up in the skipped segments, so that each summary's span
-    /// count and status cover the whole trace. Its spans are merged with the
-    /// hot store — on a span_id conflict the hot span wins and newer segments
-    /// override older ones, mirroring [`TraceLakeReader::get_trace`]. Results
+    /// text query hit, and only summary fields unless a path filter, a
+    /// projection, or live-text verification asks for payloads. Candidate
+    /// traces are then looked up in the skipped segments and re-evaluated, so
+    /// filters and projections see the complete live trace. Its span count and
+    /// status cover the whole trace. Its spans are merged with the hot store —
+    /// on a span_id conflict the hot span wins and newer segments override older ones, mirroring [`TraceLakeReader::get_trace`]. Results
     /// are ordered by latest matching span time, most recent first, and
     /// truncated to [`TraceSearch::limit`].
     pub async fn search_traces(
@@ -425,12 +425,14 @@ impl TraceLakeReader {
             keep(HOT_LAYER, span);
         }
 
-        let mut summaries: Vec<TraceSummary> = by_trace
-            .iter()
-            .filter_map(|(trace_id, spans)| {
-                summarize_trace(trace_id, spans, search, path_schema.as_ref())
-            })
-            .collect();
+        let candidate_ids: Vec<String> = by_trace.keys().cloned().collect();
+        let needs_payloads = search.filter.is_some()
+            || !search.include_paths.is_empty()
+            || search.text_query.is_some();
+        self.complete_candidate_traces(&partly_read, &mut by_trace, &candidate_ids, needs_payloads)
+            .await?;
+        let mut summaries =
+            summarize_candidates(&by_trace, &candidate_ids, search, path_schema.as_ref())?;
 
         summaries.sort_by(|a, b| {
             b.last_match_time
@@ -438,37 +440,34 @@ impl TraceLakeReader {
                 .then_with(|| a.trace_id.cmp(&b.trace_id))
         });
         summaries.truncate(search.limit);
-        self.complete_listed_traces(&partly_read, &mut by_trace, &mut summaries)
-            .await?;
 
         Ok(summaries)
     }
 
-    /// Gives every listed trace the span count and status of the whole trace.
+    /// Hydrates candidate traces before filters and projections are evaluated,
+    /// so decisions only depend on the complete, newest-copy live trace.
     ///
     /// The filters decide which traces are listed and which of their spans
     /// matched, and a segment the filters rule out is not read for that. But
     /// a listed trace can have spans in such a segment, pruned by time or
     /// narrowed by a path index, and its count and status must not depend on
-    /// where its spans are stored. So the listed traces, at most
-    /// [`TraceSearch::limit`] of them, are looked up in every segment that
-    /// was not read in full: the bloom filter rules most of them out, and the
-    /// pack is read only for the rest. Nothing is read when every segment
-    /// was read in full.
-    async fn complete_listed_traces(
+    /// where its spans are stored. So candidates are looked up in every segment
+    /// that was not read in full before filtering and projection. The bloom
+    /// filter rules most of them out, and the pack is read only for the rest.
+    async fn complete_candidate_traces(
         &self,
         partly_read: &[PartlyReadSegment<'_>],
         kept: &mut TraceSpans,
-        summaries: &mut [TraceSummary],
+        candidates: &[String],
+        needs_payloads: bool,
     ) -> Result<(), QueryError> {
-        if partly_read.is_empty() || summaries.is_empty() {
+        if partly_read.is_empty() || candidates.is_empty() {
             return Ok(());
         }
 
         for (layer, entry, read) in partly_read {
-            let unseen: Vec<String> = summaries
+            let unseen: Vec<String> = candidates
                 .iter()
-                .map(|summary| &summary.trace_id)
                 .filter(|trace_id| !read.contains(*trace_id))
                 .cloned()
                 .collect();
@@ -479,17 +478,11 @@ impl TraceLakeReader {
 
             let bytes = self.fetch_segment_pack(entry).await?;
             let pack = decode_trace_pack(&bytes)?;
-            for span in decode_pack_traces(pack, &candidates, false)? {
+            for span in decode_pack_traces(pack, &candidates, needs_payloads)? {
                 insert_span(kept, *layer, span);
             }
         }
 
-        for summary in summaries {
-            if let Some(spans) = kept.get(&summary.trace_id) {
-                summary.span_count = spans.len() as u64;
-                summary.status = worst_status(spans.values().map(|(_, span)| span));
-            }
-        }
         Ok(())
     }
 
@@ -508,13 +501,7 @@ impl TraceLakeReader {
             return Ok(trace_ids);
         };
 
-        let bytes = self
-            .store
-            .get(&Path::from(bloom_file.path.as_str()))
-            .await?
-            .bytes()
-            .await?;
-        let bloom = BloomFilter::decode(&bytes)?;
+        let bloom = self.bloom_for_file(&bloom_file.path).await?;
 
         Ok(trace_ids
             .into_iter()
@@ -645,7 +632,9 @@ impl TraceLakeReader {
             Some(hits) => hits.iter().cloned().collect(),
             None => pack.trace_ids()?,
         };
-        let needs_payloads = search.filter.is_some() || !search.include_paths.is_empty();
+        let needs_payloads = search.filter.is_some()
+            || !search.include_paths.is_empty()
+            || search.text_query.is_some();
 
         Ok(decode_pack_traces(pack, &trace_ids, needs_payloads)?)
     }
@@ -739,9 +728,12 @@ impl TraceLakeReader {
             let mut needs_rebuild = false;
 
             for span in hot_spans {
-                seen.insert(span.span_id.clone());
+                seen.insert((span.trace_id.clone(), span.span_id.clone()));
                 let fingerprint = text_fingerprint(span);
-                match state.fingerprints.get(&span.span_id) {
+                match state
+                    .fingerprints
+                    .get(&(span.trace_id.clone(), span.span_id.clone()))
+                {
                     Some(existing) if *existing == fingerprint => {}
                     Some(_) => {
                         needs_rebuild = true;
@@ -770,7 +762,9 @@ impl TraceLakeReader {
                     state.deltas.push(delta);
                     state.delta_spans += spans.len();
                     for (span, fingerprint) in new_spans {
-                        state.fingerprints.insert(span.span_id, fingerprint);
+                        state
+                            .fingerprints
+                            .insert((span.trace_id.clone(), span.span_id.clone()), fingerprint);
                     }
                     state.version = version;
                     self.hot_text.record_build();
@@ -864,7 +858,12 @@ fn full_hot_state(hot_spans: &[Span], version: u64) -> Result<HotTextState, Quer
     let base = Arc::new(build_cached_text_index(&traces)?);
     let fingerprints = hot_spans
         .iter()
-        .map(|span| (span.span_id.clone(), text_fingerprint(span)))
+        .map(|span| {
+            (
+                (span.trace_id.clone(), span.span_id.clone()),
+                text_fingerprint(span),
+            )
+        })
         .collect();
 
     Ok(HotTextState {
@@ -950,6 +949,48 @@ fn span_matches(span: &Span, search: &TraceSearch) -> bool {
     }
 
     true
+}
+
+/// Summarizes hydrated candidates, dropping stale text hits whose live span
+/// copies no longer answer the query. One index over every candidate's live
+/// spans answers the whole text recheck, so the cost is a single build per
+/// query rather than one per candidate.
+fn summarize_candidates(
+    by_trace: &TraceSpans,
+    candidates: &[String],
+    search: &TraceSearch,
+    schema: Option<&NamespaceSchema>,
+) -> Result<Vec<TraceSummary>, QueryError> {
+    let text_matches: Option<HashSet<String>> = match &search.text_query {
+        Some(text_query) => {
+            let live: Vec<Span> = candidates
+                .iter()
+                .filter_map(|trace_id| by_trace.get(trace_id))
+                .flat_map(|spans| spans.values().map(|(_, span)| span.clone()))
+                .collect();
+            let index = build_cached_text_index(&traces_of(&live))?;
+            let limit = candidates.len().max(1);
+            let matches = search_index(index.index(), text_query, limit)?;
+            Some(matches.into_iter().collect())
+        }
+        None => None,
+    };
+    let mut summaries = Vec::new();
+    for trace_id in candidates {
+        let Some(spans) = by_trace.get(trace_id) else {
+            continue;
+        };
+        if let Some(matches) = &text_matches
+            && !matches.contains(trace_id)
+        {
+            continue;
+        }
+        let Some(summary) = summarize_trace(trace_id, spans, search, schema) else {
+            continue;
+        };
+        summaries.push(summary);
+    }
+    Ok(summaries)
 }
 
 /// Builds one trace's summary from its deduplicated spans, or `None` when no
@@ -1642,6 +1683,170 @@ mod tests {
 
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0].trace_id, "trace-hot");
+    }
+
+    #[tokio::test]
+    async fn hot_text_tracks_equal_span_ids_in_different_traces() {
+        let mut first = make_span("trace-first", "shared", 1);
+        first.input = Some(json!({ "prompt": "first-word" }));
+        let reader = reader_with_hot(std::slice::from_ref(&first)).await;
+        let query = TraceSearch {
+            text_query: Some("first-word".to_string()),
+            ..TraceSearch::default()
+        };
+        assert_eq!(
+            reader
+                .search_traces("tenantid-1", "default", &query)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mut second = make_span("trace-second", "shared", 2);
+        second.input = Some(json!({ "prompt": "second-word" }));
+        reader.db.put_span(&second).await.unwrap();
+        let found = reader
+            .search_traces(
+                "tenantid-1",
+                "default",
+                &TraceSearch {
+                    text_query: Some("second-word".to_string()),
+                    ..TraceSearch::default()
+                },
+            )
+            .await
+            .expect("a same-named span in another trace needs a hot delta");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].trace_id, "trace-second");
+    }
+
+    #[tokio::test]
+    async fn text_hits_are_rechecked_after_newest_copies_are_merged() {
+        let mut cold = make_span("trace-stale", "shared", 1);
+        cold.input = Some(json!({ "prompt": "stale-word" }));
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        compact_spans(&store, std::slice::from_ref(&cold)).await;
+
+        let mut live = cold.clone();
+        live.input = Some(json!({ "prompt": "replacement" }));
+        let db = TraceLakeDb::open_in_memory("/search-stale-text")
+            .await
+            .unwrap();
+        db.put_span(&live).await.unwrap();
+        let reader = TraceLakeReader::new(db, store, BASE_PATH);
+        let found = reader
+            .search_traces(
+                "tenantid-1",
+                "default",
+                &TraceSearch {
+                    text_query: Some("stale-word".to_string()),
+                    ..TraceSearch::default()
+                },
+            )
+            .await
+            .expect("stale text candidates are safe to evaluate exactly");
+        assert!(found.is_empty());
+    }
+
+    #[tokio::test]
+    async fn filters_and_projection_use_the_hydrated_trace() {
+        let mut early = make_span("trace-split", "early", 1);
+        early.attributes = json!({ "user_id": "u2" });
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        compact_spans(&store, std::slice::from_ref(&early)).await;
+        let mut late = make_span("trace-split", "late", 2);
+        late.attributes = json!({ "user_id": "u1" });
+        compact_spans(&store, std::slice::from_ref(&late)).await;
+        let reader = TraceLakeReader::new(
+            TraceLakeDb::open_in_memory("/search-hydrated-filter")
+                .await
+                .unwrap(),
+            store,
+            BASE_PATH,
+        );
+
+        let all_u1 = path_filter(
+            FilterScope::All,
+            "attributes.user_id",
+            PathOperator::Eq,
+            json!("u1"),
+        );
+        assert!(
+            reader
+                .search_traces("tenantid-1", "default", &all_u1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let found = reader
+            .search_traces(
+                "tenantid-1",
+                "default",
+                &TraceSearch {
+                    filter: Some(
+                        path_filter(
+                            FilterScope::Any,
+                            "attributes.user_id",
+                            PathOperator::Eq,
+                            json!("u1"),
+                        )
+                        .filter
+                        .unwrap(),
+                    ),
+                    include_paths: vec!["attributes.user_id".to_string()],
+                    ..TraceSearch::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].span_count, 2);
+        assert_eq!(
+            found[0].paths.get("attributes.user_id"),
+            Some(&vec![json!("u2"), json!("u1")])
+        );
+    }
+
+    #[tokio::test]
+    async fn composite_and_candidates_can_match_different_spans() {
+        let spans = path_trace_spans();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        compact_spans(&store, &spans).await;
+        let reader = TraceLakeReader::new(
+            TraceLakeDb::open_in_memory("/search-cross-span-and")
+                .await
+                .unwrap(),
+            store,
+            BASE_PATH,
+        );
+        let filter = PathFilter::And(vec![
+            PathFilter::Predicate(PathPredicate {
+                scope: FilterScope::Any,
+                path: "attributes.user_id".to_string(),
+                op: PathOperator::Eq,
+                value: Some(json!("u1")),
+            }),
+            PathFilter::Predicate(PathPredicate {
+                scope: FilterScope::Any,
+                path: "attributes.tool".to_string(),
+                op: PathOperator::Eq,
+                value: Some(json!("search")),
+            }),
+        ]);
+        let found = reader
+            .search_traces(
+                "tenantid-1",
+                "default",
+                &TraceSearch {
+                    filter: Some(filter),
+                    ..TraceSearch::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].trace_id, "trace-one");
     }
 
     #[tokio::test]

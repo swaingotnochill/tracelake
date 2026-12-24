@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verification run 2026-12-19 - TraceLake</title>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+<div class="layout">
+<aside class="sidebar">
+<a class="brand" href="index.html">TraceLake</a>
+<p class="nav-section">Guides</p><ul>
+<li><a href="overview.html">Project overview</a></li>
+<li><a href="development.html">Development guide</a></li>
+<li><a href="evals.html">inspect-ai evals</a></li>
+<li><a href="evaris-evals.html">Evaris evals</a></li>
+<li><a href="schema-tour.html">Schema tour</a></li>
+<li><a href="tracelake-gen.html">Synthetic traces</a></li>
+</ul>
+<p class="nav-section">Reference</p><ul>
+<li><a href="api.html">HTTP API</a></li>
+<li><a href="otlp.html">OTLP ingest</a></li>
+<li><a href="schemas.html">Schemas</a></li>
+<li><a href="storage.html">Storage layer</a></li>
+</ul>
+<p class="nav-section">Architecture</p><ul>
+<li><a href="durability.html">Durability</a></li>
+<li><a href="architecture.html">Architecture</a></li>
+<li><a href="internals.html">Internals</a></li>
+</ul>
+<p class="nav-section">Operations</p><ul>
+<li><a href="benchmarks.html">Benchmarks</a></li>
+<li><a href="chaos.html">Chaos tests</a></li>
+<li><a href="deploy.html">Deploy</a></li>
+<li><a href="goal.html">Goal</a></li>
+<li><a href="release.html">Release</a></li>
+<li><a href="verification.html">Verification</a></li>
+<li><a class="active" href="verification-run-2026-12-19.html">Verification run 2026-12-19</a></li>
+</ul>
+<p class="nav-section">Research</p><ul>
+<li><a href="research.html">Research notes</a></li>
+<li><a href="gap-analysis.html">Gap analysis</a></li>
+<li><a href="adr.html">Custom schemas decision</a></li>
+<li><a href="grounding.html">Custom schemas grounding</a></li>
+<li><a href="adr-path-schema.html">Path schema decision</a></li>
+<li><a href="fv-brief.html">Formal verification brief</a></li>
+<li><a href="rocq.html">Rocq of Rust assessment</a></li>
+<li><a href="fv-report.html">FV implementation report</a></li>
+</ul>
+</aside>
+<main>
+<article>
+<h1 id="verification-run-2026-12-19">Verification run: 2026-12-19</h1>
+<p>Production-readiness verification of TraceLake on branch <code>verify/production-readiness</code>, based on commit <code>18bb21a7623cf9906beb9a7ef94e0a0ddaa7c21d</code>. The session started on 2026-12-19 IST and finished after midnight IST on 2026-12-20.</p>
+<h2 id="environment">Environment</h2>
+<ul><li>Apple M3 (arm64), 8 GB RAM, macOS 15.4.1 (24E263)</li><li>rustc 1.99.1 / cargo 1.99.1</li><li>Kani 0.68.0, CBMC 6.11.0</li><li>cargo-audit 0.22.2</li><li>Python 3.13.12</li><li>Docker 27.4.0 (Docker Desktop)</li><li>Bounded jobs: <code>-j 2</code> for cargo builds/tests, <code>CARGO_BUILD_JOBS=1</code> for Kani. The host was shared with other workstreams during the first part of the run, so wall times are inflated; timings below are the observed values.</li></ul>
+<h2 id="summary">Summary</h2>
+<table><thead><tr><th>Check</th><th>Result</th></tr></thead><tbody><tr><td><code>cargo fmt --check</code></td><td>PASS (exit 0)</td></tr><tr><td><code>cargo clippy --workspace --all-targets -- -D warnings</code></td><td>PASS (exit 0)</td></tr><tr><td><code>cargo test --workspace</code></td><td>PASS after fixes: 941 passed, 0 failed, 5 ignored (40 test binaries + 7 doc-test blocks)</td></tr><tr><td><code>cargo audit</code></td><td>PASS after lockfile update: 0 vulnerabilities, 25 allowed warnings; 5 exceptions in <code>.cargo/audit.toml</code> still apply</td></tr><tr><td><code>cargo kani</code> (bounded harness selection)</td><td>PASS: 7/7 core harnesses + 4/4 query prune harnesses verified; full suite not run</td></tr><tr><td><code>schema-tour</code></td><td>PASS: exit 0, all span/record query oracles verified</td></tr><tr><td>Benchmark <code>smoke</code></td><td>PASS: all corpus-derived oracles matched, scorecard saved</td></tr><tr><td>Benchmark <code>scaled D1 subset</code></td><td>PASS: all corpus-derived oracles matched, scorecard saved</td></tr><tr><td><code>python3 site/build.py</code></td><td>PASS: exit 0, 28 HTML pages, 0 broken local links</td></tr><tr><td>Chaos <code>selftest</code></td><td>PASS: 8/8 runs</td></tr><tr><td>Chaos <code>failpoints</code> subset</td><td>PASS: 4/4 runs (<code>--failpoint-runs 1 --seed 42</code>)</td></tr><tr><td>Chaos <code>random</code> subset</td><td>PASS: 3/3 runs (<code>--runs 3 --seed 42</code>)</td></tr><tr><td>Container build and smoke</td><td>PASS: <code>tracelake:verify</code> built; <code>/health</code> and <code>/health/live</code> 200, ingest <code>written: 1</code>, fetch returned the span, <code>docker stop -t 30</code> exited 0, container/volume removed</td></tr></tbody></table>
+<h2 id="failures-found-and-fixes">Failures found and fixes</h2>
+<ol><li><strong><code>cargo audit</code> failed with 4 vulnerabilities.</strong></li><li>Before: exit 1 for <code>serde_json</code> 1.0.154 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) and <code>url</code> 2.5.8 (RUSTSEC-2026-0592).</li><li>Fix: <code>cargo update -p serde_json -p url</code>. Cargo.lock moved <code>serde_json</code> 1.0.154 → 1.0.157, <code>url</code> 2.5.8 → 2.5.9, and transitive <code>form_urlencoded</code> 1.2.2 → 1.2.3.</li><li>After: <code>cargo audit</code> exits 0; 25 warnings remain (unmaintained/unsound/ yanked transitive crates) and the five <code>.cargo/audit.toml</code> ignores (<code>zstd</code> 0.13.3, <code>zstd-safe</code> 7.3.0, <code>quick-xml</code> 0.38.4) still match the dependency graph (<code>cargo tree</code> confirmed).</li></ol>
+<ol><li><strong>Chaos server tests failed against the built-in server with <code>{"error":"limit must be at most 1000"}</code>.</strong></li><li>Cause: <code>tracelake-chaos/src/client.rs</code> sent <code>limit: 100_000</code> for <code>POST /v1/spans/aggregate</code>, while the server enforces <code>MAX_RESULT_LIMIT = 1_000</code>. The failing tests were <code>a_random_run_passes_against_the_built_in_server</code>, <code>a_crash_point_run_dies_at_its_point_and_passes</code>, and <code>the_self_test_notices_every_kind_of_damage</code>.</li><li>Fix: tie <code>AGGREGATE_LIMIT</code> to <code>tracelake_server::MAX_RESULT_LIMIT</code> (1,000) instead of the hardcoded 100,000; no plan creates more groups than that. Existing chaos server integration tests cover the regression.</li></ol>
+<ol><li><strong>Chaos server integration tests timed out when run concurrently under host load.</strong></li><li>With nine tests running together, compaction requests exceeded the 120 s harness timeout and the compactor-lease check missed its takeover window. Running the same binary with <code>--test-threads=1</code> passed 9/9 in 35.94 s.</li><li>Fix: a <code>tokio::sync::Mutex</code> static in <code>tracelake-chaos/tests/server.rs</code> serializes the nine heavy server/compactor/self-test integration tests so the default <code>cargo test --workspace</code> is reliable. After the fix the final plain <code>cargo test --workspace -j 2</code> passed all 9 in 38.52 s.</li></ol>
+<h2 id="release-checklist-details">Release checklist details</h2>
+<h3 id="format-lint-and-tests">Format, lint, and tests</h3>
+<pre><code class="language-bash">cargo fmt --check
+# exit 0
+
+cargo clippy --workspace --all-targets -j 2 -- -D warnings
+# exit 0 (first full check 19m 41s; re-check after edits 6.45s)</code></pre>
+<p>Initial <code>cargo test --workspace -j 2</code> failed on the three chaos server tests described above. After both fixes:</p>
+<pre><code class="language-bash">cargo test --workspace -j 2
+# exit 0</code></pre>
+<p>Observed: <strong>941 passed; 0 failed; 5 ignored</strong> across 40 test binaries and 7 doc-test blocks (47 <code>test result: ok</code> blocks). The 5 ignored tests are explicit manual/benchmark tests (100K-span ingest, mirror memory, and three release benchmarks). Selected suite results include:</p>
+<ul><li><code>tracelake-chaos</code> lib: 127 passed</li><li><code>tracelake-chaos</code> server integration: 9 passed</li><li><code>tracelake-compact</code> lib: 139 passed; property tests passed</li><li><code>tracelake-core</code> lib: 118 passed; all property test files passed</li><li><code>tracelake-ingest</code> lib: 64 passed, 2 ignored</li><li><code>tracelake-query</code> lib: 113 passed, 3 ignored; integration/property tests passed</li><li><code>tracelake-server</code> lib: 148 passed; all 5 integration test files passed</li></ul>
+<h3 id="audit">Audit</h3>
+<pre><code class="language-bash">cargo audit
+# initially exit 1: 4 vulnerabilities, 25 warnings
+
+cargo update -p serde_json -p url
+cargo audit
+# exit 0, 25 allowed warnings, 5 ignored advisories</code></pre>
+<h3 id="kani-bounded">Kani (bounded)</h3>
+<p>The full <code>cargo kani -p tracelake-core -p tracelake-query</code> was not run. The documented heavy harnesses (<code>record_pack</code>/<code>trace_pack</code> corruption proofs, timestamp codec, merge L3/L4) are known to exceed practical local Apple Silicon time and run in the x86_64 CI job. Selected harnesses were run with <code>CARGO_BUILD_JOBS=1</code>:</p>
+<pre><code class="language-bash">CARGO_BUILD_JOBS=1 cargo kani -p tracelake-core \
+  --harness field_type_tags_round_trip \
+  --harness bit_positions_stay_inside_the_word_array \
+  --harness decode_is_total_on_arbitrary_bytes \
+  --harness merge_is_associative \
+  --harness merge_is_commutative \
+  --harness the_default_value_is_the_merge_identity \
+  --harness digit_fold_is_total_on_arbitrary_segments
+# exit 0: Complete - 7 successfully verified harnesses, 0 failures, 7 total
+
+CARGO_BUILD_JOBS=1 cargo kani -p tracelake-query \
+  --harness ge_prune_means_the_segment_max_is_below_the_bound \
+  --harness le_prune_means_the_segment_min_is_above_the_bound \
+  --harness eq_prune_means_the_value_is_outside_the_range \
+  --harness equality_inside_the_range_is_never_pruned
+# exit 0: Complete - 4 successfully verified harnesses, 0 failures, 4 total</code></pre>
+<p>Not run in this session: <code>restamped_corruptions_never_panic_in_decode_or_directory</code> (<code>record_pack</code>, <code>trace_pack</code>), <code>timestamp_codec_round_trips_every_non_negative_value</code>, <code>timestamp_segments_order_like_numbers</code>, <code>last_layer_wins_on_span_id_conflict</code>, <code>no_loss_and_no_spurious_spans</code>.</p>
+<h3 id="schema-tour">Schema tour</h3>
+<pre><code class="language-bash">CARGO_BUILD_JOBS=2 cargo build --release -p schema-tour -p tracelake-bench -j 2
+# exit 0 (10m 18s)
+
+target/release/schema-tour
+# exit 0</code></pre>
+<p>Observed: <code>verified 4 support queries, 3 coding queries, and 3 record queries</code>. Scorecard saved at <code>target/schema-tour-benchmark.json</code>. Scenario oracle counts all matched:</p>
+<table><thead><tr><th>Scenario</th><th>Phase</th><th>p50</th><th>p95</th><th>Oracle</th></tr></thead><tbody><tr><td>support-agent</td><td>span ingest</td><td>189.25 ms</td><td>189.25 ms</td><td>1800 spans</td></tr><tr><td>coding-agent</td><td>record ingest</td><td>202.12 ms</td><td>202.12 ms</td><td>520 records</td></tr><tr><td>all</td><td>compact</td><td>15528.57 ms</td><td>15528.57 ms</td><td>2 span segments, 2 record segments</td></tr><tr><td>support-agent</td><td>search status=error</td><td>2.80 ms</td><td>3.10 ms</td><td>24 traces</td></tr><tr><td>support-agent</td><td>path filter + rollup projection</td><td>0.44 ms</td><td>0.48 ms</td><td>15 traces</td></tr><tr><td>support-agent</td><td>attribute text filter</td><td>13.12 ms</td><td>17.45 ms</td><td>64 traces</td></tr><tr><td>support-agent</td><td>aggregate by region</td><td>3.60 ms</td><td>11.95 ms</td><td>3 regions</td></tr><tr><td>coding-agent</td><td>repo filter + sum rollup</td><td>1.39 ms</td><td>1.89 ms</td><td>50 traces</td></tr><tr><td>coding-agent</td><td>declared text path</td><td>5.65 ms</td><td>13.94 ms</td><td>75 traces</td></tr><tr><td>coding-agent</td><td>aggregate lines by repo</td><td>2.93 ms</td><td>8.71 ms</td><td>3 repositories</td></tr><tr><td>rag-documents</td><td>typed range query</td><td>0.47 ms</td><td>0.49 ms</td><td>40 records</td></tr><tr><td>code-reviews</td><td>typed boolean query</td><td>0.17 ms</td><td>0.20 ms</td><td>80 records</td></tr><tr><td>rag-documents</td><td>aggregate by source</td><td>2.40 ms</td><td>10.17 ms</td><td>3 sources</td></tr></tbody></table>
+<h3 id="benchmarks">Benchmarks</h3>
+<p>The release binaries built above were invoked directly with the documented harness flags (equivalent to <code>cargo run --release -p tracelake-bench -- ...</code>):</p>
+<pre><code class="language-bash">target/release/tracelake-bench --dataset smoke \
+  --scorecard target/scorecard-smoke.json
+# exit 0
+
+target/release/tracelake-bench --dataset d1 \
+  --traces 1000 --spans 10 --payload 1024 \
+  --scorecard target/scorecard-d1-subset.json
+# exit 0</code></pre>
+<p>Both scorecards record commit <code>18bb21a7623cf9906beb9a7ef94e0a0ddaa7c21d</code>, in-memory object store, 1024 B payload fields, 10 spans per trace.</p>
+<p>Smoke corpus: 200 traces x 10 spans = 2,000 spans, ~5 MB serialized.</p>
+<ul><li>Oracle: 23 failed traces, 4 <code>user-1</code> traces, 23 text matches, 1 aggregate group</li><li>ingest 97.09 ms (20,600 spans/s); compact 693.14 ms (2,885 spans/s, 1 segment)</li><li>fetch_cold_first 343.08 µs; fetch_hot 53 µs/trace; fetch_cold_warm 60 µs/trace</li><li>search_hot 7.31 ms (23 traces); search_cold 4.26 ms (23 traces)</li><li>search_concurrent p50 3.93 ms / p95 4.18 ms / p99 4.33 ms (20 iterations, concurrency 4)</li><li>path_search_hot 8.74 ms / path_search_cold 386.63 µs (4 traces)</li><li>text_search_cold 3.95 ms (23 traces); aggregate_spans 20.32 ms (1 group)</li></ul>
+<p>Scaled D1 subset: 1,000 traces x 10 spans = 10,000 spans, ~26 MB serialized.</p>
+<ul><li>Oracle: 112 failed traces, 20 <code>user-1</code> traces, 112 text matches, 1 aggregate group</li><li>ingest 184.96 ms (54,067 spans/s); compact 1.638 s (6,104 spans/s, 1 segment)</li><li>fetch_cold_first 182.25 µs; fetch_hot 73 µs/trace; fetch_cold_warm 46 µs/trace</li><li>search_hot 35.83 ms (100 of 112 traces); search_cold 8.82 ms (100 traces)</li><li>search_concurrent p50 19.52 ms / p95 22.79 ms / p99 23.09 ms (20 iterations, concurrency 4)</li><li>path_search_hot 41.74 ms / path_search_cold 1.83 ms (20 traces)</li><li>text_search_cold 7.85 ms (100 traces); aggregate_spans 7.48 ms (1 group)</li></ul>
+<h3 id="docs-site">Docs site</h3>
+<pre><code class="language-bash">python3 site/build.py
+# exit 0</code></pre>
+<p>Observed 28 HTML pages generated/checked, with 0 broken internal links in a local href scan of all <code>site/*.html</code> pages.</p>
+<h3 id="chaos">Chaos</h3>
+<p>Exact commands run (reports written under a session temporary directory with <code>--out</code> so they did not touch tracked files):</p>
+<pre><code class="language-bash">cargo run -p tracelake-chaos -- --only selftest --seed 42 --jobs 2 --out $OUT/selftest
+# PASS: 8 of 8 planned runs done, 0 failed; 10 kill -9, 6 restarts, 186 spans verified
+
+cargo run -p tracelake-chaos -- --only failpoints --failpoint-runs 1 --seed 42 --jobs 2 --out $OUT/failpoints
+# PASS: 4 of 4 planned runs done, 0 failed; 4 crash points hit, 4 restarts, 191 spans verified
+# crash points: after_segment_create, after_manifest_publish, before_hot_key_delete,
+# retention_rewrite_midway
+
+cargo run -p tracelake-chaos -- --only random --runs 3 --seed 42 --jobs 2 --out $OUT/random
+# PASS: 3 of 3 planned runs done, 0 failed; 5 kill -9, 5 restarts, 394 spans verified
+# derived run seeds: 0xb9ab9ed3901afbc3, 0x265530da1cda9fbc, 0xb75020da87945f73</code></pre>
+<p>This is a bounded subset, not the full ~1,220-run acceptance set.</p>
+<h3 id="container">Container</h3>
+<p>Docker daemon responded (<code>docker info</code>: server 27.4.0, Docker Desktop).</p>
+<pre><code class="language-bash">docker build --progress=plain -t tracelake:verify .
+# exit 0: image sha256:131f17d857004a0452cf65b2723d509a07b9f06dac6576afb162fe880286832a
+
+docker run -d --name tracelake-verify \
+  -p 127.0.0.1:18089:8080 \
+  -v tracelake-verify-data:/data tracelake:verify</code></pre>
+<p>Observed on the temporary container:</p>
+<ul><li><code>GET http://127.0.0.1:18089/health</code> returned <code>{"status":"ok","version":"0.1.0","read_only":false}</code></li><li><code>GET /health/live</code> returned the same healthy body</li><li><code>POST /v1/spans</code> with one span returned <code>{"written":1}</code></li><li><code>GET /v1/traces/acme/prod/t-1</code> returned the exact span that was ingested</li><li><code>docker stop -t 30 tracelake-verify</code> returned the container name and <code>docker inspect</code> reported <code>exited exit=0</code></li><li><code>docker rm tracelake-verify</code> and <code>docker volume rm tracelake-verify-data</code> removed the temporary container and volume</li></ul>
+<p>The existing unrelated <code>tracelake-local</code> container on port 8080 was not touched.</p>
+<h2 id="not-verified">Not verified</h2>
+<ul><li><strong>Live GCS</strong>: configuration-tested only; no live bucket run.</li><li><strong>Public deployment and backup/restore drill</strong>: not performed; no public host, domain, TLS proxy, or published image.</li><li><strong>Full chaos acceptance set</strong>: only the selftest, 1 run per crash point, and 3 random runs were run; the full 1,000-random/50-per-failpoint acceptance was not run.</li><li><strong>Full Kani suite</strong>: selected harnesses only; see the Kani section.</li><li><strong>Full D2/D3 benchmarks and live S3/MinIO benchmark</strong>: only in-memory smoke and scaled D1 subset were run.</li></ul>
+</article>
+<footer>
+<p>TraceLake documentation. Built from the repository Markdown by <code>site/build.py</code>.</p>
+</footer>
+</main>
+</div>
+</body>
+</html>

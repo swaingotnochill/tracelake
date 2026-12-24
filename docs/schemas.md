@@ -347,7 +347,8 @@ and query contain no eval-specific code.
 
 | Column | Type | Source |
 |---|---|---|
-| `sample_id` | string | `{id}@{epoch}` |
+| `sample_id` | string | `{eval_id}:{id}@epoch`, unique across eval runs |
+| `sample_label` | string | Original `{id}@{epoch}` label |
 | `eval_id`, `task`, `model` | string | Eval header |
 | `epoch` | i64 | Sample |
 | `status` | string | `error` when the sample has an error, else `success` |

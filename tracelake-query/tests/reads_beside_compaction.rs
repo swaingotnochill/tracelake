@@ -33,7 +33,8 @@ use tracelake_core::{FieldType, Record, Span, SpanStatus, SpanType, TableSchema}
 use tracelake_ingest::TraceLakeDb;
 use tracelake_query::trace_search::SearchRequest;
 use tracelake_query::{
-    AggregateMetric, AggregateRequest, PathFilter, RecordQuery, TraceLakeReader, TraceSearch,
+    AggregateMetric, AggregateRequest, PathFilter, QueryError, RecordQuery, TraceLakeReader,
+    TraceSearch,
 };
 
 const BASE: &str = "tracelake/segments";
@@ -758,8 +759,7 @@ async fn a_pass_right_after_the_manifest_read_hides_no_span_and_shows_no_deleted
     .await;
 }
 
-/// How often a read looks at the hot store and the manifest before it goes
-/// on with what it has: `MAX_READ_ATTEMPTS` of the reader.
+/// How often a read looks at the hot store and the manifest before it fails.
 const READ_ATTEMPTS: usize = 5;
 
 /// What a reader can tell of a pass at work when the pass has nothing of
@@ -770,9 +770,7 @@ async fn take_a_key_out_of_the_hot_store(db: TraceLakeDb) {
     db.delete_keys(&[key]).await.expect("key should delete");
 }
 
-/// The actions for a read that compaction overtakes at every attempt: keys
-/// leave the hot store right after each look at the manifest but the last,
-/// and `pass` runs right after the last.
+/// An unstable epoch on every attempt, followed by one compaction pass.
 fn overtaking_every_attempt(db: &TraceLakeDb, pass: Action) -> Vec<Action> {
     let mut actions: Vec<Action> = Vec::new();
     for _ in 1..READ_ATTEMPTS {
@@ -783,40 +781,37 @@ fn overtaking_every_attempt(db: &TraceLakeDb, pass: Action) -> Vec<Action> {
 }
 
 #[tokio::test]
-async fn a_read_overtaken_at_every_attempt_still_hides_no_span() {
-    // Nothing is compacted. Compaction takes keys out of the hot store
-    // after every look of the read at the manifest, so the read never gets
-    // two looks that nothing came between, and goes on with its last pair.
-    // Right after that last look a pass moves every hot span into the first
-    // segment. Now only the order of the two looks keeps the answer whole:
-    // the hot store was read first, so the read holds the spans.
-    let shown: Shown = BTreeMap::from([
-        ("t1", vec![("a", "ok"), ("b", "ok"), ("c", "ok")]),
-        ("t2", vec![("d", "ok"), ("e", "ok")]),
-    ]);
-    for read in READS {
-        let world = world(&format!("/every-attempt-{read:?}")).await;
-        world
-            .db
-            .put_spans(&[
-                span("t1", "a", 1, SpanStatus::Ok),
-                span("t1", "b", 2, SpanStatus::Ok),
-                span("t1", "c", 3, SpanStatus::Ok),
-                span("t2", "d", 4, SpanStatus::Ok),
-                span("t2", "e", 5, SpanStatus::Ok),
-            ])
-            .await
-            .expect("spans should write");
-        let pass = Box::pin(compact(Arc::clone(&world.inner), world.db.clone()));
-        world
-            .trapped
-            .after_reads_of("manifest.json", overtaking_every_attempt(&world.db, pass))
-            .await;
-        let context = format!("{read:?} overtaken at every attempt");
-        check(&world, read, &shown, &context).await;
-        assert!(world.trapped.sprung(), "{context}");
-        check(&world, read, &shown, &format!("{context}, afterwards")).await;
-    }
+async fn a_read_with_an_unstable_epoch_at_every_attempt_is_overtaken() {
+    let world = world("/every-attempt-fetch").await;
+    world
+        .db
+        .put_span(&span("t1", "a", 1, SpanStatus::Ok))
+        .await
+        .expect("span should write");
+    let actions = (0..READ_ATTEMPTS)
+        .map(|_| Box::pin(take_a_key_out_of_the_hot_store(world.db.clone())) as Action)
+        .collect();
+    world.trapped.after_reads_of("manifest.json", actions).await;
+
+    let error = world
+        .reader
+        .get_trace(TENANT, NAMESPACE, "t1")
+        .await
+        .expect_err("an unstable read must not accept its last hot/manifest pair");
+    assert!(matches!(
+        error,
+        QueryError::Overtaken {
+            attempts: READ_ATTEMPTS
+        }
+    ));
+    assert!(world.trapped.sprung());
+    let trace = world
+        .reader
+        .get_trace(TENANT, NAMESPACE, "t1")
+        .await
+        .expect("the same read succeeds once the epoch is stable")
+        .expect("trace should exist");
+    assert_eq!(pairs(&trace.spans), [("a".to_string(), "ok".to_string())]);
 }
 
 #[tokio::test]
@@ -1091,10 +1086,9 @@ async fn the_first_record_pass_right_after_the_manifest_read_hides_no_record() {
 }
 
 #[tokio::test]
-async fn a_record_read_overtaken_at_every_attempt_still_hides_no_record() {
-    // As for spans: the read goes on with its last pair of looks, and the
-    // pass that moves every hot record runs right after the last look at
-    // the manifest.
+async fn a_record_read_that_is_never_stable_is_overtaken() {
+    // The read fails rather than accepting its fifth unstable pair. After
+    // the compaction pass, every read path returns the complete records.
     let schema = notes_schema();
     let shown = BTreeMap::from([("r1", "one"), ("r2", "two")]);
     for path in RECORD_READS {
@@ -1118,7 +1112,17 @@ async fn a_record_read_overtaken_at_every_attempt_still_hides_no_record() {
             .after_reads_of("manifest.json", overtaking_every_attempt(&world.db, pass))
             .await;
         let context = format!("{path} overtaken at every attempt");
-        check_record_path(&world, path, &shown, &context).await;
+        let error = world
+            .reader
+            .get_record(TENANT, NAMESPACE, TABLE, "r1")
+            .await
+            .expect_err("an unstable record read must fail");
+        assert!(matches!(
+            error,
+            QueryError::Overtaken {
+                attempts: READ_ATTEMPTS
+            }
+        ));
         assert!(world.trapped.sprung(), "{context}");
         check_records(&world, &shown, &format!("{context}, afterwards")).await;
     }

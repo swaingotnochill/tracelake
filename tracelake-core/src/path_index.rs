@@ -9,6 +9,7 @@ use crate::path_schema::{
     DEFAULT_MAX_INDEXED_VALUE_BYTES, ExtractLimits, Path, PathError, PathType, PathTypeNameError,
     infer_value_type, merge_types, visit_paths,
 };
+use crate::schema::I64_UPPER_EXCLUSIVE_F64;
 use crate::span::Span;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,6 +63,8 @@ impl PathScalar {
             Value::Number(number) => {
                 if let Some(value) = number.as_i64() {
                     Some(PathScalar::I64(value))
+                } else if number.is_u64() {
+                    None
                 } else {
                     number.as_f64().map(PathScalar::F64)
                 }
@@ -100,15 +103,33 @@ impl PathScalar {
             (PathScalar::I64(left), PathScalar::Timestamp(right)) => Some(left.cmp(right)),
             (PathScalar::Timestamp(left), PathScalar::I64(right)) => Some(left.cmp(right)),
             (PathScalar::F64(left), PathScalar::F64(right)) => Some(left.total_cmp(right)),
-            (PathScalar::I64(left), PathScalar::F64(right)) => {
-                Some((*left as f64).total_cmp(right))
-            }
+            (PathScalar::I64(left), PathScalar::F64(right)) => Some(compare_i64_f64(*left, *right)),
             (PathScalar::F64(left), PathScalar::I64(right)) => {
-                Some(left.total_cmp(&(*right as f64)))
+                Some(compare_i64_f64(*right, *left).reverse())
             }
             (PathScalar::String(left), PathScalar::String(right)) => Some(left.cmp(right)),
             _ => None,
         }
+    }
+}
+
+/// Compares an integer and a float without first rounding the integer. Integral
+/// in-range floats compare as integers; a fractional part breaks the tie.
+fn compare_i64_f64(left: i64, right: f64) -> Ordering {
+    if !right.is_finite() || right == 0.0 {
+        return (left as f64).total_cmp(&right);
+    }
+    if right >= I64_UPPER_EXCLUSIVE_F64 {
+        return Ordering::Less;
+    }
+    if right < i64::MIN as f64 {
+        return Ordering::Greater;
+    }
+
+    let integer = right.trunc() as i64;
+    match left.cmp(&integer) {
+        Ordering::Equal => 0.0f64.total_cmp(&right.fract()),
+        ordering => ordering,
     }
 }
 
@@ -1209,6 +1230,37 @@ mod tests {
     }
 
     #[test]
+    fn mixed_integer_float_comparison_is_exact_and_prunes_soundly() {
+        let odd = PathScalar::I64(9_007_199_254_740_993);
+        let rounded = PathScalar::F64(9_007_199_254_740_992.0);
+        assert_eq!(odd.compare(&rounded), Some(Ordering::Greater));
+        assert_eq!(rounded.compare(&odd), Some(Ordering::Less));
+
+        let stats = PathStats {
+            field_type: PathType::I64,
+            present: 1,
+            min: Some(odd.clone()),
+            max: Some(odd),
+        };
+        assert!(!stats.may_match(PathComparison::Eq, &rounded));
+
+        assert_eq!(
+            PathScalar::I64(i64::MAX).compare(&PathScalar::F64(I64_UPPER_EXCLUSIVE_F64)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            PathScalar::I64(i64::MIN).compare(&PathScalar::F64(i64::MIN as f64)),
+            Some(Ordering::Equal)
+        );
+        for integer in [i64::MIN, i64::MAX] {
+            assert_eq!(
+                PathScalar::from_json(&json!(integer)),
+                Some(PathScalar::I64(integer))
+            );
+        }
+    }
+
+    #[test]
     fn a_mixed_type_path_keeps_presence_and_cannot_prune() {
         let index = PathIndex::from_spans(&[
             span("trace-a", "span-1", json!({ "value": 1 })),
@@ -1367,5 +1419,24 @@ mod tests {
             PathIndex::decode(&bytes),
             Err(PathIndexError::Checksum { .. })
         ));
+    }
+}
+
+#[cfg(kani)]
+mod verify {
+    use super::*;
+
+    /// Integral in-range floats follow ordinary integer ordering exactly.
+    #[kani::proof]
+    fn mixed_comparison_matches_integers_for_integral_floats() {
+        let left: i64 = kani::any();
+        let right: f64 = kani::any();
+        kani::assume(right.is_finite());
+        kani::assume(right.fract() == 0.0);
+        kani::assume(right != 0.0);
+        kani::assume(right >= i64::MIN as f64);
+        kani::assume(right < I64_UPPER_EXCLUSIVE_F64);
+
+        assert_eq!(compare_i64_f64(left, right), left.cmp(&(right as i64)));
     }
 }

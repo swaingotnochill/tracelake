@@ -2,7 +2,7 @@
 //! `tracelake-server` binary calls this, and so does the chaos test harness
 //! (`tracelake-chaos`), which runs the server as a child process of itself.
 
-use crate::limits::Limits;
+use crate::limits::{DEFAULT_MAX_CONCURRENT_TOTAL, Limits};
 use crate::otlp::OtlpSettings;
 use crate::store::StoreSettings;
 use crate::{AppState, DEFAULT_COMPACT_MAX_SEGMENTS, DEFAULT_COMPACT_MAX_SPANS, build_router};
@@ -44,149 +44,227 @@ struct ServerConfig {
     compact_max_spans: usize,
     compact_max_segments: usize,
     segment_tier: SegmentTier,
+    max_concurrent_requests: usize,
     otlp: OtlpSettings,
 }
 
 impl ServerConfig {
-    /// Reads the process environment.
-    fn from_env() -> Self {
+    /// Reads and strictly validates the process environment.
+    fn from_env() -> Result<Self, String> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
 
-    /// Reads settings through an injected lookup, so startup parsing is
-    /// deterministic and can be tested without mutating the process
-    /// environment. Unreadable or out-of-range values keep their defaults.
-    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+    /// Reads settings through an injected lookup. Unset values keep their
+    /// defaults; present but malformed or out-of-range values fail startup.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let addr = lookup("TRACELAKE_ADDR")
             .unwrap_or_else(|| DEFAULT_ADDR.to_string())
             .parse()
-            .expect("TRACELAKE_ADDR must be a valid socket address");
-        let otlp = OtlpSettings::from_lookup(&lookup);
-        Self {
+            .map_err(|error| format!("TRACELAKE_ADDR must be a valid socket address: {error}"))?;
+        let query_timeout = env_number(
+            &lookup,
+            "TRACELAKE_QUERY_TIMEOUT_MS",
+            DEFAULT_QUERY_TIMEOUT_MS,
+        )?;
+        let max_concurrent_per_tenant = nonzero(
+            "TRACELAKE_TENANT_CONCURRENCY",
+            env_number(
+                &lookup,
+                "TRACELAKE_TENANT_CONCURRENCY",
+                DEFAULT_TENANT_CONCURRENCY,
+            )?,
+        )?;
+        let max_concurrent_requests = nonzero(
+            "TRACELAKE_MAX_CONCURRENT_REQUESTS",
+            env_number(
+                &lookup,
+                "TRACELAKE_MAX_CONCURRENT_REQUESTS",
+                DEFAULT_MAX_CONCURRENT_TOTAL,
+            )?,
+        )?;
+        if query_timeout == 0 {
+            return Err("TRACELAKE_QUERY_TIMEOUT_MS must be greater than zero".to_string());
+        }
+        let manifest_lease = nonzero(
+            "TRACELAKE_MANIFEST_LEASE_MS",
+            env_number(
+                &lookup,
+                "TRACELAKE_MANIFEST_LEASE_MS",
+                DEFAULT_MANIFEST_LEASE_MS,
+            )?,
+        )?;
+        // The OTLP parser is lenient for library callers. Validate its numeric
+        // environment values here so server startup remains fail-closed.
+        for name in [
+            "TRACELAKE_OTLP_SPANS_PER_SECOND",
+            "TRACELAKE_OTLP_BURST_SPANS",
+        ] {
+            let _: u32 = env_number(&lookup, name, 0)?;
+        }
+        let api_token = lookup("TRACELAKE_API_TOKEN");
+        let tenant_tokens = lookup("TRACELAKE_TENANT_TOKENS");
+        crate::validate_auth_config(api_token.as_deref(), tenant_tokens.as_deref())?;
+        Ok(Self {
             addr,
-            read_only: env_bool(&lookup, "TRACELAKE_READ_ONLY", false),
+            read_only: env_bool(&lookup, "TRACELAKE_READ_ONLY", false)?,
             limits: Limits {
-                query_timeout: Duration::from_millis(env_u64(
-                    &lookup,
-                    "TRACELAKE_QUERY_TIMEOUT_MS",
-                    DEFAULT_QUERY_TIMEOUT_MS,
-                )),
-                max_concurrent_per_tenant: env_usize(
-                    &lookup,
-                    "TRACELAKE_TENANT_CONCURRENCY",
-                    DEFAULT_TENANT_CONCURRENCY,
-                ),
-                max_reads_per_second: env_u32(
+                query_timeout: Duration::from_millis(query_timeout),
+                max_concurrent_per_tenant,
+                max_reads_per_second: env_number(
                     &lookup,
                     "TRACELAKE_TENANT_RATE",
                     DEFAULT_TENANT_RATE_PER_SECOND,
-                ),
+                )?,
             },
             ui_dir: lookup("TRACELAKE_UI_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(crate::ui_handler::DEFAULT_UI_DIR)),
-            api_token: lookup("TRACELAKE_API_TOKEN"),
-            tenant_tokens: lookup("TRACELAKE_TENANT_TOKENS"),
-            manifest_lease: Duration::from_millis(env_u64(
-                &lookup,
-                "TRACELAKE_MANIFEST_LEASE_MS",
-                DEFAULT_MANIFEST_LEASE_MS,
-            )),
-            orphan_grace: Duration::from_millis(env_u64(
+            api_token,
+            tenant_tokens,
+            manifest_lease: Duration::from_millis(manifest_lease),
+            orphan_grace: Duration::from_millis(env_number(
                 &lookup,
                 "TRACELAKE_ORPHAN_GRACE_MS",
                 DEFAULT_ORPHAN_GRACE_MS,
-            )),
-            compact_interval: Duration::from_millis(env_u64(
+            )?),
+            compact_interval: Duration::from_millis(env_number(
                 &lookup,
                 "TRACELAKE_COMPACT_INTERVAL_MS",
                 DEFAULT_COMPACT_INTERVAL_MS,
-            )),
-            compact_max_spans: env_usize(
+            )?),
+            compact_max_spans: env_number(
                 &lookup,
                 "TRACELAKE_COMPACT_MAX_SPANS",
                 DEFAULT_COMPACT_MAX_SPANS,
-            ),
-            compact_max_segments: env_usize(
+            )?,
+            compact_max_segments: env_number(
                 &lookup,
                 "TRACELAKE_COMPACT_MAX_SEGMENTS",
                 DEFAULT_COMPACT_MAX_SEGMENTS,
-            ),
-            segment_tier: segment_tier(&lookup),
-            otlp,
-        }
+            )?,
+            segment_tier: segment_tier(&lookup)?,
+            max_concurrent_requests,
+            otlp: OtlpSettings::from_lookup(&lookup),
+        })
     }
 }
 
-fn env_u64(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> u64 {
-    lookup(name)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_u32(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: u32) -> u32 {
-    lookup(name)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_usize(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: usize) -> usize {
-    lookup(name)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-fn env_bool(lookup: &impl Fn(&str) -> Option<String>, name: &str, default: bool) -> bool {
-    lookup(name)
-        .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes"))
-        .unwrap_or(default)
-}
-
-fn segment_tier(lookup: &impl Fn(&str) -> Option<String>) -> SegmentTier {
-    match lookup("TRACELAKE_SEGMENT_TIER")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "warm" => SegmentTier::Warm,
-        "cold" => SegmentTier::Cold,
-        _ => SegmentTier::Hot,
+fn env_number<T>(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: T,
+) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    match lookup(name) {
+        Some(value) => value
+            .parse()
+            .map_err(|error| format!("{name} has invalid value '{value}': {error}")),
+        None => Ok(default),
     }
 }
 
-/// Opens the stores named by the environment, starts the background work,
-/// and serves until the process ends. Panics when the configuration is not
-/// usable, like the binary always did.
+fn nonzero<T>(name: &str, value: T) -> Result<T, String>
+where
+    T: PartialEq + From<u8>,
+{
+    if value == T::from(0) {
+        Err(format!("{name} must be greater than zero"))
+    } else {
+        Ok(value)
+    }
+}
+
+fn env_bool(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: bool,
+) -> Result<bool, String> {
+    let Some(value) = lookup(name) else {
+        return Ok(default);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(format!(
+            "{name} must be one of 1, true, yes, 0, false, no; got '{value}'"
+        )),
+    }
+}
+
+fn segment_tier(lookup: &impl Fn(&str) -> Option<String>) -> Result<SegmentTier, String> {
+    let Some(value) = lookup("TRACELAKE_SEGMENT_TIER") else {
+        return Ok(SegmentTier::Hot);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "hot" => Ok(SegmentTier::Hot),
+        "warm" => Ok(SegmentTier::Warm),
+        "cold" => Ok(SegmentTier::Cold),
+        _ => Err(format!(
+            "TRACELAKE_SEGMENT_TIER must be hot, warm, or cold; got '{value}'"
+        )),
+    }
+}
+
+/// Opens the configured stores and serves until shutdown. Configuration,
+/// serving, background-drain, and close failures are printed and exit with 2.
 pub async fn serve_from_env() {
-    serve(ServerConfig::from_env()).await;
+    if let Err(error) = try_serve_from_env().await {
+        eprintln!("tracelake-server: {error}");
+        std::process::exit(2);
+    }
 }
 
-async fn serve(config: ServerConfig) {
-    let settings = StoreSettings::from_env().expect("store settings should be valid");
-    let store = settings.open().expect("object store should open");
-    let state = build_state(&config, &settings, store).await;
-    spawn_background_tasks(&state, &config);
+/// Fallible form of [`serve_from_env`] for embedders that choose their own
+/// exit-code handling.
+pub async fn try_serve_from_env() -> Result<(), String> {
+    serve(ServerConfig::from_env()?).await
+}
 
+async fn serve(config: ServerConfig) -> Result<(), String> {
+    let settings = StoreSettings::from_env().map_err(|error| error.to_string())?;
+    let store = settings.open().map_err(|error| error.to_string())?;
+    let listener = tokio::net::TcpListener::bind(config.addr)
+        .await
+        .map_err(|error| format!("server address {} should bind: {error}", config.addr))?;
+    let state = build_state(&config, &settings, store).await?;
+    spawn_background_tasks(&state, &config);
+    warn_about_failpoints();
+    print_banner(&config, &settings, &state);
+
+    let http_result = axum::serve(listener, build_router(state.clone()))
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|error| format!("server stopped with error: {error}"));
+    finish_shutdown(&state, http_result).await
+}
+
+async fn finish_shutdown(state: &AppState, http_result: Result<(), String>) -> Result<(), String> {
+    let mut errors = Vec::new();
+    if let Err(error) = http_result {
+        errors.push(error);
+    }
+    if let Err(error) = state.background.shutdown().await {
+        errors.push(error);
+    }
+    if let Err(error) = state.db.close().await {
+        errors.push(format!("closing hot store failed: {error}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn warn_about_failpoints() {
     if tracelake_compact::failpoint::compiled() {
         eprintln!(
             "WARNING: this build contains test crash points (cargo feature `failpoints`): {} can make the server kill itself. Do not serve real data with it; build the server alone with `cargo build -p tracelake-server` to leave them out.",
             tracelake_compact::failpoint::ENV
         );
-    }
-
-    let listener = tokio::net::TcpListener::bind(config.addr)
-        .await
-        .expect("server address should bind");
-    print_banner(&config, &settings);
-    let router = build_router(state.clone());
-    if let Err(error) = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-    {
-        eprintln!("server stopped with error: {error}");
-    }
-    if let Err(error) = state.db.close().await {
-        eprintln!("closing hot store failed: {error}");
     }
 }
 
@@ -218,11 +296,12 @@ async fn build_state(
     config: &ServerConfig,
     settings: &StoreSettings,
     store: Arc<dyn ObjectStore>,
-) -> AppState {
-    let db = open_database(config.read_only, Arc::clone(&store), &settings.hot_path()).await;
+) -> Result<AppState, String> {
+    let db = open_database(config.read_only, Arc::clone(&store), &settings.hot_path()).await?;
     let mut state = AppState::with_limits(db, store, &settings.segment_path(), config.limits)
+        .with_max_concurrent_requests(config.max_concurrent_requests)
         .with_ui_dir(&config.ui_dir)
-        .with_api_token(config.api_token.clone())
+        .try_with_api_token(config.api_token.clone())?
         .with_otlp(config.otlp.clone())
         .with_compaction_settings(
             config.compact_max_spans,
@@ -230,7 +309,7 @@ async fn build_state(
             config.segment_tier,
         );
     if let Some(spec) = &config.tenant_tokens {
-        state = state.with_tenant_tokens(spec);
+        state = state.try_with_tenant_tokens(spec)?;
     }
     if let Some(root) = settings.local_root() {
         let local = LocalManifests::new(root, tracelake_compact::process_owner())
@@ -239,61 +318,91 @@ async fn build_state(
             .with_local_manifests(local)
             .with_orphan_grace(config.orphan_grace);
     }
-    state
+    Ok(state)
 }
 
 async fn open_database(
     read_only: bool,
     store: Arc<dyn ObjectStore>,
     hot_path: &str,
-) -> TraceLakeDb {
-    if read_only {
-        TraceLakeDb::open_read_only(store, hot_path)
-            .await
-            .expect("read-only hot store should open")
+) -> Result<TraceLakeDb, String> {
+    let opened = if read_only {
+        TraceLakeDb::open_read_only(store, hot_path).await
     } else {
-        TraceLakeDb::open(store, hot_path)
-            .await
-            .expect("hot store should open")
-    }
+        TraceLakeDb::open(store, hot_path).await
+    };
+    opened.map_err(|error| format!("hot store should open: {error}"))
 }
 
 fn spawn_background_tasks(state: &AppState, config: &ServerConfig) {
     if config.read_only {
         return;
     }
-    let background = state.clone();
-    tokio::spawn(async move { background.start_up_maintenance().await });
+    let maintenance = state.clone();
+    let mut maintenance_cancel = state.background.subscribe();
+    state.background.spawn(async move {
+        tokio::select! {
+            _ = maintenance.start_up_maintenance() => {}
+            _ = crate::background::cancelled(&mut maintenance_cancel) => {}
+        }
+    });
     let fenced = state.clone();
-    tokio::spawn(async move { fenced.give_up_manifest_locks_when_fenced().await });
+    let mut fenced_cancel = state.background.subscribe();
+    state.background.spawn(async move {
+        tokio::select! {
+            _ = fenced.give_up_manifest_locks_when_fenced() => {}
+            _ = crate::background::cancelled(&mut fenced_cancel) => {}
+        }
+    });
     if !config.compact_interval.is_zero() {
         let background = state.clone();
-        let interval = config.compact_interval;
-        tokio::spawn(async move { run_compaction_loop(background, interval).await });
+        let cancellation = state.background.subscribe();
+        state.background.spawn(run_compaction_loop(
+            background,
+            config.compact_interval,
+            cancellation,
+        ));
     }
 }
 
-/// Runs one background compaction pass per tick until the process ends.
-async fn run_compaction_loop(state: AppState, interval: Duration) {
-    assert!(
-        !interval.is_zero(),
-        "background compaction needs a positive interval"
-    );
+/// Runs one background compaction pass per tick until shutdown is signaled.
+async fn run_compaction_loop(
+    state: AppState,
+    interval: Duration,
+    mut cancellation: tokio::sync::watch::Receiver<bool>,
+) {
+    if interval.is_zero() {
+        return;
+    }
     loop {
-        tokio::time::sleep(interval).await;
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {}
+            _ = crate::background::cancelled(&mut cancellation) => return,
+        }
         if let Err(error) = state.compact_once_background().await {
             eprintln!("background compaction failed: {error}");
+        }
+        if *cancellation.borrow() {
+            return;
         }
     }
 }
 
-fn print_banner(config: &ServerConfig, settings: &StoreSettings) {
+fn print_banner(config: &ServerConfig, settings: &StoreSettings, state: &AppState) {
     println!("tracelake listening on http://{}", config.addr);
     println!("store: {}", settings.describe());
+    let auth_mode = match &state.auth {
+        None => "off",
+        Some(auth) if auth.admin.is_some() && !auth.by_token.is_empty() => "admin+tenant",
+        Some(auth) if auth.admin.is_some() => "admin",
+        Some(_) => "tenant",
+    };
+    println!("auth: {auth_mode}");
     println!(
-        "limits: query timeout {} ms, {} concurrent reads per tenant",
+        "limits: query timeout {} ms, {} concurrent reads per tenant, {} total requests",
         config.limits.query_timeout.as_millis(),
-        config.limits.max_concurrent_per_tenant
+        config.limits.max_concurrent_per_tenant,
+        config.max_concurrent_requests
     );
     println!(
         "read only: {}; background compaction interval: {} ms (0 disables)",
@@ -331,9 +440,13 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn config(values: &[(&str, &str)]) -> ServerConfig {
+    fn try_config(values: &[(&str, &str)]) -> Result<ServerConfig, String> {
         let values: HashMap<&str, &str> = values.iter().copied().collect();
         ServerConfig::from_lookup(|name| values.get(name).map(|value| value.to_string()))
+    }
+
+    fn config(values: &[(&str, &str)]) -> ServerConfig {
+        try_config(values).expect("configuration is valid")
     }
 
     #[test]
@@ -350,6 +463,7 @@ mod tests {
             DEFAULT_TENANT_CONCURRENCY
         );
         assert_eq!(config.limits.max_reads_per_second, 0);
+        assert_eq!(config.max_concurrent_requests, DEFAULT_MAX_CONCURRENT_TOTAL);
         assert_eq!(config.compact_max_spans, DEFAULT_COMPACT_MAX_SPANS);
         assert_eq!(config.compact_max_segments, DEFAULT_COMPACT_MAX_SEGMENTS);
         assert_eq!(config.segment_tier, SegmentTier::Hot);
@@ -363,6 +477,7 @@ mod tests {
             ("TRACELAKE_READ_ONLY", "yes"),
             ("TRACELAKE_QUERY_TIMEOUT_MS", "1234"),
             ("TRACELAKE_TENANT_CONCURRENCY", "7"),
+            ("TRACELAKE_MAX_CONCURRENT_REQUESTS", "64"),
             ("TRACELAKE_TENANT_RATE", "9"),
             ("TRACELAKE_UI_DIR", "/srv/ui"),
             ("TRACELAKE_API_TOKEN", "admin"),
@@ -382,6 +497,7 @@ mod tests {
         assert!(config.read_only);
         assert_eq!(config.limits.query_timeout, Duration::from_millis(1234));
         assert_eq!(config.limits.max_concurrent_per_tenant, 7);
+        assert_eq!(config.max_concurrent_requests, 64);
         assert_eq!(config.limits.max_reads_per_second, 9);
         assert_eq!(config.ui_dir, PathBuf::from("/srv/ui"));
         assert_eq!(config.api_token.as_deref(), Some("admin"));
@@ -402,28 +518,44 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_values_keep_their_defaults() {
-        let config = config(&[
+    fn invalid_values_fail_startup_instead_of_silently_defaulting() {
+        for (name, value) in [
+            ("TRACELAKE_ADDR", "not-a-socket"),
             ("TRACELAKE_READ_ONLY", "maybe"),
+            ("TRACELAKE_READ_ONLY", "tru"),
             ("TRACELAKE_QUERY_TIMEOUT_MS", "soon"),
+            ("TRACELAKE_QUERY_TIMEOUT_MS", "0"),
             ("TRACELAKE_TENANT_CONCURRENCY", "-1"),
+            ("TRACELAKE_TENANT_CONCURRENCY", "0"),
+            ("TRACELAKE_MAX_CONCURRENT_REQUESTS", "0"),
             ("TRACELAKE_TENANT_RATE", "999999999999999999999999"),
             ("TRACELAKE_COMPACT_INTERVAL_MS", "never"),
+            ("TRACELAKE_MANIFEST_LEASE_MS", "0"),
             ("TRACELAKE_SEGMENT_TIER", "tepid"),
-            ("TRACELAKE_OTLP_TENANT", ""),
-        ]);
-        assert!(!config.read_only);
-        assert_eq!(
-            config.limits.query_timeout,
-            Duration::from_millis(DEFAULT_QUERY_TIMEOUT_MS)
-        );
-        assert_eq!(
-            config.limits.max_concurrent_per_tenant,
-            DEFAULT_TENANT_CONCURRENCY
-        );
-        assert_eq!(config.limits.max_reads_per_second, 0);
-        assert_eq!(config.compact_interval, Duration::from_secs(30));
-        assert_eq!(config.segment_tier, SegmentTier::Hot);
-        assert_eq!(config.otlp.default_tenant, None);
+            ("TRACELAKE_SEGMENT_TIER", ""),
+            ("TRACELAKE_OTLP_SPANS_PER_SECOND", "often"),
+            ("TRACELAKE_API_TOKEN", ""),
+            ("TRACELAKE_TENANT_TOKENS", "tenant:token:admin"),
+        ] {
+            let error = try_config(&[(name, value)]).expect_err("invalid input must fail");
+            assert!(error.contains(name), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn documented_boolean_forms_are_strictly_parsed() {
+        for (value, expected) in [
+            ("1", true),
+            ("TRUE", true),
+            ("Yes", true),
+            ("0", false),
+            ("FALSE", false),
+            ("No", false),
+        ] {
+            assert_eq!(
+                config(&[("TRACELAKE_READ_ONLY", value)]).read_only,
+                expected
+            );
+        }
     }
 }

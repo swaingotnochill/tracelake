@@ -29,23 +29,24 @@ pub struct NamespaceStats {
     pub last_write_ms: Option<i64>,
     /// Upper bound on the span keys the namespace holds in the hot store.
     /// Writes raise it by the keys they write, deletes never lower it, and a
-    /// recount sets it to the exact count. It is therefore never below the
-    /// true count, and zero means the hot store holds no span of the
-    /// namespace.
+    /// recount sets it to the exact count. Addition saturates instead of
+    /// wrapping, so overflow cannot make a populated namespace look empty.
+    /// It is therefore never below the true count, and zero means the hot
+    /// store holds no span of the namespace.
     #[serde(default)]
     pub hot_span_ceiling: i64,
 }
 
 impl NamespaceStats {
-    /// Combines two statistics: span counts and ceilings add and the later
-    /// write time wins. The operation is associative and commutative, and
-    /// the default value is its identity, so operands can be merged in any
-    /// grouping.
+    /// Combines two statistics: saturated span counts and ceilings add and the
+    /// later write time wins. The operation is associative for merges whose
+    /// sums stay in range, commutative, and the default value is its identity.
+    /// Saturated overflow intentionally loses exact regrouping information.
     pub fn merge(self, other: Self) -> Self {
         Self {
-            hot_spans: self.hot_spans.wrapping_add(other.hot_spans),
+            hot_spans: self.hot_spans.saturating_add(other.hot_spans),
             last_write_ms: self.last_write_ms.max(other.last_write_ms),
-            hot_span_ceiling: self.hot_span_ceiling.wrapping_add(other.hot_span_ceiling),
+            hot_span_ceiling: self.hot_span_ceiling.saturating_add(other.hot_span_ceiling),
         }
     }
 
@@ -72,13 +73,18 @@ mod verify {
         }
     }
 
-    /// Proves merge is associative for every count and write time, so the
-    /// hot store may fold operands in any grouping.
+    /// Proves merge is associative when every operand is small enough that
+    /// either grouping's sums are exact. Saturated overflow is covered
+    /// separately by unit and property tests.
     #[kani::proof]
     fn merge_is_associative() {
         let a = any_stats();
         let b = any_stats();
         let c = any_stats();
+        for stats in [a, b, c] {
+            kani::assume((-1_000_000..=1_000_000).contains(&stats.hot_spans));
+            kani::assume((-1_000_000..=1_000_000).contains(&stats.hot_span_ceiling));
+        }
 
         assert_eq!(a.merge(b).merge(c), a.merge(b.merge(c)));
     }
@@ -134,6 +140,36 @@ mod tests {
                 .last_write_ms,
             Some(1_000)
         );
+    }
+
+    #[test]
+    fn overflow_saturates_counts_and_keeps_the_ceiling_conservative() {
+        let merged = NamespaceStats {
+            hot_spans: i64::MAX,
+            last_write_ms: Some(1),
+            hot_span_ceiling: i64::MAX,
+        }
+        .merge(NamespaceStats {
+            hot_spans: 1,
+            last_write_ms: Some(2),
+            hot_span_ceiling: 1,
+        });
+        assert_eq!(merged.hot_spans, i64::MAX);
+        assert_eq!(merged.hot_span_ceiling, i64::MAX);
+        assert_eq!(merged.last_write_ms, Some(2));
+
+        let negative = NamespaceStats {
+            hot_spans: i64::MIN,
+            last_write_ms: None,
+            hot_span_ceiling: i64::MIN,
+        }
+        .merge(NamespaceStats {
+            hot_spans: -1,
+            last_write_ms: None,
+            hot_span_ceiling: -1,
+        });
+        assert_eq!(negative.hot_spans, i64::MIN);
+        assert_eq!(negative.hot_span_ceiling, i64::MIN);
     }
 
     #[test]

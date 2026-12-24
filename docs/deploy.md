@@ -44,7 +44,10 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 ```
 
 The image builds the web viewer and the server, runs as a non-root user, and
-checks `GET /health` every 30 seconds. Its defaults are:
+checks `GET /health` every 30 seconds. The service user has UID 10001: a
+host-directory bind at `TRACELAKE_DATA_PATH` must be writable by that UID (or
+owned by it), and credential-file mounts must be readable by it. Image defaults
+are:
 
 | Variable | Image default |
 |---|---|
@@ -76,8 +79,9 @@ starts Caddy and TraceLake, waits for readiness, and prints the HTTPS URL.
   `127.0.0.1:${TRACELAKE_PORT:-8080}` for local health checks.
 - Override ports with `TRACELAKE_HTTP_PORT`, `TRACELAKE_HTTPS_PORT`, and
   `TRACELAKE_PORT` if 80/443 are unavailable.
-- Re-run the same command or `docker compose -f compose.yaml -f compose.tls.yaml
-  up -d` to update. Edit `.env.selfhost` to change the token or storage settings.
+- Re-run the same command, or update with
+  `docker compose --env-file .env.selfhost -f compose.yaml -f compose.tls.yaml up -d --build`.
+  Edit `.env.selfhost` to change the token or storage settings.
 - Clients send `Authorization: Bearer $TRACELAKE_API_TOKEN`. The viewer asks
   for the token and stores it in the browser only.
 
@@ -91,7 +95,9 @@ docker compose up --build -d
 On a platform with managed TLS, terminate TLS at the load balancer or point
 the platform's domain at the container's `8080` port. Keep the writer at one
 replica. Run readers at `TRACELAKE_READ_ONLY=1` behind the load balancer if
-read traffic needs more than one process.
+read traffic needs more than one process. Compose forwards that variable from
+the host environment, so a reader deployment can set it without editing the
+service definition.
 
 The Rust server itself does not listen for TLS. The bundled Caddy sidecar is
 the supported self-hosted TLS termination path; operating system package or
@@ -135,12 +141,13 @@ AWS_SERVER_SIDE_ENCRYPTION=AES256 \
 ```
 
 For SSE-KMS, set `AWS_SERVER_SIDE_ENCRYPTION=aws:kms` (or
-`aws:kms:dsse`) and `AWS_SSE_KMS_KEY_ID=<key-id>`; optional
-`AWS_SSE_BUCKET_KEY_ENABLED=true`. SSE-C is available through
-`AWS_SERVER_SIDE_ENCRYPTION=sse-c` and `AWS_SSE_CUSTOMER_KEY_BASE64`; the
-customer key must be stored outside the container and off-host in a secrets
-manager. `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` are also forwarded
-for workload identity.
+`aws:kms:dsse`) and `AWS_SSE_KMS_KEY_ID=<key-id>`; optionally set
+`AWS_SSE_BUCKET_KEY_ENABLED=true`.
+For SSE-C, set `AWS_SERVER_SIDE_ENCRYPTION=sse-c` and
+`AWS_SSE_CUSTOMER_KEY_BASE64`; Compose forwards both to the server environment.
+Inject the key and provider credentials through the platform's secret manager,
+not into the image or a committed environment file. `AWS_ROLE_ARN` and
+`AWS_WEB_IDENTITY_TOKEN_FILE` are also forwarded for workload identity.
 
 ### GCS
 
@@ -149,16 +156,20 @@ customer-managed encryption key (CMEK) on the bucket when required; TraceLake
 uses the provider credential chain (`GOOGLE_APPLICATION_CREDENTIALS` and
 ADC).
 
-No application-level key management is performed by TraceLake, so `/metrics`
-and the server process never hold encryption keys for S3/GCS. The local
-volume path relies on the host's filesystem encryption and disk lock; keep
-the host and backup encryption keys outside the TraceLake container.
+TraceLake does not operate an external KMS or rotate provider secrets. Provider
+credentials and any SSE-C customer key are delivered through the server
+environment, so the process can use them for storage requests; `/metrics` does
+not expose their values. Configure external key management and rotation in the
+deployment platform. The local volume path relies on host filesystem encryption
+and disk lock; keep host and backup encryption keys outside the TraceLake
+container.
 
 ## Legacy Caddy example
 
-[deploy/Caddyfile.example](../deploy/Caddyfile.example) is kept for external
-proxy deployments. The maintained self-host Caddyfile is
-[deploy/Caddyfile](../deploy/Caddyfile).
+[deploy/Caddyfile.example](../deploy/Caddyfile.example) is a minimal legacy
+external-proxy example and lacks the maintained stack's hardening. Prefer
+[deploy/Caddyfile](../deploy/Caddyfile) through `deploy/selfhost.sh`, or copy
+its security headers and TLS settings explicitly for an external proxy.
 
 ## Run with S3 or GCS
 
@@ -179,8 +190,11 @@ TRACELAKE_API_TOKEN="$TRACELAKE_API_TOKEN" \
 ```
 
 For GCS, set `TRACELAKE_STORE=gcs` and `TRACELAKE_BUCKET` and use
-`GOOGLE_*` credentials. The code path is configuration-tested; a live GCS run
-is still on the release checklist in [release.md](release.md).
+`GOOGLE_*` credentials. Compose forwards `GOOGLE_APPLICATION_CREDENTIALS`, but
+does not mount the referenced host file: mount it read-only into the container
+at that same path (for example with a Compose override), and make it readable by
+the service user. The code path is configuration-tested; a live GCS run is still
+on the release checklist in [release.md](release.md).
 
 With remote storage the container can be replaced without copying a volume.
 The local disk only holds disposable caches unless `TRACELAKE_PACK_CACHE` or

@@ -327,7 +327,7 @@ fn staged_name(path: &str, token: &str) -> String {
 /// its process id, and a count of the holds it has taken. Lower-case
 /// hexadecimal digits and hyphens only, so it is the same in an object
 /// store path and in a file name.
-fn hold_token() -> String {
+pub(crate) fn hold_token() -> String {
     static PROCESS: OnceLock<String> = OnceLock::new();
     static HOLDS: AtomicU64 = AtomicU64::new(0);
     let process = PROCESS.get_or_init(|| {

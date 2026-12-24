@@ -13,11 +13,17 @@ services:
       - TRACELAKE_UI_DIR=/app/ui
       - TRACELAKE_API_TOKEN=${TRACELAKE_API_TOKEN:-}
       - TRACELAKE_TENANT_TOKENS=${TRACELAKE_TENANT_TOKENS:-}
+      - TRACELAKE_READ_ONLY=${TRACELAKE_READ_ONLY:-0}
       - TRACELAKE_STORE=${TRACELAKE_STORE:-local}
       - TRACELAKE_BUCKET=${TRACELAKE_BUCKET:-}
       - TRACELAKE_REGION=${TRACELAKE_REGION:-}
       - TRACELAKE_ENDPOINT=${TRACELAKE_ENDPOINT:-}
       - TRACELAKE_PREFIX=${TRACELAKE_PREFIX:-tracelake}
+      - TRACELAKE_QUERY_TIMEOUT_MS=${TRACELAKE_QUERY_TIMEOUT_MS:-30000}
+      - TRACELAKE_TENANT_CONCURRENCY=${TRACELAKE_TENANT_CONCURRENCY:-16}
+      - TRACELAKE_TENANT_RATE=${TRACELAKE_TENANT_RATE:-0}
+      - TRACELAKE_COMPACT_INTERVAL_MS=${TRACELAKE_COMPACT_INTERVAL_MS:-30000}
+      - TRACELAKE_SEGMENT_TIER=${TRACELAKE_SEGMENT_TIER:-hot}
       - AWS_ACCESS_KEY_ID
       - AWS_SECRET_ACCESS_KEY
       - AWS_SESSION_TOKEN
@@ -28,10 +34,20 @@ services:
       - AWS_SSE_BUCKET_KEY_ENABLED
       - AWS_SSE_CUSTOMER_KEY_BASE64
       - AWS_ROLE_ARN
+      # Credential variables name paths inside the container. Mount host
+      # credential files read-only with a Compose override and set these paths
+      # accordingly; no host credential path is mounted by default.
       - AWS_WEB_IDENTITY_TOKEN_FILE
       - GOOGLE_APPLICATION_CREDENTIALS
     volumes:
       - "${TRACELAKE_DATA_PATH:-tracelake-data}:/data"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+    stop_grace_period: 30s
     restart: unless-stopped
 
 volumes:

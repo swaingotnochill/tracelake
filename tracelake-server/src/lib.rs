@@ -1,5 +1,6 @@
 //! HTTP API: ingest, compaction, trace fetch, and search endpoints.
 
+mod background;
 pub mod cli;
 pub mod health_handler;
 pub mod ingest_handler;
@@ -19,11 +20,13 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use background::BackgroundTasks;
 use limits::{Limits, TenantLimiter};
 use slatedb::object_store::ObjectStore;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracelake_compact::{Compactor, LocalManifests, PathSchemaCatalog, RecordCompactor};
 use tracelake_core::SegmentTier;
@@ -56,6 +59,7 @@ pub struct AppState {
     pub limits: Arc<TenantLimiter>,
     pub metrics: Arc<metrics::Metrics>,
     pub compact_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) fenced: Arc<AtomicBool>,
     compact_max_spans: usize,
     compact_max_segments: usize,
     segment_tier: SegmentTier,
@@ -68,6 +72,7 @@ pub struct AppState {
     otlp: Arc<otlp::OtlpState>,
     auth: Option<Arc<AuthConfig>>,
     ui_dir: Arc<PathBuf>,
+    pub(crate) background: Arc<BackgroundTasks>,
 }
 
 struct CompactPass {
@@ -92,29 +97,78 @@ struct AuthConfig {
 }
 
 impl AuthConfig {
-    fn insert_tenant(&mut self, tenant: String, token: String, role: Role) {
+    fn insert_admin(&mut self, token: String) -> Result<(), String> {
+        if token.trim().is_empty() {
+            return Err("TRACELAKE_API_TOKEN must not be empty or blank".to_string());
+        }
+        if self.by_token.contains_key(&token) {
+            return Err("admin token also appears in TRACELAKE_TENANT_TOKENS".to_string());
+        }
+        self.admin = Some(token);
+        Ok(())
+    }
+
+    fn insert_tenant(&mut self, tenant: String, token: String, role: Role) -> Result<(), String> {
+        if self.admin.as_deref() == Some(token.as_str()) || self.by_token.contains_key(&token) {
+            return Err(format!("duplicate bearer token for tenant '{tenant}'"));
+        }
         self.by_token.insert(token, (tenant, role));
+        Ok(())
     }
 }
 
-/// Parses `tenant:token` or `tenant:token:read` entries separated by commas.
-fn parse_tenant_tokens(spec: &str) -> AuthConfig {
-    let mut config = AuthConfig::default();
-    for entry in spec.split(',') {
-        let mut parts = entry.trim().splitn(3, ':');
-        let (Some(tenant), Some(token)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if tenant.is_empty() || token.is_empty() {
-            continue;
-        }
-        let role = match parts.next() {
-            Some("read") => Role::Read,
-            _ => Role::Write,
-        };
-        config.insert_tenant(tenant.to_string(), token.to_string(), role);
+/// Parses and validates `tenant:token[:read|write]` entries separated by commas.
+fn parse_tenant_tokens(spec: &str) -> Result<AuthConfig, String> {
+    if spec.trim().is_empty() {
+        return Err("TRACELAKE_TENANT_TOKENS must not be empty or blank".to_string());
     }
-    config
+    let mut config = AuthConfig::default();
+    for (index, entry) in spec.split(',').enumerate() {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            return Err(format!(
+                "TRACELAKE_TENANT_TOKENS entry {} is empty",
+                index + 1
+            ));
+        }
+        let parts: Vec<&str> = entry.split(':').map(str::trim).collect();
+        if !(2..=3).contains(&parts.len()) || parts[..2].iter().any(|part| part.is_empty()) {
+            return Err(format!(
+                "TRACELAKE_TENANT_TOKENS entry '{entry}' must be tenant:token[:read|write]"
+            ));
+        }
+        let tenant = parts[0];
+        tracelake_core::validate_path_segment("tenant_id", tenant)
+            .map_err(|error| format!("invalid tenant in TRACELAKE_TENANT_TOKENS: {error}"))?;
+        let token = parts[1].to_string();
+        let role = match parts.get(2).copied() {
+            None | Some("write") => Role::Write,
+            Some("read") => Role::Read,
+            Some(role) => {
+                return Err(format!(
+                    "TRACELAKE_TENANT_TOKENS: unknown role '{role}' for tenant '{tenant}'; expected read or write"
+                ));
+            }
+        };
+        config.insert_tenant(tenant.to_string(), token, role)?;
+    }
+    Ok(config)
+}
+
+fn validate_auth_config(
+    api_token: Option<&str>,
+    tenant_tokens: Option<&str>,
+) -> Result<(), String> {
+    let mut config = AuthConfig::default();
+    if let Some(token) = api_token {
+        config.insert_admin(token.to_string())?;
+    }
+    if let Some(spec) = tenant_tokens {
+        for (token, (tenant, role)) in parse_tenant_tokens(spec)?.by_token {
+            config.insert_tenant(tenant, token, role)?;
+        }
+    }
+    Ok(())
 }
 
 impl AppState {
@@ -138,8 +192,7 @@ impl AppState {
             reader = reader.with_pack_cache(dir);
         }
         let schemas = Arc::new(PathSchemaCatalog::new(Arc::clone(&store), base_path));
-        warm_search(&reader);
-        Self {
+        let state = Self {
             db,
             store,
             reader,
@@ -148,6 +201,7 @@ impl AppState {
             limits: Arc::new(TenantLimiter::new(limits)),
             metrics: Arc::new(metrics::Metrics::new()),
             compact_lock: Arc::new(tokio::sync::Mutex::new(())),
+            fenced: Arc::new(AtomicBool::new(false)),
             compact_max_spans: DEFAULT_COMPACT_MAX_SPANS,
             compact_max_segments: DEFAULT_COMPACT_MAX_SEGMENTS,
             segment_tier: SegmentTier::Hot,
@@ -156,7 +210,19 @@ impl AppState {
             otlp: Arc::new(otlp::OtlpState::new(otlp::OtlpSettings::default())),
             auth: None,
             ui_dir: Arc::new(PathBuf::from(ui_handler::DEFAULT_UI_DIR)),
-        }
+            background: BackgroundTasks::new(),
+        };
+        warm_search(&state.reader, &state.background);
+        state
+    }
+
+    /// Sets the process-wide request admission limit.
+    pub(crate) fn with_max_concurrent_requests(mut self, maximum: usize) -> Self {
+        self.limits = Arc::new(TenantLimiter::with_max_concurrent_total(
+            self.limits.limits(),
+            maximum,
+        ));
+        self
     }
 
     /// Sets the compaction limits used by every background and manual pass.
@@ -213,37 +279,49 @@ impl AppState {
     /// Requires a bearer token on every route when configured, except the
     /// web viewer's static files under `/ui`. The token is an admin
     /// credential: it may read and write every tenant.
-    pub fn with_api_token(mut self, token: Option<String>) -> Self {
-        let Some(token) = token.filter(|token| !token.is_empty()) else {
-            return self;
+    pub fn with_api_token(self, token: Option<String>) -> Self {
+        self.try_with_api_token(token)
+            .expect("invalid API token configuration")
+    }
+
+    /// Validates and configures the optional global admin bearer token.
+    pub fn try_with_api_token(mut self, token: Option<String>) -> Result<Self, String> {
+        let Some(token) = token else {
+            return Ok(self);
         };
         let mut config = self
             .auth
             .take()
             .map(|auth| (*auth).clone())
             .unwrap_or_default();
-        config.admin = Some(token);
+        config.insert_admin(token)?;
         self.auth = Some(Arc::new(config));
-        self
+        Ok(self)
     }
 
-    /// Adds tenant-scoped tokens from a `tenant:token[:read]` comma-separated
-    /// spec. A token without a role may read and write its tenant; `read` is
-    /// limited to query routes.
-    pub fn with_tenant_tokens(mut self, spec: &str) -> Self {
+    /// Adds tenant-scoped tokens from a validated `tenant:token[:read]`
+    /// comma-separated spec. Panics on invalid input; use
+    /// [`Self::try_with_tenant_tokens`] for environment or other untrusted input.
+    pub fn with_tenant_tokens(self, spec: &str) -> Self {
+        self.try_with_tenant_tokens(spec)
+            .expect("invalid tenant token configuration")
+    }
+
+    /// Validates and adds tenant-scoped tokens without silently disabling auth.
+    /// A token without a role may read and write its tenant; `read` is limited
+    /// to query routes. Empty entries, invalid tenants or roles, and duplicate
+    /// admin or tenant tokens are errors.
+    pub fn try_with_tenant_tokens(mut self, spec: &str) -> Result<Self, String> {
         let mut config = self
             .auth
             .take()
             .map(|auth| (*auth).clone())
             .unwrap_or_default();
-        let parsed = parse_tenant_tokens(spec);
-        for (token, (tenant, role)) in parsed.by_token {
-            config.insert_tenant(tenant, token, role);
+        for (token, (tenant, role)) in parse_tenant_tokens(spec)?.by_token {
+            config.insert_tenant(tenant, token, role)?;
         }
-        if !config.by_token.is_empty() || config.admin.is_some() {
-            self.auth = Some(Arc::new(config));
-        }
-        self
+        self.auth = Some(Arc::new(config));
+        Ok(self)
     }
 
     /// Runs one compaction pass under the shared gate. Manual and background
@@ -439,17 +517,22 @@ impl AppState {
     /// in one line on stderr. A read-only server, and one without a local
     /// segment store, holds no manifest locks and never returns from here.
     pub async fn give_up_manifest_locks_when_fenced(&self) {
-        let Some(local) = &self.local_manifests else {
-            return std::future::pending().await;
-        };
         self.db.fenced().await;
-        local.retire();
-        eprintln!(
-            "another process has opened the hot store as a writer, so this server can write no \
-             more: it stops renewing its manifest locks, which run out within {} ms, and will \
-             not compact again. Stop this server.",
-            local.lease().as_millis()
-        );
+        self.fenced.store(true, Ordering::Release);
+        if let Some(local) = &self.local_manifests {
+            local.retire();
+            eprintln!(
+                "another process has opened the hot store as a writer, so this server can write no \
+                 more: it stops renewing its manifest locks, which run out within {} ms, and will \
+                 not compact again. Stop this server.",
+                local.lease().as_millis()
+            );
+        } else {
+            eprintln!(
+                "another process has fenced this server's hot-store writer; readiness now fails. \
+                 Stop this server."
+            );
+        }
     }
 
     /// The work a writer does once after it starts, in the background: the
@@ -510,14 +593,20 @@ const LOCK_RETRY_MARGIN: Duration = Duration::from_millis(50);
 /// Builds the search structures of every namespace with hot data in the
 /// background once the hot store has loaded, so the first searches after a
 /// start do not pay for them. Nothing happens outside a Tokio runtime.
-fn warm_search(reader: &TraceLakeReader) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+fn warm_search(reader: &TraceLakeReader, background: &Arc<BackgroundTasks>) {
+    if tokio::runtime::Handle::try_current().is_err() {
         return;
-    };
+    }
     let reader = reader.clone();
-    runtime.spawn(async move {
-        if let Err(error) = reader.warm_hot_namespaces().await {
-            eprintln!("search warm-up failed: {error}");
+    let mut cancellation = background.subscribe();
+    background.spawn(async move {
+        tokio::select! {
+            result = reader.warm_hot_namespaces() => {
+                if let Err(error) = result {
+                    eprintln!("search warm-up failed: {error}");
+                }
+            }
+            _ = background::cancelled(&mut cancellation) => {}
         }
     });
 }
@@ -526,6 +615,22 @@ fn warm_search(reader: &TraceLakeReader) {
 /// auth is off or an admin token was used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallerTenant(pub String);
+
+/// Principal authenticated by the bearer-token middleware.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerAuth {
+    /// Authentication is disabled for this server.
+    None,
+    /// The global admin token authorized this request.
+    Admin,
+    /// A tenant-scoped token authorized this request.
+    Tenant {
+        /// Tenant named by the token.
+        tenant_id: String,
+        /// Whether the token's role permits mutations.
+        can_write: bool,
+    },
+}
 
 /// Where a request names the tenant it touches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -653,12 +758,26 @@ fn body_tenant(path: &str, bytes: &[u8]) -> Result<Option<String>, StatusCode> {
         .map(str::to_string))
 }
 
+type AuthError = (StatusCode, axum::Json<ingest_handler::ErrorBody>);
+
+fn auth_error(status: StatusCode) -> AuthError {
+    let error = match status {
+        StatusCode::UNAUTHORIZED => "unauthorized".to_string(),
+        StatusCode::FORBIDDEN => "forbidden".to_string(),
+        _ => status
+            .canonical_reason()
+            .map_or_else(|| "request rejected".to_string(), str::to_ascii_lowercase),
+    };
+    (status, axum::Json(ingest_handler::ErrorBody { error }))
+}
+
 async fn require_token(
     State(state): State<AppState>,
     mut request: Request,
     next: Next,
-) -> Result<Response, StatusCode> {
+) -> Result<Response, AuthError> {
     let Some(auth) = &state.auth else {
+        request.extensions_mut().insert(CallerAuth::None);
         return Ok(next.run(request).await);
     };
     if is_public_path(request.uri().path()) {
@@ -674,7 +793,7 @@ async fn require_token(
         .and_then(|value| value.strip_prefix("Bearer "))
         .map(str::to_string)
     else {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(auth_error(StatusCode::UNAUTHORIZED));
     };
 
     let is_admin = auth
@@ -682,39 +801,44 @@ async fn require_token(
         .as_deref()
         .is_some_and(|admin| tokens_equal(provided.as_bytes(), admin.as_bytes()));
     if is_admin {
+        request.extensions_mut().insert(CallerAuth::Admin);
         return Ok(next.run(request).await);
     }
 
     let Some((tenant, role)) = auth.by_token.get(&provided) else {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(auth_error(StatusCode::UNAUTHORIZED));
     };
     if is_write(&method, &path) && *role == Role::Read {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(auth_error(StatusCode::FORBIDDEN));
     }
 
     match tenant_source(&path) {
         TenantSource::None => {}
-        TenantSource::Global => return Err(StatusCode::FORBIDDEN),
-        TenantSource::Query => check_query_tenant(request.uri(), tenant)?,
+        TenantSource::Global => return Err(auth_error(StatusCode::FORBIDDEN)),
+        TenantSource::Query => check_query_tenant(request.uri(), tenant).map_err(auth_error)?,
         TenantSource::Path => {
-            let actual = path_tenant(&path).ok_or(StatusCode::FORBIDDEN)?;
+            let actual = path_tenant(&path).ok_or_else(|| auth_error(StatusCode::FORBIDDEN))?;
             if actual != tenant {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(auth_error(StatusCode::FORBIDDEN));
             }
         }
         TenantSource::Body => {
             let (parts, body) = request.into_parts();
             let bytes = axum::body::to_bytes(body, MAX_REQUEST_BYTES)
                 .await
-                .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-            let actual = body_tenant(&path, &bytes)?;
+                .map_err(|_| auth_error(StatusCode::PAYLOAD_TOO_LARGE))?;
+            let actual = body_tenant(&path, &bytes).map_err(auth_error)?;
             if actual.as_deref().is_some_and(|actual| actual != tenant) {
-                return Err(StatusCode::FORBIDDEN);
+                return Err(auth_error(StatusCode::FORBIDDEN));
             }
             request = Request::from_parts(parts, Body::from(bytes));
         }
     }
 
+    request.extensions_mut().insert(CallerAuth::Tenant {
+        tenant_id: tenant.clone(),
+        can_write: *role == Role::Write,
+    });
     request
         .extensions_mut()
         .insert(CallerTenant(tenant.clone()));
@@ -748,26 +872,19 @@ fn tokens_equal(left: &[u8], right: &[u8]) -> bool {
 /// actions: `{"auth":"none"|"admin"|"tenant","tenant_id":..,"can_write":..}`.
 /// `auth` is `none` on a server without tokens (everything is allowed). The
 /// token check has already refused a missing or unknown token with 401.
-async fn get_whoami(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> axum::Json<serde_json::Value> {
-    let Some(auth) = &state.auth else {
-        return axum::Json(serde_json::json!({
-            "auth": "none", "tenant_id": null, "can_write": true
-        }));
-    };
-    let provided = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .unwrap_or_default();
-    match auth.by_token.get(provided) {
-        Some((tenant, role)) => axum::Json(serde_json::json!({
-            "auth": "tenant", "tenant_id": tenant, "can_write": *role == Role::Write
-        })),
-        None => axum::Json(serde_json::json!({
+async fn get_whoami(caller: Option<axum::Extension<CallerAuth>>) -> axum::Json<serde_json::Value> {
+    match caller.map(|axum::Extension(caller)| caller) {
+        Some(CallerAuth::Admin) => axum::Json(serde_json::json!({
             "auth": "admin", "tenant_id": null, "can_write": true
+        })),
+        Some(CallerAuth::Tenant {
+            tenant_id,
+            can_write,
+        }) => axum::Json(serde_json::json!({
+            "auth": "tenant", "tenant_id": tenant_id, "can_write": can_write
+        })),
+        Some(CallerAuth::None) | None => axum::Json(serde_json::json!({
+            "auth": "none", "tenant_id": null, "can_write": true
         })),
     }
 }
@@ -1397,6 +1514,12 @@ mod tests {
         )
         .await
         .expect("the old server should learn that it was fenced");
+        let (status, _, body) = call_raw(old_app.clone(), "GET", "/health", None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let health: Value = serde_json::from_slice(&body).expect("health is JSON");
+        assert_eq!(health["reason"], "fenced by another writer");
+        let (status, _, _) = call_raw(old_app.clone(), "GET", "/health/live", None).await;
+        assert_eq!(status, StatusCode::OK);
 
         // The old server compacts no more and renews nothing.
         let lock_before = lock_file();
@@ -1730,6 +1853,187 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    #[test]
+    fn malformed_or_ambiguous_tenant_token_specs_are_rejected() {
+        for spec in [
+            "",
+            "   ",
+            "tenant",
+            ":token",
+            "tenant:",
+            "tenant:   ",
+            "tenant:token,",
+            "tenant:token,,other:token2",
+            "tenant:token:admin",
+            "tenant:token:read:extra",
+            "../tenant:token",
+            "tenant:same,other:same:read",
+        ] {
+            assert!(
+                parse_tenant_tokens(spec).is_err(),
+                "{spec:?} must not disable or weaken authentication"
+            );
+        }
+        assert!(validate_auth_config(Some("same"), Some("tenant:same")).is_err());
+        assert!(validate_auth_config(Some(" "), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn every_non_otlp_mutation_is_read_only_and_changes_no_store_object() {
+        let root = tempfile::tempdir().expect("temp store");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(root.path())
+                .expect("local store opens"),
+        );
+        let writer = tracelake_ingest::TraceLakeDb::open(Arc::clone(&store), "hot")
+            .await
+            .expect("writer opens");
+        let state = AppState::new(writer.clone(), Arc::clone(&store), BASE_PATH);
+        let app = build_router(state.clone());
+        let span = example_span("trace-1", "span-a", 1);
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/spans",
+            Some(json!({ "spans": [span.clone()] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let schema = json!({
+            "version": 1,
+            "table": "findings",
+            "primary_key": "id",
+            "fields": [{ "name": "id", "field_type": "string", "required": true }]
+        });
+        let (status, _) = call(
+            app.clone(),
+            "PUT",
+            "/v1/tables/tenantid-1/default/findings/schema",
+            Some(schema),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        writer.close().await.expect("writer closes");
+        drop((app, state, writer));
+
+        let reader = tracelake_ingest::TraceLakeDb::open_read_only(Arc::clone(&store), "hot")
+            .await
+            .expect("reader opens");
+        let app = build_router(AppState::new(reader, Arc::clone(&store), BASE_PATH));
+        // Opening SlateDB's read-only reader writes its checkpoint manifest;
+        // snapshot after the reader is open so this checks only the routes.
+        let before = snapshot_files(root.path());
+        let changed_schema = json!({
+            "version": 2,
+            "table": "findings",
+            "primary_key": "id",
+            "fields": [{ "name": "id", "field_type": "i64", "required": true }]
+        });
+        let writes = [
+            (
+                "POST",
+                "/v1/spans".to_string(),
+                Some(json!({ "spans": [span] })),
+            ),
+            (
+                "DELETE",
+                "/v1/traces/tenantid-1/default/trace-1".to_string(),
+                None,
+            ),
+            (
+                "POST",
+                "/v1/retention".to_string(),
+                Some(
+                    json!({ "tenant_id": "tenantid-1", "namespace": "default", "before": "2030-01-01T00:00:00Z" }),
+                ),
+            ),
+            (
+                "PUT",
+                "/v1/namespaces/tenantid-1/default/schema".to_string(),
+                Some(json!({ "paths": { "attributes.user": { "field_type": "string" } } })),
+            ),
+            (
+                "PUT",
+                "/v1/tables/tenantid-1/default/findings/schema".to_string(),
+                Some(changed_schema),
+            ),
+            (
+                "POST",
+                "/v1/tables/tenantid-1/default/findings/records".to_string(),
+                Some(json!({ "records": [{ "id": "record-1" }] })),
+            ),
+            (
+                "DELETE",
+                "/v1/tables/tenantid-1/default/findings/records/record-1".to_string(),
+                None,
+            ),
+            (
+                "POST",
+                "/v1/evals".to_string(),
+                Some(
+                    json!({ "tenant_id": "tenantid-1", "namespace": "evals", "log": eval_log_fixture() }),
+                ),
+            ),
+            ("POST", "/v1/compact".to_string(), None),
+        ];
+        for (method, uri, body) in writes {
+            let (status, body) = call(app.clone(), method, &uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{method} {uri}: {body}"
+            );
+            assert_eq!(
+                body["error"], "hot store is read-only in this process",
+                "{method} {uri}"
+            );
+        }
+        let after = snapshot_files(root.path());
+        let changed: Vec<_> = after
+            .keys()
+            .filter(|key| before.get(*key) != after.get(*key))
+            .chain(before.keys().filter(|key| !after.contains_key(*key)))
+            .map(|key| key.display().to_string())
+            .collect();
+        assert_eq!(
+            after, before,
+            "no object changed; changed paths: {changed:?}"
+        );
+        let (status, _) = call(app, "GET", "/v1/traces/tenantid-1/default/trace-1", None).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the original trace remains readable"
+        );
+    }
+
+    fn snapshot_files(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        fn visit(
+            root: &std::path::Path,
+            directory: &std::path::Path,
+            files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            for entry in std::fs::read_dir(directory).expect("store directory reads") {
+                let path = entry.expect("directory entry reads").path();
+                if path.is_dir() {
+                    visit(root, &path, files);
+                } else {
+                    files.insert(
+                        path.strip_prefix(root)
+                            .expect("path is under store root")
+                            .into(),
+                        std::fs::read(path).expect("store file reads"),
+                    );
+                }
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        visit(root, root, &mut files);
+        files
+    }
+
     #[tokio::test]
     async fn bearer_token_is_required_when_configured() {
         let state = test_state()
@@ -1754,6 +2058,29 @@ mod tests {
             .expect("request should build");
         let response = app.oneshot(request).await.expect("request should complete");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn auth_failures_use_the_json_error_envelope() {
+        let app = build_router(
+            test_state()
+                .await
+                .with_tenant_tokens("tenantid-1:reader:read"),
+        );
+        let (status, headers, body) = call_raw(app.clone(), "GET", "/v1/namespaces", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(header(&headers, "content-type"), "application/json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("error is JSON"),
+            json!({ "error": "unauthorized" })
+        );
+        let (status, headers, body) = call_raw(app, "POST", "/v1/spans", Some("reader")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(header(&headers, "content-type"), "application/json");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("error is JSON"),
+            json!({ "error": "forbidden" })
+        );
     }
 
     #[tokio::test]
@@ -1971,6 +2298,33 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn invalid_eval_samples_do_not_publish_their_schema() {
+        let app = build_router(test_state().await);
+        let mut log = eval_log_fixture();
+        log["samples"][0]["id"] = json!({ "not": "a scalar id" });
+        let (status, _) = call(
+            app.clone(),
+            "POST",
+            "/v1/evals",
+            Some(json!({
+                "tenant_id": "tenantid-1",
+                "namespace": "invalid-evals",
+                "log": log
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(
+            app,
+            "GET",
+            "/v1/tables/tenantid-1/invalid-evals/inspect_ai_samples/schema",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

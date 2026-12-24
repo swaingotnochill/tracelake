@@ -11,12 +11,14 @@ Companion research: [formal-verification-brief.md](research/formal-verification-
 
 ## 1. The three tiers
 
-Every operation we own sits in exactly one tier. A claim of "verified" must
-always name the tier.
+Every covered item names its verification tier and supporting evidence. A Kani
+harness by itself is not a completed proof: PROVEN requires a completed Kani
+run for that harness within the stated bounds; the CI workflow supplies that
+evidence on core and query changes.
 
 | Tier | Meaning | Tools | Trust level |
 |------|---------|-------|-------------|
-| **PROVEN** | Holds for **all** inputs within documented bounds (loop unwinds). No panic, no UB, functional law. | Kani (`#[cfg(kani)] mod verify` in the source file) | Highest — counterexample-free by construction |
+| **PROVEN** | Holds for **all** inputs within documented bounds (loop unwinds), established by a completed counterexample-free Kani run. | Kani (`#[cfg(kani)] mod verify` in the source file) | Highest — model-checked within stated bounds |
 | **PROPERTY** | Holds for hundreds of randomized, shrunk cases; regressions are pinned via committed seed files. | proptest (`tests/prop_*.rs`, `src/search/verification.rs`) | High — bugs in practice |
 | **INTEGRATION** | Behavior checked end-to-end on concrete scenarios. | `#[tokio::test]` suites + router-level HTTP tests | Normal test trust |
 
@@ -50,6 +52,8 @@ catches that. That is the boundary, stated plainly.
 | segment storage tier | INTEGRATION | a compactor configured for a tier records it on the published segment and the manifest rereads it | `compactor.rs` `published_segments_record_their_storage_tier` |
 | `TracePack::read_trace` / `trace_ids` | PROVEN + PROPERTY | only requested block decoded; sorted ids | same |
 | `segment::*` manifest types | PROPERTY | JSON round-trip equality; `next_segment_number` law; `segment_id` formatting (exhaustive 0..=999_999) | `tests/prop_segment.rs` |
+| `namespace_stats::NamespaceStats` keys, codec and merge | KANI HARNESS (merge laws) + PROPERTY | encode/decode round-trip and total decoding; merge is associative, commutative and has the default identity; counts and ceilings fold exactly; Kani checks the three merge laws | `namespace_stats.rs::verify`, `tests/prop_namespace_stats.rs`, `tests/prop_key.rs` |
+| `trace_summary::SummaryTable` build, merge and codec | PROPERTY + INTEGRATION | generated layered spans match an independent summary reference after build, merge and encode/decode; duplicate ids, roots, previews and derived values are covered; corruption tests reject invalid summaries without panics | `tests/prop_trace_summary.rs`, `trace_summary` unit tests |
 | `query::merge_spans` | PROVEN + PROPERTY | L1 empty→empty; L2 sorted output; L3 last-layer-wins; L4 no-loss/no-spurious; L5 idempotence. Uses a deterministic hasher (`BuildHasherDefault<DefaultHasher>`) — OS-seeded `RandomState` is unprovable under Kani and made merges unreproducible | `merge.rs::verify`, `tests/prop_merge.rs` |
 | `query::stats_may_overlap` | PROPERTY | prune soundness (never skips a possibly-matching segment) | `src/search/verification.rs` — Kani blocked: chrono `DateTime` has no symbolic construction; would need an i64-ns core extraction |
 | `query::span_matches` | PROPERTY | per-filter exactness; unset filters always match; completeness | same |
@@ -72,7 +76,7 @@ catches that. That is the boundary, stated plainly.
 | `query::PathFilter` validation and scopes | PROPERTY + INTEGRATION | span/root/any/all/trace semantics, in and contains operators, invalid paths and values, segment-bound pruning, index candidates, and fallback for root/all/trace/negation | `path_filter.rs` tests |
 | path-filtered search | INTEGRATION | the same filter returns the same trace from hot and compacted sources; invalid filters fail before reading | `search.rs` tests |
 | path-filtered span aggregation | INTEGRATION | hot spans are included without a filter; a path filter returns only spans of matching traces from hot and compacted sources; indexed single-span predicates read matching rows from segment `.columns` without trace-pack payload reads or unrelated segment column reads, including multi-segment and hot+cold layered traces with newest-copy matching; scope/text filters keep the exact pack fallback and dedupe, deletion, and pruning stay exact | `aggregate.rs` tests, `tests/filtered_aggregate_columns.rs` |
-| layered search without trace packs | INTEGRATION | after deleting every segment's trace pack, layered corpus searches over status, model, tag, span type, root prefix, time, latency/cost, score, text index, and path-indexed filters match the reference oracle | `tests/trace_search.rs::layered_searches_do_not_read_trace_packs` |
+| layered search without trace packs | INTEGRATION + DIFFERENTIAL | after deleting every segment's trace pack, layered corpus searches over status, model, tag, span type, root prefix, time, latency/cost, score, text index, and path-indexed filters match the reference oracle; fixed-seed full-read and needed-read engines also agree in hot, compacted, mixed and recompacted states | `tests/trace_search.rs::layered_searches_do_not_read_trace_packs`, `search/differential.rs` |
 | path text predicate | INTEGRATION | token matching across a path matches the expected trace; a single-token attributes predicate uses the segment JSON index and other shapes fall back to the exact span set | `path_filter.rs` test, `text_indexer.rs` JSON path test, `search.rs` path-text test |
 | path projection | INTEGRATION | `include_paths` returns deduplicated span values and derived trace values on the summary | `search.rs` projection test |
 | path declaration | INTEGRATION | `PUT .../schema` stores a declaration, a declared type survives observation as a conflict, and an invalid root is rejected | `path_schema_catalog.rs` tests, server e2e |
@@ -83,10 +87,10 @@ catches that. That is the boundary, stated plainly.
 | bearer authentication | INTEGRATION | with `TRACELAKE_API_TOKEN` set, a request without the bearer token gets 401 and the matching token reaches the handler | server `bearer_token_is_required_when_configured` |
 | tenant authorization | INTEGRATION | tenant tokens reach only their own path and body tenant; read tokens cannot write; tenant tokens cannot compact across tenants; admin tokens reach every tenant | server `tenant_tokens_are_scoped_to_their_tenant_and_role`, `tenant_tokens_cannot_write_another_tenants_body`, `an_admin_token_reaches_every_tenant` |
 | read-only hot handle | INTEGRATION | a reader opens the hot store, reads flushed spans, and rejects a write with `ReadOnly` | `db.rs` read-only test |
-| bounded compaction | INTEGRATION | segments split at trace boundaries, one pass publishes at most the configured segment count, and later passes continue from the per-chunk watermark | `compactor.rs` bounded test |
+| bounded compaction | INTEGRATION | segments split at trace boundaries, one pass publishes at most the configured segment count, and later passes compact the remaining hot keys without a per-chunk watermark | `compactor.rs` bounded test |
 | tombstone lifecycle | INTEGRATION | after the deleted segment is rewritten and no hot copy remains, the manifest tombstone is removed and the segment is dropped | `compactor.rs` tombstone test |
 | compaction lifecycle state machine | INTEGRATION (DST) | every legal phase path, illegal transition, duplicate idempotence, crash resume, and bounds; deterministic simulator over 256 seeds with retry/backoff, stale manifest publish, and hot-delete-before-publish faults checks safety, liveness, and trace-hash determinism; run `cargo run -p tracelake-compact --example lifecycle_sim -- --seed 42 --ticks-max 160` | `lifecycle.rs` tests, `tests/lifecycle_dst.rs` |
-| `record_pack::encode/decode_record_pack` | PROVEN (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
+| `record_pack::encode/decode_record_pack` | KANI HARNESS (decoder totality) + PROPERTY (round-trip, projection, evolution) | any single ASCII corruption with the checksum restamped either errors or walks the directory without panicking; exact round-trip and projection on random schemas and records; an older pack reads under a schema that adds a field; a type change converts when the value allows it and errors otherwise; arbitrary bytes never panic the reader. The Kani harness is proof evidence only when its run completes successfully | `record_pack.rs::verify`, `tests/prop_record_pack.rs` |
 | `query::record_matches` | PROPERTY | `and` and `or` follow their laws; `ge` equals `eq` or `gt`; `le` equals `eq` or `lt`; absent and null fields never match a comparison | `src/record_query/verification.rs` |
 | `query::record_stats_may_match` | PROPERTY | prune soundness: if a segment is pruned, no record it held satisfies the filter | same |
 | `schema::TableSchema::evolve` / `type_changes` / `normalize` / `fill_defaults` / `same_shape` | PROPERTY | adding an optional field evolves, adding a required field only with a default, a type change is reported for migration, coercion covers the supported matrix, defaults fill absent and null values only | `tests/prop_schema.rs`, `schema.rs` tests |
@@ -165,8 +169,9 @@ non-blocking) on `tracelake-core`.
   this is deliberate, not a coverage cut. Remaining heavy solves
   (timestamp round-trip/ordering, merge L3/L4, pack corruption) run in the
   CI kani job on x86_64; local Apple-Silicon CBMC is several times slower.
-- Fuzzing (cargo-fuzz targets over the three parsers) and Miri CI are
-  planned; Miri is insurance — the codebase has no `unsafe` today.
+- Fuzzing with `cargo-fuzz` targets over the three parsers is planned. Miri
+  already runs in CI on `tracelake-core` as a non-blocking nightly job; it is
+  insurance because the codebase has no `unsafe` today.
 - `summarize_trace` deserves direct PROPERTY-tier coverage once search
   summaries stabilize.
 - The path grammar, JSON extraction, namespace path schema, and path-index
@@ -185,13 +190,13 @@ non-blocking) on `tracelake-core`.
   deleted trace or record id is not reused.
 - The hot text index is cached with bounded deltas; the benchmark measures the
   compacted text index, not hot-index build time.
-- A path-filtered span aggregate reads projected candidate rows from segment
-  `.columns` for a single span-scoped predicate over an indexed attributes
-  path when matching traces are cold and live in one segment. Hot copies,
-  multi-segment traces, and predicates needing span attributes (root/all/trace
-  scopes, text, contains, negation) still hydrate from trace packs and build a
-  temporary batch. On the small benchmark corpus in-memory DataFusion setup
-  dominates, so the measured win is modest (12.7% smoke, 2.6% D1).
+- Indexed single-span `attributes.*` predicates in path-filtered span
+  aggregation read projected candidate rows from segment `.columns` and the hot
+  Parquet batch across hot-only, cold single/multi-segment, and hot+cold layouts.
+  Unsupported scopes and operators, and legacy segments without a summary or
+  path index, hydrate matching traces from packs and build a temporary batch.
+  The small-benchmark comparison remains dominated by in-memory DataFusion
+  setup; it does not establish the cost of every current layout.
 - The span and record Kani harnesses are the only decoder proofs; the
   DataFusion SQL generation and Parquet writing are INTEGRATION tier.
 - The record pack Kani harness (`record_pack.rs::verify`) exists and the

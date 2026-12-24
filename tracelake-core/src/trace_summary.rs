@@ -21,9 +21,10 @@
 //!   parent_span_id is not a span of the trace. None of those (a cycle) → the
 //!   earliest span.
 //! - start_time = min span start_time. end_time = max span end_time over
-//!   spans that have one (null if none). duration = end_time − start_time
-//!   (null if end_time is null). The root's duration = root.end − root.start
-//!   (null if unfinished).
+//!   spans that have one (null if none). duration = end_time − start_time,
+//!   saturating at the i64 bounds for extreme timestamps (null if end_time is
+//!   null). The root's duration = root.end − root.start with the same
+//!   saturation (null if unfinished).
 //! - status = worst span status: error > timeout > ok. The root's status is
 //!   the root span's own status.
 //! - span_count; error_count = spans with status error.
@@ -272,7 +273,7 @@ pub struct RootSpan {
     pub status: Status,
     pub start_ns: i64,
     pub end_ns: Option<i64>,
-    /// root.end − root.start; `None` if unfinished.
+    /// root.end − root.start, saturating at the i64 bounds; `None` if unfinished.
     pub duration_ns: Option<i64>,
     /// `None` only when the previews were not computed for this span.
     pub previews: Option<SpanPreviews>,
@@ -478,18 +479,20 @@ impl SummaryTable {
         self.preview_values.get(found)
     }
 
-    /// Trace duration in nanoseconds (end − start), `None` if unfinished.
+    /// Trace duration in nanoseconds (end − start), saturating at the i64
+    /// bounds; `None` if unfinished.
     pub fn trace_duration_ns(&self, trace: u32) -> Option<i64> {
         let index = trace as usize;
         let end = (*self.traces.end_ns.get(index)?)?;
-        Some(end - *self.traces.start_ns.get(index)?)
+        Some(end.saturating_sub(*self.traces.start_ns.get(index)?))
     }
 
-    /// Span duration in nanoseconds (end − start), `None` if unfinished.
+    /// Span duration in nanoseconds (end − start), saturating at the i64
+    /// bounds; `None` if unfinished.
     pub fn span_duration_ns(&self, span: u32) -> Option<i64> {
         let index = span as usize;
         let end = (*self.spans.end_ns.get(index)?)?;
-        Some(end - *self.spans.start_ns.get(index)?)
+        Some(end.saturating_sub(*self.spans.start_ns.get(index)?))
     }
 
     /// A trace's value for score `name_id` (the max over its spans).

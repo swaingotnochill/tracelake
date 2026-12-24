@@ -90,6 +90,11 @@ impl<K: Eq + Hash + Clone, V> ByteLru<K, V> {
     /// Stores a value of `bytes` size, evicting older entries as needed.
     pub fn insert(&self, key: K, value: Arc<V>, bytes: usize) {
         let mut state = self.lock();
+        if self.budget == 0 {
+            state.slots.clear();
+            state.used_bytes = 0;
+            return;
+        }
         state.clock += 1;
         let last_used = state.clock;
         if let Some(old) = state.slots.insert(
@@ -307,6 +312,15 @@ mod tests {
         cache.insert(2, Arc::new(9), 2);
         assert_eq!(cache.used_bytes(), 2);
         assert!(!cache.is_empty());
+    }
+
+    #[test]
+    fn a_zero_byte_budget_disables_caching() {
+        let cache: ByteLru<&str, u32> = ByteLru::new(0);
+        cache.insert("a", Arc::new(1), 1);
+        assert!(cache.is_empty());
+        assert_eq!(cache.used_bytes(), 0);
+        assert!(cache.get(&"a").is_none());
     }
 
     #[test]

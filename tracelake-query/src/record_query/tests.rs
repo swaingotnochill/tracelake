@@ -361,6 +361,19 @@ async fn limits_and_ordering_are_deterministic() {
         ids,
         vec![&json!("sample-0"), &json!("sample-1"), &json!("sample-2")]
     );
+    let zero = reader
+        .query_records(
+            "tenant-1",
+            "default",
+            "eval_samples",
+            &RecordQuery {
+                limit: 0,
+                ..RecordQuery::default()
+            },
+        )
+        .await
+        .expect("zero follows the aggregate limit convention");
+    assert_eq!(zero.records.len(), 1);
 }
 
 #[tokio::test]

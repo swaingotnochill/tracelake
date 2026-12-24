@@ -273,21 +273,30 @@ the second one published; the spans it was compacting stay in its hot store.
 - A schema change that alters a field type rewrites the table inside the
   request and writes the schema file after the rewrite is published. A kill
   between the two leaves segments of the new type under the old registered
-  schema until the same `PUT .../schema` is sent again.
+  schema until the same `PUT .../schema` is sent again. The schema write is a
+  conditional update of the version read before migration, so a concurrent
+  schema update is rejected rather than overwritten; the caller must resolve
+  this conflict against the registered schema.
 
 ## Object stores
 
-On S3, GCS and the in-memory test store nothing changed: a publish is a
-conditional PUT against the manifest version that was read, and a stale writer
-is rejected. There is no lock file, and the orphan cleaner does not run.
+On S3, GCS and the in-memory test store a publish is a conditional PUT
+against the manifest version that was read, and a stale writer is rejected.
+There is no lock file, and the orphan cleaner does not run. The supported
+topology remains one compactor per namespace, which avoids duplicate uploads
+and orphaned objects.
 
-There are no staged names there either: segment files are written under their
-final names. The conditional PUT keeps two compactors' manifests apart, not
-their files. Two compactors that work in one namespace at the same time write
-the files of the same segment number under the same names, and the one whose
-publish is rejected can have written over files the other has published. This
-is as it was before this work and was not changed: run one compactor per
-namespace on an object store.
+Every compaction attempt also has its own token. A segment file is uploaded as
+`<segment number>.<extension>.<token>` and that unique, permanent name is what
+the manifest names. There is no staged rename or copy after upload. If two
+compactors choose the same segment number, their objects have different paths;
+the conditional manifest PUT selects one and the other's objects are never
+published. In particular, a rejected writer cannot overwrite bytes the
+published manifest names. The InMemory regression test
+`stale_object_store_writer_cannot_overwrite_published_segment_files` completes
+the stale writer only after the first publish and verifies every published
+object byte-for-byte afterwards. Objects left by rejected or interrupted
+attempts are not cleaned by the local-store orphan cleaner.
 
 ## The orphan cleaner
 
@@ -433,7 +442,8 @@ One reuse remains, on purpose: a pass killed before its publish, or inside
 it, leaves files of a number that no manifest ever named. No reader has seen
 those files, and the next pass uses the same number again. On a local store
 its files replace, by the renames of its publish, any that a killed publish
-left under final names; on an object store they are written over them.
+left under final names. On an object store the next attempt uses a fresh token
+in every final path instead of overwriting the previous attempt's objects.
 
 ## The hot store
 

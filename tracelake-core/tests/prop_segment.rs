@@ -254,7 +254,7 @@ proptest! {
         let expected = distinct.last().map_or(1, |max| max + 1);
 
         let mut m = SegmentManifest::new("tenant-1", "default");
-        prop_assert_eq!(m.next_segment_number(), 1, "empty manifest starts at 1");
+        prop_assert_eq!(m.next_segment_number(), Ok(1), "empty manifest starts at 1");
 
         for number in &distinct {
             m.segments.push(SegmentEntry {
@@ -267,7 +267,7 @@ proptest! {
                 record_stats: None,
             });
         }
-        prop_assert_eq!(m.next_segment_number(), expected);
+        prop_assert_eq!(m.next_segment_number(), Ok(expected));
 
         // Junk ids (unparseable suffixes) leave the numbering unchanged.
         let junk_ids: Vec<String> = junk
@@ -285,7 +285,7 @@ proptest! {
                 record_stats: None,
             });
         }
-        prop_assert_eq!(m.next_segment_number(), expected);
+        prop_assert_eq!(m.next_segment_number(), Ok(expected));
     }
 
     /// M-ONCE: a segment number is given out once. Each step is one
@@ -311,7 +311,9 @@ proptest! {
                 }
             }
             for _ in 0..added {
-                let number = m.next_segment_number();
+                let number = m
+                    .next_segment_number()
+                    .expect("bounded generated segment numbers advance");
                 prop_assert!(given.insert(number), "number {} was given out twice", number);
                 m.segments.push(SegmentEntry {
                     segment_id: segment_id(number),
@@ -327,7 +329,7 @@ proptest! {
 
             let highest = given.last().copied().unwrap_or(0);
             prop_assert_eq!(m.highest_segment_number, highest);
-            prop_assert_eq!(m.next_segment_number(), highest + 1);
+            prop_assert_eq!(m.next_segment_number(), Ok(highest + 1));
         }
     }
 }

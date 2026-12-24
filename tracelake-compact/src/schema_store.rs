@@ -1,6 +1,9 @@
 use crate::compactor::CompactError;
 use crate::manifest_lock::LocalManifests;
-use slatedb::object_store::{ObjectStore, path::Path};
+use crate::manifest_writer::ManifestHold;
+use slatedb::object_store::{
+    Error as ObjectStoreError, ObjectStore, PutMode, PutOptions, UpdateVersion, path::Path,
+};
 use std::sync::Arc;
 use tracelake_core::TableSchema;
 
@@ -23,16 +26,69 @@ pub async fn read_schema(
     table: &str,
 ) -> Result<Option<TableSchema>, CompactError> {
     crate::validate_location(tenant_id, namespace, Some(table))?;
+    read_schema_state(store, base_path, tenant_id, namespace, table)
+        .await
+        .map(|state| state.map(|(schema, _)| schema))
+}
+
+/// Reads a schema together with the object version its next update must name.
+async fn read_schema_state(
+    store: &Arc<dyn ObjectStore>,
+    base_path: &str,
+    tenant_id: &str,
+    namespace: &str,
+    table: &str,
+) -> Result<Option<(TableSchema, UpdateVersion)>, CompactError> {
+    crate::validate_location(tenant_id, namespace, Some(table))?;
     let path = schema_path(base_path, tenant_id, namespace, table);
 
     match store.get(&Path::from(path.as_str())).await {
         Ok(result) => {
+            let version = UpdateVersion {
+                e_tag: result.meta.e_tag.clone(),
+                version: result.meta.version.clone(),
+            };
             let bytes = result.bytes().await?;
             let schema: TableSchema = serde_json::from_slice(&bytes)?;
             schema.validate_shape()?;
-            Ok(Some(schema))
+            Ok(Some((schema, version)))
         }
         Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Writes one schema conditionally. Without a local hold, unsupported
+/// conditional updates are errors rather than an unsafe unconditional write.
+async fn write_schema_version(
+    store: &Arc<dyn ObjectStore>,
+    path: &str,
+    schema: &TableSchema,
+    version: Option<UpdateVersion>,
+    local_hold: bool,
+) -> Result<(), CompactError> {
+    let bytes = serde_json::to_vec(schema)?;
+    let options = PutOptions {
+        mode: version.map_or(PutMode::Create, PutMode::Update),
+        ..PutOptions::default()
+    };
+    let location = Path::from(path);
+    match store
+        .put_opts(&location, bytes.clone().into(), options)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(ObjectStoreError::Precondition { .. } | ObjectStoreError::AlreadyExists { .. }) => {
+            Err(CompactError::SchemaConflict {
+                table: schema.table.clone(),
+            })
+        }
+        Err(ObjectStoreError::NotImplemented) if local_hold => {
+            // LocalManifests serializes every schema writer and compaction in
+            // this directory, so this plain write cannot race another writer.
+            store.put(&location, bytes.into()).await?;
+            Ok(())
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -66,21 +122,26 @@ pub async fn put_schema_with(
 ) -> Result<TableSchema, CompactError> {
     schema.validate_shape()?;
     crate::validate_location(tenant_id, namespace, Some(&schema.table))?;
-
-    let next = match read_schema(store, base_path, tenant_id, namespace, &schema.table).await? {
+    let hold =
+        ManifestHold::take(local, base_path, tenant_id, namespace, Some(&schema.table)).await?;
+    let current = read_schema_state(store, base_path, tenant_id, namespace, &schema.table).await?;
+    #[cfg(test)]
+    tokio::task::yield_now().await;
+    let (next, version) = match current {
         None => {
             let mut first = schema.clone();
             first.version = 1;
-            first
+            (first, None)
         }
-        Some(existing) => {
+        Some((existing, version)) => {
             if existing.same_shape(schema) {
                 return Ok(existing);
             }
-
             existing.evolve(schema)?;
             let mut next = schema.clone();
-            next.version = existing.version + 1;
+            next.version = existing.version.checked_add(1).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "schema version overflow")
+            })?;
 
             if !existing.type_changes(schema).is_empty() {
                 let mut compactor = crate::record_compactor::RecordCompactor::new(
@@ -91,18 +152,15 @@ pub async fn put_schema_with(
                     compactor = compactor.with_local_manifests(local.clone());
                 }
                 compactor
-                    .migrate(tenant_id, namespace, &next.table, &next)
+                    .migrate_held(tenant_id, namespace, &next.table, &next, &hold)
                     .await?;
             }
-
-            next
+            (next, Some(version))
         }
     };
 
     let path = schema_path(base_path, tenant_id, namespace, &next.table);
-    let bytes = serde_json::to_vec(&next)?;
-    store.put(&Path::from(path.as_str()), bytes.into()).await?;
-
+    write_schema_version(store, &path, &next, version, hold.local().is_some()).await?;
     Ok(next)
 }
 
@@ -124,6 +182,50 @@ mod tests {
 
     fn store() -> Arc<dyn ObjectStore> {
         Arc::new(InMemory::new())
+    }
+
+    #[tokio::test]
+    async fn concurrent_schema_updates_reject_the_stale_writer() {
+        let store = store();
+        put_schema(&store, "base", "tenant-1", "default", &notes_schema())
+            .await
+            .expect("first put should succeed");
+        let evolve = |field| {
+            TableSchema::builder("notes")
+                .field("id", FieldType::String)
+                .field("body", FieldType::String)
+                .field(field, FieldType::String)
+                .primary_key("id")
+                .build()
+                .unwrap()
+        };
+        let author = evolve("author");
+        let editor = evolve("editor");
+        let (first, second) = tokio::join!(
+            put_schema(&store, "base", "tenant-1", "default", &author),
+            put_schema(&store, "base", "tenant-1", "default", &editor),
+        );
+
+        let outcomes = [first, second];
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|result| matches!(result, Err(CompactError::SchemaConflict { .. })))
+                .count(),
+            1,
+            "exactly one stale writer is rejected: {outcomes:?}"
+        );
+        let winner = outcomes
+            .into_iter()
+            .find_map(Result::ok)
+            .expect("one update wins");
+        assert_eq!(winner.version, 2);
+        assert_eq!(
+            read_schema(&store, "base", "tenant-1", "default", "notes")
+                .await
+                .unwrap(),
+            Some(winner)
+        );
     }
 
     #[tokio::test]

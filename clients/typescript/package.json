@@ -1,8 +1,15 @@
 {
   "name": "@tracelake/client",
   "version": "0.1.0",
-  "description": "TypeScript SDK and CLI helpers for the TraceLake HTTP API",
+  "description": "TypeScript SDK for the TraceLake HTTP API",
   "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/swaingotnochill/tracelake.git",
+    "directory": "clients/typescript"
+  },
+  "homepage": "https://github.com/swaingotnochill/tracelake/tree/main/clients/typescript#readme",
+  "bugs": "https://github.com/swaingotnochill/tracelake/issues",
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -17,7 +24,8 @@
   },
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "generate": "openapi-ts",

@@ -1,8 +1,10 @@
 # Gap analysis: TraceLake against SmithDB and Brainstore
 
 Written at the alpha milestone on 2026-10-31. Sources are the vendor
-architecture posts listed at the end. This is a dated assessment; current state,
-closed gaps, and deployment instructions are in
+architecture posts listed at the end. This is a dated snapshot: “today”,
+“current”, and the gaps below describe the repository as of 2026-10-31, not
+its later feature set. Current state, closed gaps, and deployment instructions
+are in
 [release.md](../release.md) and [deploy.md](../deploy.md).
 
 ## What each system is
@@ -22,7 +24,7 @@ schema.
 
 ## Where TraceLake stands
 
-| Capability | TraceLake today | SmithDB | Brainstore |
+| Capability | TraceLake at the 2026-10-31 snapshot | SmithDB | Brainstore |
 |------------|-----------------|---------|------------|
 | Object storage as truth | Yes, local, S3, or GCS through `object_store`; S3 smoke-tested against an emulator | Yes | Yes |
 | Hot write buffer | SlateDB LSM | LSM | Object-store WAL plus memory |

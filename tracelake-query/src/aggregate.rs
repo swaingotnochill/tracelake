@@ -13,11 +13,12 @@ use serde_json::Value;
 use slatedb::object_store::path::Path;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tempfile::TempDir;
-use tracelake_compact::{
-    build_record_batch, build_span_batch, encode_parquet, read_record_manifest,
-};
+use tracelake_compact::read_record_manifest;
+#[cfg(test)]
+use tracelake_compact::{build_span_batch, encode_parquet};
 use tracelake_core::{
-    FieldType, NamespaceSchema, PathType, SegmentEntry, SegmentFileKind, Span, TableSchema,
+    FieldType, NamespaceSchema, PathColumn, PathIndex, PathType, SegmentEntry, SegmentFileKind,
+    Span, TableSchema,
 };
 
 use crate::merge::merge_spans;
@@ -26,6 +27,11 @@ use crate::trace_fetch::{QueryError, TraceLakeReader, deleted_ids};
 use crate::trace_search::layers::LayerIndex;
 
 pub const DEFAULT_AGGREGATE_LIMIT: usize = 100;
+/// Total encoded segment bytes plus hot Arrow memory one aggregate may read.
+const MAX_AGGREGATE_INPUT_BYTES: u64 = 512 * 1024 * 1024;
+/// Total rows across segment files and hot batches one aggregate may read.
+const MAX_AGGREGATE_ROWS: usize = 5_000_000;
+const _: () = assert!(MAX_AGGREGATE_INPUT_BYTES > 0 && MAX_AGGREGATE_ROWS > 0);
 /// Most trace ids written as an `IN` list in a segment query. Larger sets use
 /// a registered candidate table instead of growing the SQL text without bound.
 const MAX_LITERAL_TRACE_IDS: usize = 128;
@@ -39,6 +45,8 @@ pub struct AggregateRequest {
     /// Optional custom-path filter. Supported for span aggregation only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<PathFilter>,
+    /// Maximum number of groups returned. Effective limits are clamped to
+    /// `1..=1000`, so zero means one.
     #[serde(default = "default_limit")]
     pub limit: usize,
 }
@@ -137,7 +145,7 @@ pub struct AggregateResult {
 
 struct AggregateInput {
     files: Vec<String>,
-    hot_parquet: Vec<Vec<u8>>,
+    hot_batches: Vec<RecordBatch>,
     scanned_segments: u64,
     pruned_segments: u64,
     /// Identity columns of a row. Of the rows with one identity the newest
@@ -153,6 +161,8 @@ struct AggregateInput {
     /// aggregate. Used when a path filter already proved the matching traces
     /// and the segment columns can answer the aggregate directly.
     include_traces: Option<BTreeSet<String>>,
+    /// Record defaults used when an older segment lacks a declared column.
+    record_defaults: Option<TableSchema>,
 }
 
 impl TraceLakeReader {
@@ -187,21 +197,23 @@ impl TraceLakeReader {
                     .map(|manifest| column_paths(&manifest.segments))
                     .unwrap_or_default();
                 let deleted = deleted_ids(hot_deleted, manifest.as_ref());
-                let hot_parquet = if hot_records.is_empty() {
+                let hot_batches = if hot_records.is_empty() {
                     Vec::new()
                 } else {
-                    vec![encode_parquet(&build_record_batch(schema, &hot_records)?)?]
+                    let hot_records = normalize_hot_records(schema, hot_records)?;
+                    vec![hot_record_batch(schema, &hot_records)?]
                 };
 
                 self.aggregate_files(
                     AggregateInput {
                         files,
-                        hot_parquet,
+                        hot_batches,
                         scanned_segments: 0,
                         pruned_segments: 0,
                         dedupe_key: Some(vec![schema.primary_key.clone()]),
                         dedupe_order: None,
                         include_traces: None,
+                        record_defaults: Some(schema.clone()),
                     },
                     request,
                     columns,
@@ -303,17 +315,18 @@ impl TraceLakeReader {
                     pruned_segments: pruned,
                 });
             }
-            let parquet = encode_parquet(&build_span_batch(&spans)?)?;
+            let batch = hot_span_batch(&spans, columns)?;
             return self
                 .aggregate_files(
                     AggregateInput {
                         files: Vec::new(),
-                        hot_parquet: vec![parquet],
+                        hot_batches: vec![batch],
                         scanned_segments: scanned,
                         pruned_segments: pruned,
                         dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                         dedupe_order: Some("start_time_ns"),
                         include_traces: None,
+                        record_defaults: None,
                     },
                     request,
                     columns,
@@ -329,16 +342,16 @@ impl TraceLakeReader {
             .into_iter()
             .filter(|span| !deleted.contains(&span.trace_id))
             .collect();
-        let hot_parquet = if hot.is_empty() {
+        let hot_batches = if hot.is_empty() {
             Vec::new()
         } else {
-            vec![encode_parquet(&build_span_batch(&hot)?)?]
+            vec![hot_span_batch(&hot, columns)?]
         };
 
         self.aggregate_files(
             AggregateInput {
                 files,
-                hot_parquet,
+                hot_batches,
                 scanned_segments: manifest
                     .map(|manifest| manifest.segments.len() as u64)
                     .unwrap_or(0),
@@ -346,6 +359,7 @@ impl TraceLakeReader {
                 dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                 dedupe_order: Some("start_time_ns"),
                 include_traces: None,
+                record_defaults: None,
             },
             request,
             columns,
@@ -512,21 +526,22 @@ impl TraceLakeReader {
             .filter(|span| !deleted.contains(&span.trace_id) && matched.contains(&span.trace_id))
             .cloned()
             .collect();
-        let hot_parquet = if hot.is_empty() {
+        let hot_batches = if hot.is_empty() {
             Vec::new()
         } else {
-            vec![encode_parquet(&build_span_batch(&hot)?)?]
+            vec![hot_span_batch(&hot, columns)?]
         };
         let result = self
             .aggregate_files(
                 AggregateInput {
                     files,
-                    hot_parquet,
+                    hot_batches,
                     scanned_segments: scanned,
                     pruned_segments: pruned,
                     dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                     dedupe_order: Some("start_time_ns"),
                     include_traces: Some(matched),
+                    record_defaults: None,
                 },
                 request,
                 columns,
@@ -658,12 +673,13 @@ impl TraceLakeReader {
     ) -> Result<AggregateResult, QueryError> {
         let AggregateInput {
             files,
-            hot_parquet,
+            hot_batches,
             scanned_segments,
             pruned_segments,
             dedupe_key,
             dedupe_order,
             include_traces,
+            record_defaults,
         } = input;
         let mut needed = needed_columns(request, columns)?;
         if let Some((column, ids)) = &deleted
@@ -673,7 +689,7 @@ impl TraceLakeReader {
             needed.push((column.to_string(), require_field(columns, column)?));
         }
 
-        if files.is_empty() && hot_parquet.is_empty() {
+        if files.is_empty() && hot_batches.is_empty() {
             return Ok(AggregateResult {
                 rows: Vec::new(),
                 scanned_segments,
@@ -689,7 +705,7 @@ impl TraceLakeReader {
                 .set_bool("datafusion.execution.parquet.reorder_filters", true);
         }
         let context = SessionContext::new_with_config(config);
-        let mut unions: Vec<String> = Vec::with_capacity(files.len() + hot_parquet.len());
+        let mut unions: Vec<String> = Vec::with_capacity(files.len() + hot_batches.len());
         let exclude = register_tombstones(&context, &deleted)?;
         let trace_filter = match include_traces.as_ref() {
             Some(trace_ids) if !trace_ids.is_empty() => {
@@ -703,7 +719,29 @@ impl TraceLakeReader {
             _ => None,
         };
 
+        let mut input_bytes = 0u64;
+        let mut input_rows = 0usize;
+        for batch in &hot_batches {
+            let batch_bytes =
+                u64::try_from(batch.get_array_memory_size()).map_err(aggregate_error)?;
+            input_bytes = input_bytes
+                .checked_add(batch_bytes)
+                .filter(|total| *total <= MAX_AGGREGATE_INPUT_BYTES)
+                .ok_or_else(|| aggregate_error("aggregate input exceeds 512 MiB"))?;
+            input_rows = input_rows
+                .checked_add(batch.num_rows())
+                .filter(|total| *total <= MAX_AGGREGATE_ROWS)
+                .ok_or_else(|| {
+                    aggregate_error(format!("aggregate input exceeds {MAX_AGGREGATE_ROWS} rows"))
+                })?;
+        }
+
         for (index, file) in files.iter().enumerate() {
+            let metadata = self.store.head(&Path::from(file.as_str())).await?;
+            input_bytes = input_bytes
+                .checked_add(metadata.size)
+                .filter(|total| *total <= MAX_AGGREGATE_INPUT_BYTES)
+                .ok_or_else(|| aggregate_error("aggregate input exceeds 512 MiB"))?;
             let bytes = self
                 .store
                 .get(&Path::from(file.as_str()))
@@ -711,16 +749,22 @@ impl TraceLakeReader {
                 .bytes()
                 .await?;
             let path = dir.path().join(format!("{index}.parquet"));
-            std::fs::write(&path, bytes).map_err(aggregate_error)?;
-
-            let available = parquet_columns(&path)?;
+            let table_path = path.to_string_lossy().to_string();
+            let (available, rows) = tokio::task::spawn_blocking(move || {
+                std::fs::write(&path, bytes).map_err(aggregate_error)?;
+                parquet_details(&path)
+            })
+            .await
+            .map_err(aggregate_error)??;
+            input_rows = input_rows
+                .checked_add(rows)
+                .filter(|total| *total <= MAX_AGGREGATE_ROWS)
+                .ok_or_else(|| {
+                    aggregate_error(format!("aggregate input exceeds {MAX_AGGREGATE_ROWS} rows"))
+                })?;
             let table = format!("segment_{index}");
             context
-                .register_parquet(
-                    &table,
-                    path.to_string_lossy().to_string(),
-                    ParquetReadOptions::default(),
-                )
+                .register_parquet(&table, table_path, ParquetReadOptions::default())
                 .await
                 .map_err(aggregate_error)?;
 
@@ -736,6 +780,7 @@ impl TraceLakeReader {
                         order: dedupe_order,
                         layer: index,
                     }),
+                    record_defaults.as_ref(),
                 ),
                 None => select_list(&needed, &available, &table),
             };
@@ -746,18 +791,16 @@ impl TraceLakeReader {
             unions.push(select);
         }
 
-        for (index, bytes) in hot_parquet.into_iter().enumerate() {
-            let path = dir.path().join(format!("hot_{index}.parquet"));
-            std::fs::write(&path, bytes).map_err(aggregate_error)?;
-            let available = parquet_columns(&path)?;
+        for (index, batch) in hot_batches.into_iter().enumerate() {
+            let available: HashSet<String> = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
             let table = format!("hot_{index}");
             context
-                .register_parquet(
-                    &table,
-                    path.to_string_lossy().to_string(),
-                    ParquetReadOptions::default(),
-                )
-                .await
+                .register_batch(&table, batch)
                 .map_err(aggregate_error)?;
             unions.push(match dedupe_key.as_deref() {
                 Some(keys) => select_list_with(
@@ -769,6 +812,7 @@ impl TraceLakeReader {
                         order: dedupe_order,
                         layer: files.len() + index,
                     }),
+                    None,
                 ),
                 None => select_list(&needed, &available, &table),
             });
@@ -792,6 +836,231 @@ impl TraceLakeReader {
             pruned_segments,
         })
     }
+}
+
+/// Builds hot span rows through the same path index and materialized-column
+/// layout used by compaction, with DataFusion's Arrow version.
+fn hot_span_batch(
+    spans: &[Span],
+    columns: &BTreeMap<String, FieldType>,
+) -> Result<RecordBatch, QueryError> {
+    let mut fields = fixed_span_fields();
+    let mut arrays = fixed_span_arrays(spans);
+    let index = PathIndex::from_spans(spans)?;
+    for path in columns
+        .keys()
+        .filter(|field| field.starts_with("attributes."))
+    {
+        if let Some(array) = index
+            .entry(path)
+            .and_then(|entry| path_array(spans.len(), entry))
+        {
+            fields.push(array.0);
+            arrays.push(array.1);
+        }
+    }
+    RecordBatch::try_new(std::sync::Arc::new(ArrowSchema::new(fields)), arrays)
+        .map_err(aggregate_error)
+}
+
+fn fixed_span_fields() -> Vec<Field> {
+    [
+        ("trace_id", DataType::Utf8, false),
+        ("span_id", DataType::Utf8, false),
+        ("span_type", DataType::Utf8, false),
+        ("name", DataType::Utf8, false),
+        ("status", DataType::Utf8, false),
+        ("model", DataType::Utf8, true),
+        ("provider", DataType::Utf8, true),
+        ("start_time_ns", DataType::Int64, true),
+        ("end_time_ns", DataType::Int64, true),
+        ("latency_ms", DataType::Int64, true),
+        ("cost_usd", DataType::Float64, true),
+        ("tokens_total", DataType::Int64, true),
+        ("error", DataType::Utf8, true),
+    ]
+    .into_iter()
+    .map(|(name, data_type, nullable)| Field::new(name, data_type, nullable))
+    .collect()
+}
+
+fn fixed_span_arrays(spans: &[Span]) -> Vec<ArrayRef> {
+    let text = |values: Vec<Option<String>>| -> ArrayRef {
+        std::sync::Arc::new(StringArray::from(values))
+    };
+    let span_type = |span: &Span| match &span.span_type {
+        tracelake_core::SpanType::Custom(name) => Some(name.clone()),
+        other => Some(format!("{other:?}").to_lowercase()),
+    };
+    vec![
+        text(spans.iter().map(|s| Some(s.trace_id.clone())).collect()),
+        text(spans.iter().map(|s| Some(s.span_id.clone())).collect()),
+        text(spans.iter().map(span_type).collect()),
+        text(spans.iter().map(|s| Some(s.name.clone())).collect()),
+        text(
+            spans
+                .iter()
+                .map(|s| Some(format!("{:?}", s.status).to_lowercase()))
+                .collect(),
+        ),
+        text(spans.iter().map(|s| s.model.clone()).collect()),
+        text(spans.iter().map(|s| s.provider.clone()).collect()),
+        std::sync::Arc::new(Int64Array::from(
+            spans
+                .iter()
+                .map(|s| s.start_time.timestamp_nanos_opt())
+                .collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Int64Array::from(
+            spans
+                .iter()
+                .map(|s| s.end_time.and_then(|end| end.timestamp_nanos_opt()))
+                .collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Int64Array::from(
+            spans
+                .iter()
+                .map(|s| {
+                    s.end_time
+                        .map(|end| (end - s.start_time).num_milliseconds().max(0))
+                })
+                .collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Float64Array::from(
+            spans.iter().map(|s| s.cost_usd).collect::<Vec<_>>(),
+        )),
+        std::sync::Arc::new(Int64Array::from(
+            spans
+                .iter()
+                .map(|s| s.tokens.as_ref().map(|tokens| i64::from(tokens.total)))
+                .collect::<Vec<_>>(),
+        )),
+        text(spans.iter().map(|s| s.error.clone()).collect()),
+    ]
+}
+
+fn path_array(length: usize, entry: &tracelake_core::PathEntry) -> Option<(Field, ArrayRef)> {
+    let field = |data_type| Field::new(&entry.path, data_type, true);
+    match &entry.column {
+        PathColumn::Presence(_) => None,
+        PathColumn::Bool(values) => {
+            let mut values_out = vec![None; length];
+            for (doc, value) in values {
+                values_out[*doc as usize] = Some(*value);
+            }
+            Some((
+                field(DataType::Boolean),
+                std::sync::Arc::new(BooleanArray::from(values_out)),
+            ))
+        }
+        PathColumn::I64(values) | PathColumn::Timestamp(values) => {
+            let mut values_out = vec![None; length];
+            for (doc, value) in values {
+                values_out[*doc as usize] = Some(*value);
+            }
+            Some((
+                field(DataType::Int64),
+                std::sync::Arc::new(Int64Array::from(values_out)),
+            ))
+        }
+        PathColumn::F64(values) => {
+            let mut values_out = vec![None; length];
+            for (doc, value) in values {
+                values_out[*doc as usize] = Some(*value);
+            }
+            Some((
+                field(DataType::Float64),
+                std::sync::Arc::new(Float64Array::from(values_out)),
+            ))
+        }
+        PathColumn::String(values) => {
+            let mut values_out = vec![None; length];
+            for (doc, value) in values {
+                values_out[*doc as usize] = Some(value.clone());
+            }
+            Some((
+                field(DataType::Utf8),
+                std::sync::Arc::new(StringArray::from(values_out)),
+            ))
+        }
+    }
+}
+
+/// Builds a hot record batch using the table's declared Arrow types.
+fn hot_record_batch(
+    schema: &TableSchema,
+    records: &[tracelake_core::Record],
+) -> Result<RecordBatch, QueryError> {
+    let mut fields = Vec::new();
+    let mut arrays: Vec<ArrayRef> = Vec::new();
+    for field in schema
+        .fields
+        .iter()
+        .filter(|field| field.field_type != FieldType::Json)
+    {
+        let values: Vec<Option<&Value>> = records
+            .iter()
+            .map(|record| record.get(&field.name))
+            .collect();
+        let (data_type, array): (DataType, ArrayRef) = match field.field_type {
+            FieldType::String => (
+                DataType::Utf8,
+                std::sync::Arc::new(StringArray::from(
+                    values
+                        .iter()
+                        .map(|value| value.and_then(|value| value.as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            FieldType::I64 | FieldType::Timestamp => (
+                DataType::Int64,
+                std::sync::Arc::new(Int64Array::from(
+                    values
+                        .iter()
+                        .map(|value| value.and_then(|value| value.as_i64()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            FieldType::F64 => (
+                DataType::Float64,
+                std::sync::Arc::new(Float64Array::from(
+                    values
+                        .iter()
+                        .map(|value| value.and_then(|value| value.as_f64()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            FieldType::Bool => (
+                DataType::Boolean,
+                std::sync::Arc::new(BooleanArray::from(
+                    values
+                        .iter()
+                        .map(|value| value.and_then(|value| value.as_bool()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            FieldType::Json => unreachable!("JSON fields are filtered above"),
+        };
+        fields.push(Field::new(&field.name, data_type, true));
+        arrays.push(array);
+    }
+    RecordBatch::try_new(std::sync::Arc::new(ArrowSchema::new(fields)), arrays)
+        .map_err(aggregate_error)
+}
+
+/// Applies the table's defaults and normalization before hot records reach
+/// Arrow, just as point reads and record queries do.
+fn normalize_hot_records(
+    schema: &TableSchema,
+    records: Vec<tracelake_core::Record>,
+) -> Result<Vec<tracelake_core::Record>, QueryError> {
+    let mut normalized = Vec::with_capacity(records.len());
+    for mut record in records {
+        schema.fill_defaults(&mut record);
+        schema.normalize(&mut record)?;
+        normalized.push(record);
+    }
+    Ok(normalized)
 }
 
 fn register_tombstones(
@@ -972,7 +1241,7 @@ fn needed_columns(
 }
 
 fn select_list(needed: &[(String, FieldType)], available: &HashSet<String>, table: &str) -> String {
-    select_list_with(needed, available, table, None)
+    select_list_with(needed, available, table, None, None)
 }
 
 /// How the rows of one source take part in de-duplication.
@@ -991,12 +1260,23 @@ fn select_list_with(
     available: &HashSet<String>,
     table: &str,
     dedupe: Option<Dedupe<'_>>,
+    record_defaults: Option<&TableSchema>,
 ) -> String {
     let mut columns: Vec<String> = needed
         .iter()
         .map(|(field, field_type)| {
             if available.contains(field) {
                 quote(field)
+            } else if let Some(default) = record_defaults
+                .and_then(|schema| schema.field(field))
+                .and_then(|field| field.default.as_ref())
+            {
+                format!(
+                    "CAST({} AS {}) AS {}",
+                    sql_literal(default, *field_type),
+                    sql_type(*field_type),
+                    quote(field)
+                )
             } else {
                 format!(
                     "CAST(NULL AS {}) AS {}",
@@ -1052,7 +1332,12 @@ fn build_sql(request: &AggregateRequest, unions: &[String], exclude: Option<&str
         sql.push_str(&format!(" GROUP BY {}", group.join(", ")));
         sql.push_str(&format!(" ORDER BY {}", group.join(", ")));
     }
-    sql.push_str(&format!(" LIMIT {}", request.limit.max(1)));
+    sql.push_str(&format!(
+        " LIMIT {}",
+        request
+            .limit
+            .clamp(1, crate::record_query::MAX_RESULT_LIMIT)
+    ));
 
     sql
 }
@@ -1090,12 +1375,29 @@ fn build_deduped_sql(
         sql.push_str(&format!(" GROUP BY {}", group.join(", ")));
         sql.push_str(&format!(" ORDER BY {}", group.join(", ")));
     }
-    sql.push_str(&format!(" LIMIT {}", request.limit.max(1)));
+    sql.push_str(&format!(
+        " LIMIT {}",
+        request
+            .limit
+            .clamp(1, crate::record_query::MAX_RESULT_LIMIT)
+    ));
     sql
 }
 
 fn quote(field: &str) -> String {
     format!("\"{}\"", field.replace('"', "\"\""))
+}
+
+fn sql_literal(value: &Value, field_type: FieldType) -> String {
+    match (field_type, value) {
+        (FieldType::String | FieldType::Json, Value::String(value)) => {
+            format!("'{}'", value.replace('\'', "''"))
+        }
+        (FieldType::I64 | FieldType::Timestamp, Value::Number(value)) => value.to_string(),
+        (FieldType::F64, Value::Number(value)) => value.to_string(),
+        (FieldType::Bool, Value::Bool(value)) => value.to_string().to_uppercase(),
+        _ => "NULL".to_string(),
+    }
 }
 
 fn sql_type(field_type: FieldType) -> &'static str {
@@ -1107,17 +1409,19 @@ fn sql_type(field_type: FieldType) -> &'static str {
     }
 }
 
-fn parquet_columns(path: &std::path::Path) -> Result<HashSet<String>, QueryError> {
+fn parquet_details(path: &std::path::Path) -> Result<(HashSet<String>, usize), QueryError> {
     let file = std::fs::File::open(path).map_err(aggregate_error)?;
     let builder = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
         .map_err(aggregate_error)?;
-
-    Ok(builder
+    let rows =
+        usize::try_from(builder.metadata().file_metadata().num_rows()).map_err(aggregate_error)?;
+    let columns = builder
         .schema()
         .fields()
         .iter()
         .map(|field| field.name().clone())
-        .collect())
+        .collect();
+    Ok((columns, rows))
 }
 
 fn rows_from_batches(
@@ -1321,6 +1625,76 @@ mod tests {
         assert!(select.contains("\"model\""));
         assert!(select.contains("CAST(NULL AS BIGINT) AS \"latency_ms\""));
         assert!(!select.contains("CAST(NULL AS BIGINT) AS \"cost_usd\""));
+    }
+
+    #[test]
+    fn sql_clamps_zero_and_oversized_limits() {
+        let mut zero = request();
+        zero.limit = 0;
+        assert!(build_sql(&zero, &["SELECT 1".to_string()], None).contains("LIMIT 1"));
+        zero.limit = usize::MAX;
+        assert!(build_sql(&zero, &["SELECT 1".to_string()], None).contains("LIMIT 1000"));
+    }
+
+    #[tokio::test]
+    async fn aggregate_rejects_input_over_the_row_budget() {
+        let batch = RecordBatch::try_new_with_options(
+            std::sync::Arc::new(ArrowSchema::empty()),
+            Vec::new(),
+            &datafusion::arrow::array::RecordBatchOptions::new()
+                .with_row_count(Some(MAX_AGGREGATE_ROWS + 1)),
+        )
+        .unwrap();
+        let error = reader(&[])
+            .await
+            .aggregate_files(
+                AggregateInput {
+                    files: Vec::new(),
+                    hot_batches: vec![batch],
+                    scanned_segments: 0,
+                    pruned_segments: 0,
+                    dedupe_key: None,
+                    dedupe_order: None,
+                    include_traces: None,
+                    record_defaults: None,
+                },
+                &AggregateRequest::default(),
+                &span_columns(),
+                None,
+            )
+            .await
+            .expect_err("row-budgeted aggregate must reject oversized input");
+        assert!(matches!(error, QueryError::Aggregate { .. }));
+    }
+
+    #[test]
+    fn missing_record_columns_use_escaped_declared_defaults() {
+        let schema = TableSchema::builder("members")
+            .required_field("id", FieldType::String)
+            .required_field_with_default("team", FieldType::String, json!("O'Brien"))
+            .primary_key("id")
+            .build()
+            .unwrap();
+        let needed = vec![("team".to_string(), FieldType::String)];
+        let select = select_list_with(&needed, &HashSet::new(), "segment_0", None, Some(&schema));
+        assert!(select.contains("CAST('O''Brien' AS VARCHAR) AS \"team\""));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn string_default_literals_escape_every_quote(value in "[a-z']{0,32}") {
+            let literal = sql_literal(&Value::String(value.clone()), FieldType::String);
+            let body = literal
+                .strip_prefix('\'')
+                .and_then(|body| body.strip_suffix('\''))
+                .expect("literal is quoted");
+            assert!(body.contains(value.replace('\'', "''").as_str()));
+            assert!(!body.replace("''", "").contains('\''));
+            assert_eq!(
+                body.chars().filter(|character| *character == '\'').count(),
+                value.matches('\'').count() * 2
+            );
+        }
     }
 
     #[test]
@@ -1779,6 +2153,363 @@ mod tests {
         assert_eq!(result.scanned_segments, 1);
     }
 
+    fn materialized_schema() -> NamespaceSchema {
+        let mut schema = NamespaceSchema::new("tenantid-1", "default", "spans");
+        for (path, field_type) in [
+            ("attributes.user_id", tracelake_core::PathType::String),
+            ("attributes.score", tracelake_core::PathType::I64),
+        ] {
+            schema
+                .declare(
+                    path,
+                    &tracelake_core::PathDeclaration {
+                        field_type: Some(field_type),
+                        materialize: Some(true),
+                        ..tracelake_core::PathDeclaration::default()
+                    },
+                )
+                .expect("path declaration should succeed");
+        }
+        schema
+    }
+
+    fn path_aggregate(filter: Option<PathFilter>) -> AggregateRequest {
+        AggregateRequest {
+            group_by: vec!["attributes.user_id".to_string()],
+            metrics: vec![
+                AggregateMetric::Count,
+                AggregateMetric::Sum {
+                    field: "attributes.score".to_string(),
+                },
+            ],
+            filter,
+            limit: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn materialized_paths_cover_hot_only_rows() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        tracelake_compact::write_path_schema(&store, BASE_PATH, &materialized_schema())
+            .await
+            .unwrap();
+        let db = TraceLakeDb::open_in_memory("/aggregate-materialized-hot-only")
+            .await
+            .unwrap();
+        db.put_span(&span(
+            "trace-hot",
+            "root",
+            json!({ "user_id": "hot", "score": 7 }),
+            "gpt",
+            1.0,
+            1,
+        ))
+        .await
+        .unwrap();
+        let result = TraceLakeReader::new(db, store, BASE_PATH)
+            .aggregate_spans("tenantid-1", "default", &path_aggregate(None))
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0]["attributes.user_id"], json!("hot"));
+        assert_eq!(result.rows[0]["count"], json!(1));
+        assert_eq!(result.rows[0]["sum_attributes.score"], json!(7));
+    }
+
+    #[tokio::test]
+    async fn every_span_aggregate_path_keeps_hot_materialized_values() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        tracelake_compact::write_path_schema(&store, BASE_PATH, &materialized_schema())
+            .await
+            .unwrap();
+        let db = TraceLakeDb::open_in_memory("/aggregate-materialized-paths")
+            .await
+            .unwrap();
+        db.put_span(&span(
+            "trace-copy",
+            "root",
+            json!({ "user_id": "cold", "score": 1 }),
+            "gpt",
+            1.0,
+            1,
+        ))
+        .await
+        .unwrap();
+        Compactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&db)
+            .await
+            .unwrap();
+        db.put_span(&span(
+            "trace-copy",
+            "root",
+            json!({ "user_id": "hot", "score": 7 }),
+            "gpt",
+            1.0,
+            2,
+        ))
+        .await
+        .unwrap();
+        let reader = TraceLakeReader::new(db, store, BASE_PATH);
+        let root = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::Root,
+            path: "attributes.user_id".to_string(),
+            op: PathOperator::Eq,
+            value: Some(json!("hot")),
+        });
+        let any = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::Any,
+            path: "attributes.user_id".to_string(),
+            op: PathOperator::Eq,
+            value: Some(json!("hot")),
+        });
+
+        let all = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::All,
+            path: "attributes.user_id".to_string(),
+            op: PathOperator::Eq,
+            value: Some(json!("hot")),
+        });
+        let text = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::Span,
+            path: "attributes.user_id".to_string(),
+            op: PathOperator::Text,
+            value: Some(json!("hot")),
+        });
+        let trace = PathFilter::Predicate(PathPredicate {
+            scope: FilterScope::Trace,
+            path: "trace.span_count".to_string(),
+            op: PathOperator::Eq,
+            value: Some(json!(1)),
+        });
+        for filter in [
+            None,
+            Some(root),
+            Some(any),
+            Some(all),
+            Some(trace),
+            Some(text),
+        ] {
+            let result = reader
+                .aggregate_spans("tenantid-1", "default", &path_aggregate(filter))
+                .await
+                .unwrap();
+            assert_eq!(result.rows.len(), 1);
+            assert_eq!(result.rows[0]["attributes.user_id"], json!("hot"));
+            assert_eq!(result.rows[0]["count"], json!(1));
+            assert_eq!(result.rows[0]["sum_attributes.score"], json!(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn composite_and_fallback_matches_different_spans() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut schema = materialized_schema();
+        schema
+            .declare(
+                "attributes.tool",
+                &tracelake_core::PathDeclaration {
+                    field_type: Some(tracelake_core::PathType::String),
+                    ..tracelake_core::PathDeclaration::default()
+                },
+            )
+            .unwrap();
+        tracelake_compact::write_path_schema(&store, BASE_PATH, &schema)
+            .await
+            .unwrap();
+        let spans = [
+            span(
+                "trace-one",
+                "root",
+                json!({ "user_id": "u1" }),
+                "gpt",
+                1.0,
+                1,
+            ),
+            span(
+                "trace-one",
+                "child",
+                json!({ "tool": "search" }),
+                "gpt",
+                1.0,
+                2,
+            ),
+        ];
+        let db = TraceLakeDb::open_in_memory("/aggregate-cross-span-and")
+            .await
+            .unwrap();
+        db.put_spans(&spans).await.unwrap();
+        Compactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&db)
+            .await
+            .unwrap();
+        let reader = TraceLakeReader::new(db, store, BASE_PATH);
+        let filter = PathFilter::And(vec![
+            PathFilter::Predicate(PathPredicate {
+                scope: FilterScope::Any,
+                path: "attributes.user_id".to_string(),
+                op: PathOperator::Eq,
+                value: Some(json!("u1")),
+            }),
+            PathFilter::Predicate(PathPredicate {
+                scope: FilterScope::Any,
+                path: "attributes.tool".to_string(),
+                op: PathOperator::Eq,
+                value: Some(json!("search")),
+            }),
+        ]);
+        let result = reader
+            .aggregate_spans("tenantid-1", "default", &path_aggregate(Some(filter)))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rows.len(),
+            2,
+            "one group per user_id value: {result:?}"
+        );
+        let u1 = result
+            .rows
+            .iter()
+            .find(|row| row.get("attributes.user_id") == Some(&json!("u1")))
+            .expect("u1 group");
+        assert_eq!(u1["count"], json!(1));
+        let missing = result
+            .rows
+            .iter()
+            .find(|row| row.get("attributes.user_id") == Some(&Value::Null))
+            .expect("group without user_id");
+        assert_eq!(missing["count"], json!(1));
+        let total: i64 = result
+            .rows
+            .iter()
+            .map(|row| row["count"].as_i64().unwrap())
+            .sum();
+        assert_eq!(total, 2, "both spans of the matching trace are counted");
+    }
+
+    #[tokio::test]
+    async fn record_aggregation_normalizes_and_fills_hot_defaults() {
+        let schema = TableSchema::builder("scores")
+            .required_field("id", FieldType::String)
+            .field("score", FieldType::I64)
+            .required_field_with_default("team", FieldType::String, json!("blue"))
+            .primary_key("id")
+            .build()
+            .unwrap();
+        let raw = tracelake_core::Record::new()
+            .set("id", json!("a"))
+            .set("score", json!("7"));
+        let record_id = schema.record_id(&raw).unwrap();
+        let db_store = Arc::new(InMemory::new());
+        let raw_db = slatedb::Db::builder("aggregate-normalized", db_store.clone())
+            .build()
+            .await
+            .unwrap();
+        raw_db
+            .put(
+                tracelake_core::encode_record_key("tenantid-1", "default", "scores", &record_id)
+                    .unwrap(),
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .await
+            .unwrap();
+        raw_db.close().await.unwrap();
+        let db = TraceLakeDb::open(db_store, "aggregate-normalized")
+            .await
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        tracelake_compact::put_schema(&store, BASE_PATH, "tenantid-1", "default", &schema)
+            .await
+            .unwrap();
+        let reader = TraceLakeReader::new(db, store, BASE_PATH);
+        let fetched = reader
+            .get_record("tenantid-1", "default", "scores", "a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched.get("score"), Some(&json!(7)));
+        assert_eq!(fetched.get("team"), Some(&json!("blue")));
+        let request = AggregateRequest {
+            group_by: vec!["team".to_string()],
+            metrics: vec![AggregateMetric::Sum {
+                field: "score".to_string(),
+            }],
+            filter: None,
+            limit: 10,
+        };
+        let result = reader
+            .aggregate_records("tenantid-1", "default", "scores", &request)
+            .await
+            .unwrap();
+        assert_eq!(result.rows[0]["team"], json!("blue"));
+        assert_eq!(result.rows[0]["sum_score"], json!(7));
+        let queried = reader
+            .query_records(
+                "tenantid-1",
+                "default",
+                "scores",
+                &crate::record_query::RecordQuery::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queried.records[0].get("score"), Some(&json!(7)));
+    }
+
+    #[tokio::test]
+    async fn old_record_segments_use_an_evolved_default() {
+        let initial = TableSchema::builder("scores")
+            .required_field("id", FieldType::String)
+            .field("score", FieldType::I64)
+            .primary_key("id")
+            .build()
+            .unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        tracelake_compact::put_schema(&store, BASE_PATH, "tenantid-1", "default", &initial)
+            .await
+            .unwrap();
+        let db = TraceLakeDb::open_in_memory("/aggregate-record-old-default")
+            .await
+            .unwrap();
+        db.put_records(
+            "tenantid-1",
+            "default",
+            &initial,
+            &[tracelake_core::Record::new()
+                .set("id", json!("a"))
+                .set("score", json!(3))],
+        )
+        .await
+        .unwrap();
+        tracelake_compact::RecordCompactor::new(Arc::clone(&store), BASE_PATH)
+            .compact(&db)
+            .await
+            .unwrap();
+        let evolved = TableSchema::builder("scores")
+            .required_field("id", FieldType::String)
+            .field("score", FieldType::I64)
+            .required_field_with_default("team", FieldType::String, json!("blue"))
+            .primary_key("id")
+            .build()
+            .unwrap();
+        tracelake_compact::put_schema(&store, BASE_PATH, "tenantid-1", "default", &evolved)
+            .await
+            .unwrap();
+        let request = AggregateRequest {
+            group_by: vec!["team".to_string()],
+            metrics: vec![AggregateMetric::Sum {
+                field: "score".to_string(),
+            }],
+            filter: None,
+            limit: 10,
+        };
+        let result = TraceLakeReader::new(db, store, BASE_PATH)
+            .aggregate_records("tenantid-1", "default", "scores", &request)
+            .await
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0]["team"], json!("blue"));
+        assert_eq!(result.rows[0]["sum_score"], json!(3));
+    }
+
     /// One copy of a span of trace t1: what it is called, when it starts,
     /// and a status that tells the copies apart.
     fn copy(span_id: &str, second: u32, status: tracelake_core::SpanStatus) -> Span {
@@ -1863,7 +2594,7 @@ mod tests {
                 .expect("column file should write");
             files.push(path);
         }
-        let hot = encode_parquet(&build_span_batch(&layers[3]).expect("batch")).expect("file");
+        let hot = hot_span_batch(&layers[3], &span_columns()).expect("batch");
         let request = AggregateRequest {
             group_by: vec!["status".to_string()],
             metrics: vec![AggregateMetric::Count],
@@ -1874,12 +2605,13 @@ mod tests {
             .aggregate_files(
                 AggregateInput {
                     files,
-                    hot_parquet: vec![hot],
+                    hot_batches: vec![hot],
                     scanned_segments: 3,
                     pruned_segments: 0,
                     dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                     dedupe_order: Some("start_time_ns"),
                     include_traces: None,
+                    record_defaults: None,
                 },
                 &request,
                 &span_columns(),

@@ -14,6 +14,7 @@ import {
   getHealth,
   getLiveness,
   getMetrics,
+  getOpenApi,
   getPathSchema,
   getRecord,
   getSpanPayload,
@@ -31,38 +32,76 @@ import {
   searchTraces,
 } from './generated/sdk.gen.js';
 import type {
+  AggregateRecordsErrors,
+  AggregateRecordsResponses,
   AggregateRequest,
-  AggregateResult,
-  DeleteRecordResult,
-  DeleteTraceResult,
-  ErrorBody,
+  AggregateSpansErrors,
+  AggregateSpansResponses,
+  ApplyRetentionErrors,
+  ApplyRetentionResponses,
+  CompactErrors,
+  CompactResponses,
+  DeleteRecordErrors,
+  DeleteRecordResponses,
+  DeleteTraceErrors,
+  DeleteTraceResponses,
   EvalRequest,
-  EvalResponse,
-  Health,
-  NamespaceList,
-  NamespaceSchema,
+  GetHealthErrors,
+  GetHealthResponses,
+  GetLivenessResponses,
+  GetMetricsResponses,
+  GetOpenApiResponses,
+  GetPathSchemaErrors,
+  GetPathSchemaResponses,
+  GetRecordErrors,
+  GetRecordResponses,
+  GetSpanPayloadErrors,
+  GetSpanPayloadResponses,
+  GetTableSchemaErrors,
+  GetTableSchemaResponses,
+  GetTraceErrors,
+  GetTraceResponses,
+  GetWhoAmIErrors,
+  GetWhoAmIResponses,
+  IngestEvalsErrors,
+  IngestEvalsResponses,
+  IngestSpansErrors,
+  IngestSpansResponses,
+  ListNamespacesErrors,
+  ListNamespacesResponses,
+  ListTablesErrors,
+  ListTablesResponses,
   PathSchemaBody,
+  PutPathSchemaErrors,
+  PutPathSchemaResponses,
+  PutRecordsErrors,
+  PutRecordsResponses,
+  PutTableSchemaErrors,
+  PutTableSchemaResponses,
+  QueryRecordsErrors,
+  QueryRecordsResponses,
   Record,
-  RecordList,
   RecordQuery,
-  RecordsBody,
   RetentionBody,
-  RetentionResult,
   SearchRequest,
-  SearchResponse,
+  SearchTracesErrors,
+  SearchTracesResponses,
   Span,
   SpanAggregateRequest,
-  SpanPayload,
-  TableList,
   TableSchema,
-  TableSchemaResponse,
-  Trace,
-  WhoAmI,
-  Written,
 } from './generated/types.gen.js';
 import type { RequestResult } from './generated/client/index.js';
+import {
+  losslessResponseTransformer,
+  stringifyLosslessJson,
+  withLosslessJsonResponses,
+  type LosslessResponses,
+} from './lossless.js';
 
+export * from './lossless.js';
 export * from './generated/index.js';
+
+type Result<TResponse, TError = unknown> = RequestResult<LosslessResponses<TResponse>, TError>;
 
 export type TraceLakeClientOptions = {
   baseUrl?: string;
@@ -74,40 +113,44 @@ export type TraceLakeClientOptions = {
 
 export type TraceLakeApi = {
   client: Client;
-  getHealth(): RequestResult<{ 200: Health; 503: Health }, unknown>;
-  getLiveness(): RequestResult<{ 200: Health }, unknown>;
-  getMetrics(): RequestResult<{ 200: string }, unknown>;
-  getWhoAmI(): RequestResult<{ 200: WhoAmI; 401: ErrorBody }, unknown>;
-  ingestSpans(spans: Span[]): RequestResult<{ 200: Written }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody; 429: ErrorBody; 500: ErrorBody }>;
-  ingestOtlp(payload: BodyInit, contentType: string, extraHeaders?: { [key: string]: string }): Promise<Response>;
-  searchTraces(request: SearchRequest): RequestResult<{ 200: SearchResponse }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody; 429: ErrorBody; 500: ErrorBody }>;
-  aggregateSpans(request: SpanAggregateRequest): RequestResult<{ 200: AggregateResult }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody; 429: ErrorBody; 500: ErrorBody }>;
-  getTrace(tenantId: string, namespace: string, traceId: string): RequestResult<{ 200: Trace }, { 404: ErrorBody }>;
-  deleteTrace(tenantId: string, namespace: string, traceId: string): RequestResult<{ 200: DeleteTraceResult }, { 401: ErrorBody; 403: ErrorBody }>;
-  getSpanPayload(tenantId: string, namespace: string, traceId: string, spanId: string): RequestResult<{ 200: SpanPayload }, { 404: ErrorBody }>;
-  applyRetention(body: RetentionBody): RequestResult<{ 200: RetentionResult }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  compact(): RequestResult<{ 200: { segments: string[]; record_segments: string[] } }, { 401: ErrorBody; 403: ErrorBody; 500: ErrorBody; 503: ErrorBody }>;
-  listNamespaces(tenantId?: string): RequestResult<{ 200: NamespaceList }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  getPathSchema(tenantId: string, namespace: string): RequestResult<{ 200: NamespaceSchema }, { 404: ErrorBody }>;
-  putPathSchema(tenantId: string, namespace: string, body: PathSchemaBody): RequestResult<{ 200: NamespaceSchema }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  listTables(tenantId: string, namespace: string): RequestResult<{ 200: TableList }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  getTableSchema(tenantId: string, namespace: string, table: string): RequestResult<{ 200: TableSchema }, { 404: ErrorBody }>;
-  putTableSchema(tenantId: string, namespace: string, table: string, schema: TableSchema): RequestResult<{ 200: TableSchemaResponse }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody; 409: ErrorBody }>;
-  putRecords(tenantId: string, namespace: string, table: string, records: Record[]): RequestResult<{ 200: Written }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  getRecord(tenantId: string, namespace: string, table: string, recordId: string): RequestResult<{ 200: Record }, { 404: ErrorBody }>;
-  deleteRecord(tenantId: string, namespace: string, table: string, recordId: string): RequestResult<{ 200: DeleteRecordResult }, { 401: ErrorBody; 403: ErrorBody }>;
-  queryRecords(tenantId: string, namespace: string, table: string, query: RecordQuery): RequestResult<{ 200: RecordList }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  aggregateRecords(tenantId: string, namespace: string, table: string, request: AggregateRequest): RequestResult<{ 200: AggregateResult }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
-  ingestEvals(body: EvalRequest): RequestResult<{ 200: EvalResponse }, { 400: ErrorBody; 401: ErrorBody; 403: ErrorBody }>;
+  getHealth(): Result<GetHealthResponses, GetHealthErrors>;
+  getLiveness(): Result<GetLivenessResponses>;
+  getMetrics(): Result<GetMetricsResponses>;
+  getOpenApi(): Result<GetOpenApiResponses>;
+  getWhoAmI(): Result<GetWhoAmIResponses, GetWhoAmIErrors>;
+  ingestSpans(spans: Span[]): Result<IngestSpansResponses, IngestSpansErrors>;
+  ingestOtlp(payload: BodyInit, contentType: string, extraHeaders?: HeadersInit): Promise<Response>;
+  searchTraces(request: SearchRequest): Result<SearchTracesResponses, SearchTracesErrors>;
+  aggregateSpans(request: SpanAggregateRequest): Result<AggregateSpansResponses, AggregateSpansErrors>;
+  getTrace(tenantId: string, namespace: string, traceId: string): Result<GetTraceResponses, GetTraceErrors>;
+  deleteTrace(tenantId: string, namespace: string, traceId: string): Result<DeleteTraceResponses, DeleteTraceErrors>;
+  getSpanPayload(tenantId: string, namespace: string, traceId: string, spanId: string): Result<GetSpanPayloadResponses, GetSpanPayloadErrors>;
+  applyRetention(body: RetentionBody): Result<ApplyRetentionResponses, ApplyRetentionErrors>;
+  compact(): Result<CompactResponses, CompactErrors>;
+  listNamespaces(tenantId?: string): Result<ListNamespacesResponses, ListNamespacesErrors>;
+  getPathSchema(tenantId: string, namespace: string): Result<GetPathSchemaResponses, GetPathSchemaErrors>;
+  putPathSchema(tenantId: string, namespace: string, body: PathSchemaBody): Result<PutPathSchemaResponses, PutPathSchemaErrors>;
+  listTables(tenantId: string, namespace: string): Result<ListTablesResponses, ListTablesErrors>;
+  getTableSchema(tenantId: string, namespace: string, table: string): Result<GetTableSchemaResponses, GetTableSchemaErrors>;
+  putTableSchema(tenantId: string, namespace: string, table: string, schema: TableSchema): Result<PutTableSchemaResponses, PutTableSchemaErrors>;
+  putRecords(tenantId: string, namespace: string, table: string, records: Record[]): Result<PutRecordsResponses, PutRecordsErrors>;
+  getRecord(tenantId: string, namespace: string, table: string, recordId: string): Result<GetRecordResponses, GetRecordErrors>;
+  deleteRecord(tenantId: string, namespace: string, table: string, recordId: string): Result<DeleteRecordResponses, DeleteRecordErrors>;
+  queryRecords(tenantId: string, namespace: string, table: string, query: RecordQuery): Result<QueryRecordsResponses, QueryRecordsErrors>;
+  aggregateRecords(tenantId: string, namespace: string, table: string, request: AggregateRequest): Result<AggregateRecordsResponses, AggregateRecordsErrors>;
+  ingestEvals(body: EvalRequest): Result<IngestEvalsResponses, IngestEvalsErrors>;
 };
 
 export function createTraceLakeClient(options: TraceLakeClientOptions = {}): TraceLakeApi {
+  const baseUrl = (options.baseUrl ?? 'http://127.0.0.1:8080').replace(/\/+$/, '');
   const config: Config = createConfig({
-    baseUrl: options.baseUrl ?? 'http://127.0.0.1:8080',
+    baseUrl,
     auth: options.apiToken,
-    fetch: options.fetch,
+    fetch: withLosslessJsonResponses(options.fetch ?? globalThis.fetch),
     headers: options.headers,
     throwOnError: options.throwOnError,
+    bodySerializer: stringifyLosslessJson,
+    responseTransformer: losslessResponseTransformer,
   });
   const client = createClient(config);
 
@@ -116,15 +159,17 @@ export function createTraceLakeClient(options: TraceLakeClientOptions = {}): Tra
     getHealth: () => getHealth({ client }),
     getLiveness: () => getLiveness({ client }),
     getMetrics: () => getMetrics({ client }),
+    getOpenApi: () => getOpenApi({ client }),
     getWhoAmI: () => getWhoAmI({ client }),
     ingestSpans: (spans) => ingestSpans({ client, body: { spans } }),
     ingestOtlp: async (payload, contentType, extraHeaders = {}) => {
-      const headers = new Headers(extraHeaders);
+      const headers = new Headers(options.headers);
+      new Headers(extraHeaders).forEach((value, name) => headers.set(name, value));
       headers.set('content-type', contentType);
       if (options.apiToken) {
         headers.set('authorization', `Bearer ${options.apiToken}`);
       }
-      return (options.fetch ?? globalThis.fetch)(`${config.baseUrl}/otlp/v1/traces`, {
+      return (options.fetch ?? globalThis.fetch)(`${baseUrl}/otlp/v1/traces`, {
         method: 'POST',
         headers,
         body: payload,

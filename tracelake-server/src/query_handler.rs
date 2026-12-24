@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tracelake_core::{NamespaceSchema, PathDeclaration, Trace};
@@ -12,7 +12,7 @@ use tracelake_query::{AggregateRequest, AggregateResult, QueryError};
 
 use crate::limits::LimitError;
 
-use crate::ingest_handler::ErrorBody;
+use crate::ingest_handler::{ErrorBody, check_writable};
 use crate::{AppState, MAX_RESULT_LIMIT};
 
 /// Fetches one full trace: hot spans merged with compacted segments.
@@ -46,8 +46,22 @@ pub async fn get_trace(
 /// an unknown field, is a 400 with the parser's message.
 pub async fn post_search(
     State(state): State<AppState>,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<SearchResponse>), (StatusCode, Json<ErrorBody>)> {
+    let is_json = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(ErrorBody {
+                error: "content-type must be application/json".to_string(),
+            }),
+        ));
+    }
     let request = SearchRequest::from_json(&body).map_err(|error| query_error_response(&error))?;
     let tenant_id = request.tenant_id.clone();
     let response = state
@@ -130,6 +144,7 @@ pub async fn put_path_schema(
     Path((tenant_id, namespace)): Path<(String, String)>,
     Json(body): Json<PathSchemaBody>,
 ) -> Result<(StatusCode, Json<NamespaceSchema>), (StatusCode, Json<ErrorBody>)> {
+    check_writable(&state)?;
     validate_namespace(&tenant_id, &namespace)?;
     if body.paths.is_empty() {
         return Err((

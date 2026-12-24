@@ -79,8 +79,8 @@ export type SpansBody = {
 export type SpanPayload = {
     trace_id: string;
     span_id: string;
-    input?: unknown;
-    output?: unknown;
+    input: unknown;
+    output: unknown;
 };
 
 export type DeleteTraceResult = {
@@ -184,11 +184,11 @@ export type RootResult = {
     span_type: string;
     status: string;
     start_time: string;
-    end_time?: string | null;
-    duration_ms?: number | null;
-    input_preview?: string | null;
+    end_time: string | null;
+    duration_ms: number | null;
+    input_preview: string | null;
     input_truncated: boolean;
-    output_preview?: string | null;
+    output_preview: string | null;
     output_truncated: boolean;
 };
 
@@ -254,7 +254,6 @@ export type AggregateMetric = 'count' | {
 export type AggregateRequest = {
     group_by?: Array<string>;
     metrics?: Array<AggregateMetric>;
-    filter?: PathFilter;
     limit?: number;
 };
 
@@ -276,24 +275,23 @@ export type AggregateResult = {
 };
 
 export type PathSchemaEntry = {
-    path?: string;
-    field_type?: string;
-    nullable?: boolean;
-    filterable?: boolean;
-    sortable?: boolean;
-    group_by?: boolean;
-    full_text_search?: boolean;
-    materialize?: boolean;
-    strict?: boolean;
-    declared?: boolean;
-    max_indexed_bytes?: number;
-    epoch?: number;
-    observations?: number;
-    conflicts?: number;
+    path: string;
+    field_type: string;
+    nullable: boolean;
+    filterable: boolean;
+    sortable: boolean;
+    group_by: boolean;
+    full_text_search: boolean;
+    materialize: boolean;
+    strict: boolean;
+    declared: boolean;
+    max_indexed_bytes: number;
+    epoch: number;
+    observations: number;
+    conflicts: number;
     rollup?: {
         [key: string]: unknown;
     } | null;
-    [key: string]: unknown;
 };
 
 export type NamespaceSchema = {
@@ -437,14 +435,65 @@ export type NamespaceList = {
 };
 
 export type OtlpPartialSuccess = {
-    rejectedSpans?: number | string;
-    errorMessage?: string;
-    [key: string]: unknown;
+    rejectedSpans: number | string;
+    errorMessage: string;
 };
 
 export type OtlpResponse = {
     partialSuccess?: OtlpPartialSuccess;
 };
+
+/**
+ * google.rpc.Status
+ *
+ * OTLP protobuf error body. The server populates code and message; details is included for the canonical google.rpc.Status shape.
+ */
+export type GoogleRpcStatus = {
+    /**
+     * Canonical gRPC status code.
+     */
+    code?: number;
+    message?: string;
+    details?: Array<{
+        '@type': string;
+        [key: string]: unknown;
+    }>;
+};
+
+/**
+ * GET path-schema response: the inferred schema plus sorted distinct filter values.
+ */
+export type NamespaceSchemaResponse = {
+    version: number;
+    tenant_id: string;
+    namespace: string;
+    collection: string;
+    paths: {
+        [key: string]: PathSchemaEntry;
+    };
+    truncated: boolean;
+    /**
+     * Span models.
+     */
+    models: Array<string>;
+    /**
+     * Span tags.
+     */
+    tags: Array<string>;
+    /**
+     * Span type strings.
+     */
+    span_types: Array<string>;
+    /**
+     * Score names.
+     */
+    score_names: Array<string>;
+};
+
+/**
+ * Set to gzip for a compressed ExportTraceServiceRequest. Identity or an omitted header sends an uncompressed body.
+ */
+export type OtlpContentEncoding = 'gzip' | 'identity';
 
 export type GetHealthData = {
     body?: never;
@@ -512,9 +561,13 @@ export type GetWhoAmIData = {
 
 export type GetWhoAmIErrors = {
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
+    /**
+     * The token cannot perform this operation for this tenant.
+     */
+    403: ErrorBody;
 };
 
 export type GetWhoAmIError = GetWhoAmIErrors[keyof GetWhoAmIErrors];
@@ -537,25 +590,41 @@ export type IngestSpansData = {
 
 export type IngestSpansErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type IngestSpansError = IngestSpansErrors[keyof IngestSpansErrors];
@@ -573,6 +642,12 @@ export type IngestOtlpTracesData = {
     body: {
         [key: string]: unknown;
     };
+    headers?: {
+        /**
+         * Set to gzip for a compressed ExportTraceServiceRequest. Identity or an omitted header sends an uncompressed body.
+         */
+        'Content-Encoding'?: 'gzip' | 'identity';
+    };
     path?: never;
     query?: never;
     url: '/otlp/v1/traces';
@@ -580,25 +655,37 @@ export type IngestOtlpTracesData = {
 
 export type IngestOtlpTracesErrors = {
     /**
-     * Bad request
+     * The OTLP request was malformed.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The decompressed OTLP request exceeded 32 MiB.
+     */
+    413: ErrorBody;
+    /**
+     * The OTLP Content-Type or Content-Encoding is unsupported.
+     */
+    415: ErrorBody;
+    /**
+     * The tenant OTLP span rate was exceeded; nothing was stored.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * The OTLP export failed internally.
      */
     500: ErrorBody;
+    /**
+     * The hot store cannot accept OTLP writes yet.
+     */
+    503: ErrorBody;
 };
 
 export type IngestOtlpTracesError = IngestOtlpTracesErrors[keyof IngestOtlpTracesErrors];
@@ -621,25 +708,37 @@ export type SearchTracesData = {
 
 export type SearchTracesErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type SearchTracesError = SearchTracesErrors[keyof SearchTracesErrors];
@@ -662,25 +761,45 @@ export type AggregateSpansData = {
 
 export type AggregateSpansErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type AggregateSpansError = AggregateSpansErrors[keyof AggregateSpansErrors];
@@ -707,25 +826,25 @@ export type DeleteTraceData = {
 
 export type DeleteTraceErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
-     */
-    429: ErrorBody;
-    /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type DeleteTraceError = DeleteTraceErrors[keyof DeleteTraceErrors];
@@ -752,29 +871,37 @@ export type GetTraceData = {
 
 export type GetTraceErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Trace not found
+     * The requested resource or table schema was not found.
      */
     404: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type GetTraceError = GetTraceErrors[keyof GetTraceErrors];
@@ -802,29 +929,37 @@ export type GetSpanPayloadData = {
 
 export type GetSpanPayloadErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Span not found
+     * The requested resource or table schema was not found.
      */
     404: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type GetSpanPayloadError = GetSpanPayloadErrors[keyof GetSpanPayloadErrors];
@@ -847,25 +982,37 @@ export type ApplyRetentionData = {
 
 export type ApplyRetentionErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The request exceeded 32 MiB (after decompression for OTLP).
      */
-    429: ErrorBody;
+    413: ErrorBody;
     /**
-     * Internal error
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type ApplyRetentionError = ApplyRetentionErrors[keyof ApplyRetentionErrors];
@@ -888,25 +1035,21 @@ export type CompactData = {
 
 export type CompactErrors = {
     /**
-     * Bad request
-     */
-    400: ErrorBody;
-    /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
-     */
-    429: ErrorBody;
-    /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type CompactError = CompactErrors[keyof CompactErrors];
@@ -931,25 +1074,29 @@ export type ListNamespacesData = {
 
 export type ListNamespacesErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type ListNamespacesError = ListNamespacesErrors[keyof ListNamespacesErrors];
@@ -975,29 +1122,37 @@ export type GetPathSchemaData = {
 
 export type GetPathSchemaErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Schema not found
+     * The requested resource or table schema was not found.
      */
     404: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type GetPathSchemaError = GetPathSchemaErrors[keyof GetPathSchemaErrors];
@@ -1006,7 +1161,7 @@ export type GetPathSchemaResponses = {
     /**
      * OK
      */
-    200: NamespaceSchema;
+    200: NamespaceSchemaResponse;
 };
 
 export type GetPathSchemaResponse = GetPathSchemaResponses[keyof GetPathSchemaResponses];
@@ -1023,23 +1178,31 @@ export type PutPathSchemaData = {
 
 export type PutPathSchemaErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The request exceeded 32 MiB (after decompression for OTLP).
      */
-    429: ErrorBody;
+    413: ErrorBody;
     /**
-     * Internal error
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * Internal server error.
      */
     500: ErrorBody;
 };
@@ -1067,25 +1230,29 @@ export type ListTablesData = {
 
 export type ListTablesErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type ListTablesError = ListTablesErrors[keyof ListTablesErrors];
@@ -1112,27 +1279,23 @@ export type GetTableSchemaData = {
 
 export type GetTableSchemaErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Schema not found
+     * The requested resource or table schema was not found.
      */
     404: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
-     */
-    429: ErrorBody;
-    /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
 };
@@ -1161,29 +1324,41 @@ export type PutTableSchemaData = {
 
 export type PutTableSchemaErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Incompatible schema change
+     * The requested schema change conflicts with the registered schema.
      */
     409: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The request exceeded 32 MiB (after decompression for OTLP).
      */
-    429: ErrorBody;
+    413: ErrorBody;
     /**
-     * Internal error
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type PutTableSchemaError = PutTableSchemaErrors[keyof PutTableSchemaErrors];
@@ -1210,25 +1385,45 @@ export type PutRecordsData = {
 
 export type PutRecordsErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The requested resource or table schema was not found.
+     */
+    404: ErrorBody;
+    /**
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type PutRecordsError = PutRecordsErrors[keyof PutRecordsErrors];
@@ -1256,25 +1451,29 @@ export type DeleteRecordData = {
 
 export type DeleteRecordErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The requested resource or table schema was not found.
      */
-    429: ErrorBody;
+    404: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type DeleteRecordError = DeleteRecordErrors[keyof DeleteRecordErrors];
@@ -1302,29 +1501,37 @@ export type GetRecordData = {
 
 export type GetRecordErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Record not found
+     * The requested resource or table schema was not found.
      */
     404: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type GetRecordError = GetRecordErrors[keyof GetRecordErrors];
@@ -1351,25 +1558,49 @@ export type QueryRecordsData = {
 
 export type QueryRecordsErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The requested resource or table schema was not found.
+     */
+    404: ErrorBody;
+    /**
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type QueryRecordsError = QueryRecordsErrors[keyof QueryRecordsErrors];
@@ -1396,25 +1627,49 @@ export type AggregateRecordsData = {
 
 export type AggregateRecordsErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The requested resource or table schema was not found.
+     */
+    404: ErrorBody;
+    /**
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
+    /**
+     * The query exceeded the configured server timeout.
+     */
+    504: ErrorBody;
 };
 
 export type AggregateRecordsError = AggregateRecordsErrors[keyof AggregateRecordsErrors];
@@ -1437,25 +1692,45 @@ export type IngestEvalsData = {
 
 export type IngestEvalsErrors = {
     /**
-     * Bad request
+     * Bad request, invalid JSON, or a JSON syntax rejection.
      */
     400: ErrorBody;
     /**
-     * Missing or wrong token
+     * Missing or invalid bearer token.
      */
     401: ErrorBody;
     /**
-     * Forbidden
+     * The token cannot perform this operation for this tenant.
      */
     403: ErrorBody;
     /**
-     * Tenant concurrency or rate limit
+     * The requested schema change conflicts with the registered schema.
+     */
+    409: ErrorBody;
+    /**
+     * The request exceeded 32 MiB (after decompression for OTLP).
+     */
+    413: ErrorBody;
+    /**
+     * Unsupported Content-Type or Content-Encoding.
+     */
+    415: ErrorBody;
+    /**
+     * Syntactically valid JSON could not be deserialized into the request shape.
+     */
+    422: string;
+    /**
+     * The tenant concurrency or request rate limit was exceeded.
      */
     429: ErrorBody;
     /**
-     * Internal error
+     * Internal server error.
      */
     500: ErrorBody;
+    /**
+     * The hot store is starting or read-only, or the operation is temporarily unavailable.
+     */
+    503: ErrorBody;
 };
 
 export type IngestEvalsError = IngestEvalsErrors[keyof IngestEvalsErrors];
@@ -1468,3 +1743,21 @@ export type IngestEvalsResponses = {
 };
 
 export type IngestEvalsResponse = IngestEvalsResponses[keyof IngestEvalsResponses];
+
+export type GetOpenApiData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/openapi.json';
+};
+
+export type GetOpenApiResponses = {
+    /**
+     * This OpenAPI document.
+     */
+    200: {
+        [key: string]: unknown;
+    };
+};
+
+export type GetOpenApiResponse = GetOpenApiResponses[keyof GetOpenApiResponses];

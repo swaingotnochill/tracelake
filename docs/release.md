@@ -82,6 +82,10 @@ These are known gaps, not hidden risks:
   `contains_any`, `contains_all`, `text`), and legacy segments lacking a
   summary or path index, still hydrate matching traces from packs. Both paths
   return exact results.
+- **Chaos acceptance is not complete.** The recorded random runs and named
+  failpoints exercise crash recovery, but the full approximately 1,220-run
+  acceptance set in [chaos.md](chaos.md) has not been recorded on a release
+  commit.
 - **No SDKs beyond Python and TypeScript.** The TypeScript SDK is generated
   from the OpenAPI contract and the Python client covers spans, OTLP, search,
   aggregates, path schemas, tables, records, evals, retention, and compaction.
@@ -96,8 +100,9 @@ These are known gaps, not hidden risks:
 - **No encryption at rest of its own.** Use an encrypted local volume
   (`TRACELAKE_DATA_PATH` on LUKS/FileVault/encrypted cloud disk), S3 SSE
   (`AWS_SERVER_SIDE_ENCRYPTION` and optional KMS key), or GCS default/CMEK
-  encryption. Compose forwards the S3 encryption settings; TraceLake holds no
-  encryption keys.
+  encryption. Compose forwards the S3 encryption settings; TraceLake does not
+  manage key lifecycle or rotation. Provider credentials and any SSE-C customer
+  key are supplied through the server environment.
 
 ## Versioning
 
@@ -113,6 +118,7 @@ Data formats have their own versions:
 |---|---|---|
 | Trace pack | v3 | v2 |
 | Record pack | v1 | None |
+| Summary table | v1 (`TLSUMM01`) | Absent file falls back to pack-built summaries |
 | Path index | v1 | None |
 | Manifest | 1 | Missing fields default |
 | Parquet columns | Schema by name | Missing column reads as null |
@@ -146,8 +152,8 @@ Then:
 5. Confirm the audit exceptions in `.cargo/audit.toml` are still accurate.
 6. Confirm the working tree is clean and the commit is the one you intend to
    tag.
-7. Tag `v0.1.0` and write release notes from the commit log. There is no
-   `CHANGELOG.md` yet; the first tag should add one.
+7. Tag `v0.1.0` and write release notes from `CHANGELOG.md` and the commit
+   log. The initial Unreleased section records this readiness wave.
 8. Attach the benchmark scorecards and the commit hash to the release notes.
 
 CI runs the same core checks:

@@ -41,14 +41,15 @@ pub use path_schema::{
 };
 
 pub use schema::{
-    EvolutionError, FieldDef, FieldType, FieldValue, MAX_FIELD_NAME_BYTES, Record, RecordError,
-    SCHEMA_VERSION, SchemaBuilder, SchemaError, TableSchema, coerce_value, typed_value,
+    EvolutionError, FieldDef, FieldType, FieldValue, MAX_FIELD_NAME_BYTES, MAX_FIELDS, Record,
+    RecordError, SCHEMA_VERSION, SchemaBuilder, SchemaError, TableSchema, coerce_value,
+    typed_value,
 };
 
 pub use segment::{
     FieldRange, MAX_PRUNING_SET_VALUES, MAX_TRACKED_DISTINCT_VALUES, RecordStats, SegmentEntry,
-    SegmentFile, SegmentFileKind, SegmentManifest, SegmentStats, SegmentTier, Tombstone,
-    segment_id, set_may_contain_any,
+    SegmentError, SegmentFile, SegmentFileKind, SegmentManifest, SegmentStats, SegmentTier,
+    Tombstone, segment_id, set_may_contain_any,
 };
 
 pub use trace_summary::{SummaryTable, TracePart, TraceRow, TraceSummaryError};

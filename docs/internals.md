@@ -137,11 +137,12 @@ rate below 5% at the 1% target.
 ### Stats pruning
 
 A trace segment prunes on time bounds and manifest status, model, tag, span
-type, and score statistics. Single-layer compacted traces are decided from the
-segment summary table without reading the trace pack. A trace split across
-segments or hot and compacted layers is rebuilt from its trace packs. A path
-predicate prunes on per-path min and max before the pack is read. A record
-segment prunes on per-field bounds and on up to 64 distinct string values.
+type, and score statistics. Structural, full-text, and supported custom-path
+searches merge segment and hot summary tables without reading trace packs,
+including traces split across segments or hot and compacted layers. A path
+predicate prunes on per-path min and max before values or spans are read. A
+record segment prunes on per-field bounds and on up to 64 distinct string
+values.
 
 The pruning law is one-directional: if a segment is pruned, no row in it can
 match. A missing bound never prunes. A path bound is never compared across
@@ -240,8 +241,9 @@ One process owns the hot store for writing. Any number of processes may open it
 read-only, but they see flushed data only.
 
 Compaction is serialized per process by a `tokio::sync::Mutex`. Two processes
-can still compact the same namespace; the manifest fence rejects the stale
-publisher on S3 and in-memory stores. A local directory has no fence.
+can still compact the same namespace; unique per-attempt segment paths prevent
+shared file writes, and the manifest fence rejects the stale publisher on S3,
+GCS, and in-memory stores. A local directory has no generation fence.
 
 | Limit | Default | Configuration |
 |---|---|---|
@@ -252,12 +254,13 @@ publisher on S3 and in-memory stores. A local directory has no fence.
 | Compaction interval | 30 s | `TRACELAKE_COMPACT_INTERVAL_MS` |
 | Spans per segment | 100,000 | `TRACELAKE_COMPACT_MAX_SPANS` |
 | Segments per pass | 8 | `TRACELAKE_COMPACT_MAX_SEGMENTS` |
-| Search results | 100 | request `limit` |
-| Aggregate groups | 100 | request `limit` |
-| Record results | 100 | request `limit` |
+| Search results (HTTP) | 50 | request `limit`, maximum 1000 |
+| Aggregate groups | 100 | request `limit`, maximum 1000 |
+| Record results | 100 | request `limit`, maximum 1000 |
 
-There is no hard maximum on `limit`. The server trusts the caller to keep it
-bounded. A public deployment should add one.
+HTTP search defaults to 50 results; the legacy `TraceSearch` library request
+defaults to 100. Every HTTP search, aggregate, and record limit has a hard
+maximum of 1000, and a larger value returns 400.
 
 The timeout wraps the database call. The concurrency permit is released when
 the call returns, times out, or is cancelled. Reads and ingest share one
@@ -276,13 +279,12 @@ per-tenant rate bucket.
 | Over the concurrency cap or the rate cap | 429 |
 | Read-only process asked to write or compact | 503 |
 | Query past its timeout | 504 |
-| Storage, pack, or internal failure | 500; trace and span query paths redact the detail to stderr |
+| Storage, pack, or internal failure | 500; detail is redacted to stderr |
 
-Trace fetch, search, span aggregate, and compaction return
-`{"error":"internal error"}` on a 500. Ingest and table endpoints return the
-underlying error text, which can name an internal path. That is a known
-redaction gap. Record aggregation with a `filter` is a separate mismatch: it
-returns 500 today, where 400 is intended.
+Trace fetch, search, ingest, table, span aggregate, and compaction paths return
+`{"error":"internal error"}` on a 500 and log details to stderr. Record
+aggregation with a `filter` returns 400 because filters are supported only for
+span aggregation.
 
 ## Verification tiers
 
@@ -294,10 +296,11 @@ Every claim of "verified" names one tier:
 | PROPERTY | Holds for randomized, shrunk cases; seeds committed | `tests/prop_*.rs`, `src/*/verification.rs` |
 | INTEGRATION | Checked end to end on concrete scenarios | `#[tokio::test]` suites, HTTP tests |
 
-The proven core includes the timestamp codec, the bloom bit core and decoder,
-the trace pack and record pack decoders, the merge laws, `FieldType` tags, and
-the record prune bounds. SlateDB, tokio, axum, `object_store`, serde, chrono,
-and crc32fast are trusted boundaries. No proof crosses into them.
+Kani harnesses cover the timestamp codec, the bloom bit core and decoder, the
+trace pack and record pack decoders, the merge laws, `FieldType` tags, and the
+record prune bounds. A harness earns PROVEN only when its run completes. SlateDB,
+tokio, axum, `object_store`, serde, chrono, and crc32fast are trusted boundaries.
+No proof crosses into them.
 
 The full coverage manifest and the contributor protocol are in
 [verification.md](verification.md). A new pure function in `tracelake-core` or
@@ -317,9 +320,10 @@ key. A read-only process sees only flushed hot data.
 **A trace is out of order.** The timestamp segment is 20 digits. A hand-built
 key with a different width sorts wrong.
 
-**A search returns fewer rows than expected.** Check `limit` (default 100),
-then the time bounds, then tombstones. A path filter that cannot use the index
-falls back to a pack scan; that is slower, not wrong.
+**A search returns fewer rows than expected.** Check `limit` (HTTP default 50,
+legacy library default 100), then the time bounds, then tombstones. A path
+filter that cannot use the index falls back to exact stored values or a pack
+scan; that is slower, not wrong.
 
 **A text query misses a recent span.** Check whether the namespace declares a
 path schema. With a schema, only paths declared `full_text_search: true` enter

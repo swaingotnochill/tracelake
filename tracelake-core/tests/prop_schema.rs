@@ -2,6 +2,7 @@ use proptest::prelude::*;
 use serde_json::{Value, json};
 use tracelake_core::{
     EvolutionError, FieldDef, FieldType, Record, RecordError, SchemaError, TableSchema,
+    coerce_value,
 };
 
 const NAME_ALPHABET: &[char] = &['a', 'b', 'c', '0', '1'];
@@ -292,5 +293,90 @@ proptest! {
             .set("with_default", serde_json::Value::Null);
         schema.fill_defaults(&mut nulled);
         prop_assert_eq!(nulled.get("with_default"), Some(&json!("fallback")));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn shape_validation_enforces_default_type_and_required_null_rule(
+        field_type in field_type(),
+        required in any::<bool>(),
+        null_default in any::<bool>(),
+    ) {
+        let schema = TableSchema {
+            version: tracelake_core::SCHEMA_VERSION,
+            table: "prop".to_string(),
+            primary_key: "id".to_string(),
+            fields: vec![
+                FieldDef {
+                    name: "id".to_string(),
+                    field_type: FieldType::String,
+                    required: false,
+                    default: None,
+                },
+                FieldDef {
+                    name: "feature".to_string(),
+                    field_type,
+                    required,
+                    default: Some(if null_default {
+                        Value::Null
+                    } else {
+                        value_for(field_type)
+                    }),
+                },
+            ],
+        };
+
+        if required && null_default {
+            prop_assert_eq!(
+                schema.validate_shape(),
+                Err(SchemaError::InvalidDefault { name: "feature".to_string() })
+            );
+        } else {
+            prop_assert_eq!(schema.validate_shape(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn mistyped_defaults_are_rejected(field_type in field_type()) {
+        let Some(default) = wrong_value(field_type) else {
+            return Ok(());
+        };
+        let schema = TableSchema {
+            version: tracelake_core::SCHEMA_VERSION,
+            table: "prop".to_string(),
+            primary_key: "id".to_string(),
+            fields: vec![
+                FieldDef {
+                    name: "id".to_string(),
+                    field_type: FieldType::String,
+                    required: false,
+                    default: None,
+                },
+                FieldDef {
+                    name: "feature".to_string(),
+                    field_type,
+                    required: false,
+                    default: Some(default),
+                },
+            ],
+        };
+        prop_assert_eq!(
+            schema.validate_shape(),
+            Err(SchemaError::InvalidDefault { name: "feature".to_string() })
+        );
+    }
+
+    #[test]
+    fn float_to_i64_coercion_matches_exact_numeric_bounds(value in any::<f64>()) {
+        const UPPER: f64 = 9_223_372_036_854_775_808.0;
+        let expected = (value.is_finite()
+            && value.fract() == 0.0
+            && value >= i64::MIN as f64
+            && value < UPPER)
+            .then(|| json!(value as i64));
+        prop_assert_eq!(coerce_value(&Value::from(value), FieldType::I64), expected);
     }
 }

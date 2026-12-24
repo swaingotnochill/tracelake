@@ -140,20 +140,45 @@ impl PathFilter {
         }
     }
 
+    /// `And` intersects child trace-id sets, not span documents: different
+    /// spans of one trace may satisfy different branches. `Or` is a union.
     /// Trace ids the path index can prove match, or `None` when the index
     /// cannot answer and the caller must scan the pack.
     pub fn matching_trace_ids(&self, index: &PathIndex) -> Option<BTreeSet<String>> {
-        let docs = self.matching_docs(index)?;
-        let doc_count = docs.len();
-        let mut trace_ids = BTreeSet::new();
-        for doc in docs {
-            trace_ids.insert(index.trace_for_doc(doc)?.to_string());
+        match self {
+            PathFilter::Predicate(_) => {
+                let docs = self.matching_docs(index)?;
+                let doc_count = docs.len();
+                let mut trace_ids = BTreeSet::new();
+                for doc in docs {
+                    trace_ids.insert(index.trace_for_doc(doc)?.to_string());
+                }
+                assert!(trace_ids.len() <= doc_count);
+                if doc_count == 0 {
+                    assert!(trace_ids.is_empty());
+                }
+                Some(trace_ids)
+            }
+            PathFilter::And(filters) => {
+                let mut trace_ids: Option<BTreeSet<String>> = None;
+                for filter in filters {
+                    let child = filter.matching_trace_ids(index)?;
+                    trace_ids = Some(match trace_ids {
+                        None => child,
+                        Some(existing) => existing.intersection(&child).cloned().collect(),
+                    });
+                }
+                trace_ids
+            }
+            PathFilter::Or(filters) => {
+                let mut trace_ids = BTreeSet::new();
+                for filter in filters {
+                    trace_ids.extend(filter.matching_trace_ids(index)?);
+                }
+                Some(trace_ids)
+            }
+            PathFilter::Not(_) => None,
         }
-        assert!(trace_ids.len() <= doc_count);
-        if doc_count == 0 {
-            assert!(trace_ids.is_empty());
-        }
-        Some(trace_ids)
     }
 
     /// The predicate when the whole filter is one span-scoped predicate that a
@@ -169,32 +194,9 @@ impl PathFilter {
     fn matching_docs(&self, index: &PathIndex) -> Option<BTreeSet<u32>> {
         match self {
             PathFilter::Predicate(predicate) => predicate.matching_docs(index),
-            PathFilter::And(filters) => {
-                let mut docs: Option<BTreeSet<u32>> = None;
-                for filter in filters {
-                    docs = Some(match docs {
-                        None => filter.matching_docs(index)?,
-                        Some(existing) => existing
-                            .intersection(&filter.matching_docs(index)?)
-                            .copied()
-                            .collect(),
-                    });
-                }
-                docs
-            }
-            PathFilter::Or(filters) => {
-                let mut docs = BTreeSet::new();
-                for filter in filters {
-                    docs.extend(filter.matching_docs(index)?);
-                }
-                Some(docs)
-            }
-            // Negation on the index may exclude a trace that matches on a
-            // missing path; only the exact span scan can evaluate it.
-            PathFilter::Not(_) => None,
+            PathFilter::And(_) | PathFilter::Or(_) | PathFilter::Not(_) => None,
         }
     }
-
     fn uses_trace_scope(&self) -> bool {
         match self {
             PathFilter::Predicate(predicate) => predicate.scope == FilterScope::Trace,
@@ -1609,6 +1611,31 @@ mod tests {
         assert_eq!(
             trace_ids.into_iter().collect::<Vec<_>>(),
             vec!["trace-b".to_string()]
+        );
+    }
+
+    #[test]
+    fn and_candidates_intersect_traces_not_spans() {
+        let spans = trace_spans();
+        let index = PathIndex::from_spans(&spans).unwrap();
+        let filter = PathFilter::And(vec![
+            predicate(
+                FilterScope::Any,
+                "attributes.user_id",
+                PathOperator::Eq,
+                Some(json!("u1")),
+            ),
+            predicate(
+                FilterScope::Any,
+                "attributes.tool",
+                PathOperator::Eq,
+                Some(json!("search")),
+            ),
+        ]);
+
+        assert_eq!(
+            filter.matching_trace_ids(&index),
+            Some(["trace-a".to_string()].into_iter().collect())
         );
     }
 

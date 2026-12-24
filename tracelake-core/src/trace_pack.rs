@@ -47,6 +47,10 @@ const MIN_COMPRESS_BYTES: usize = 256;
 /// unbounded allocation.
 const MAX_BLOCK_BYTES: usize = 1 << 30;
 
+/// Small initial allocation for block rows. The directory count is untrusted;
+/// decoding grows the vector only as rows are actually found.
+const MAX_INITIAL_SPAN_CAPACITY: usize = 16;
+
 /// Errors returned while encoding or reading a trace pack.
 #[derive(Debug, Error)]
 pub enum TracePackError {
@@ -64,6 +68,11 @@ pub enum TracePackError {
 
     #[error("trace {trace_id} has no spans")]
     EmptyTrace { trace_id: String },
+
+    #[error(
+        "span {span_id} does not share the tenant, namespace, and trace id of trace {trace_id}"
+    )]
+    SpanTraceMismatch { trace_id: String, span_id: String },
 
     #[error("trace id is not valid utf-8")]
     InvalidTraceId,
@@ -95,6 +104,9 @@ pub enum TracePackError {
 
     #[error("trace block compression failed: {0}")]
     Compression(#[from] std::io::Error),
+
+    #[error("trace block declares {expected} spans but contains {found}")]
+    SpanCountMismatch { expected: u32, found: usize },
 
     #[error("span decode failed: {0}")]
     SpanDecode(#[from] serde_json::Error),
@@ -137,6 +149,7 @@ pub fn encode_trace_pack(traces: &[Trace]) -> Result<Vec<u8>, TracePackError> {
                 trace_id: trace.trace_id.clone(),
             });
         }
+        validate_trace_identity(trace)?;
 
         let block_start = blocks.len();
         let mut raw: Vec<u8> = Vec::new();
@@ -195,6 +208,21 @@ pub fn encode_trace_pack(traces: &[Trace]) -> Result<Vec<u8>, TracePackError> {
     pack.extend_from_slice(&checksum.to_le_bytes());
 
     Ok(pack)
+}
+
+/// Rejects spans whose storage identity disagrees with their enclosing trace.
+fn validate_trace_identity(trace: &Trace) -> Result<(), TracePackError> {
+    if let Some(span) = trace.spans.iter().find(|span| {
+        span.tenant_id != trace.tenant_id
+            || span.namespace != trace.namespace
+            || span.trace_id != trace.trace_id
+    }) {
+        return Err(TracePackError::SpanTraceMismatch {
+            trace_id: trace.trace_id.clone(),
+            span_id: span.span_id.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// Frames one trace block: a codec byte followed by the payload. Compression
@@ -379,7 +407,10 @@ pub fn decode_trace_block_as<T: DeserializeOwned>(
         Cow::Borrowed(block)
     };
 
-    let mut spans = Vec::with_capacity(span_count as usize);
+    let initial_capacity = (span_count as usize)
+        .min(payload.len() / 5)
+        .min(MAX_INITIAL_SPAN_CAPACITY);
+    let mut spans = Vec::with_capacity(initial_capacity);
     let mut pos = 0;
 
     while pos < payload.len() {
@@ -398,6 +429,12 @@ pub fn decode_trace_block_as<T: DeserializeOwned>(
     if pos != payload.len() {
         return Err(TracePackError::TrailingBytes {
             extra: payload.len() - pos,
+        });
+    }
+    if spans.len() != span_count as usize {
+        return Err(TracePackError::SpanCountMismatch {
+            expected: span_count,
+            found: spans.len(),
         });
     }
 
@@ -440,7 +477,8 @@ impl TracePack<'_> {
 
     /// Every trace_id in the pack, sorted.
     pub fn trace_ids(&self) -> Result<Vec<String>, TracePackError> {
-        let mut ids = Vec::with_capacity(self.header.trace_count);
+        let capacity = self.header.trace_count.min(self.directory.len() / 8);
+        let mut ids = Vec::with_capacity(capacity);
         for index in 0..self.header.trace_count {
             let (trace_id, _) = entry_in_directory(self.directory, &self.header, index)?;
             ids.push(trace_id.to_string());
@@ -580,7 +618,7 @@ mod tests {
     use super::*;
     use crate::span::{EvalScore, SpanStatus, SpanType, TokenUsage};
     use chrono::{TimeZone, Utc};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn sample_span(trace_id: &str, span_id: &str, seconds: u32) -> Span {
         Span {
@@ -752,6 +790,52 @@ mod tests {
         let error = encode_trace_pack(&traces).expect_err("empty trace should fail");
 
         assert!(matches!(error, TracePackError::EmptyTrace { .. }));
+    }
+
+    #[test]
+    fn mismatched_span_identity_is_rejected() {
+        for field in 0..3 {
+            let mut trace = sample_trace("trace-1", &["span-1"]);
+            match field {
+                0 => trace.spans[0].tenant_id = "other-tenant".to_string(),
+                1 => trace.spans[0].namespace = "other-namespace".to_string(),
+                _ => trace.spans[0].trace_id = "other-trace".to_string(),
+            }
+
+            let error = encode_trace_pack(std::slice::from_ref(&trace))
+                .expect_err("mismatched span identity should fail");
+            assert!(matches!(
+                error,
+                TracePackError::SpanTraceMismatch { span_id, .. } if span_id == "span-1"
+            ));
+        }
+    }
+
+    #[test]
+    fn forged_span_counts_are_rejected_after_checksum_validation() {
+        let empty = [BLOCK_RAW];
+        let error = decode_trace_block_as::<Value>(&empty, u32::MAX, checksum(&empty), true)
+            .expect_err("an empty block cannot contain u32::MAX rows");
+        assert!(matches!(
+            error,
+            TracePackError::SpanCountMismatch {
+                expected: u32::MAX,
+                found: 0
+            }
+        ));
+
+        let mut one_row = vec![BLOCK_RAW];
+        one_row.extend_from_slice(&(4u32).to_le_bytes());
+        one_row.extend_from_slice(b"null");
+        let error = decode_trace_block_as::<Value>(&one_row, 2, checksum(&one_row), true)
+            .expect_err("one row cannot satisfy a count of two");
+        assert!(matches!(
+            error,
+            TracePackError::SpanCountMismatch {
+                expected: 2,
+                found: 1
+            }
+        ));
     }
 
     #[test]

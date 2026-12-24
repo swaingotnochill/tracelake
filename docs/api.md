@@ -16,7 +16,9 @@ as public `GET /openapi.json`. Clients are in
 ## Authentication
 
 Authentication is optional. With neither token variable set, the server trusts
-the network. It binds to loopback by default regardless of auth.
+the network. It binds to loopback by default regardless of auth. Invalid token
+syntax, a blank configured token, or a duplicate token fails startup instead of
+silently disabling authentication.
 
 | Variable | Meaning |
 |---|---|
@@ -32,7 +34,12 @@ need a write grant for that tenant. `/v1/compact` needs the admin token.
 
 A request with no token, or an unknown token, returns 401. A token for another
 tenant, a read token on a write route, or a tenant token on `/v1/compact`
-returns 403.
+returns 403. Authentication errors use the same JSON `{"error":"message"}`
+envelope as other errors.
+
+A process started with `TRACELAKE_READ_ONLY=1` serves reads and returns 503 on
+every mutation route, including ingest, OTLP, schema changes, eval ingest,
+deletes, retention, and compaction.
 
 The viewer under `/ui`, `/health`, `/health/live`, and `/metrics` are public
 and skip the token check so probes, static assets, and scrapers can load.
@@ -45,7 +52,7 @@ and skip the token check so probes, static assets, and scrapers can load.
 | Query timeout | 30 s | `TRACELAKE_QUERY_TIMEOUT_MS` |
 | Concurrent reads per tenant | 16 | `TRACELAKE_TENANT_CONCURRENCY` |
 | Reads and ingest per tenant per second | disabled | `TRACELAKE_TENANT_RATE` |
-| Search results | 100 | request `limit`, maximum 1000 |
+| Search results | 50 | request `limit`, maximum 1000 |
 | Aggregate groups | 100 | request `limit`, maximum 1000 |
 | Record results | 100 | request `limit`, maximum 1000 |
 
@@ -120,6 +127,48 @@ counter.
 | 500 | Internal error. Every path returns `{"error":"internal error"}` and logs the detail to stderr. |
 | 503 | The process is read-only, the database is read-only, or the hot store is still loading |
 | 504 | Query exceeded its timeout |
+
+## Token identity
+
+```
+GET /v1/whoami
+```
+
+Returns the permissions established by authentication:
+
+```json
+{"auth":"tenant","tenant_id":"acme","can_write":false}
+```
+
+`auth` is `none` when tokens are not configured, `admin` for the admin token, or
+`tenant` for a tenant token. `tenant_id` is null for `none` and `admin`. A
+missing or unknown token receives 401 when authentication is configured.
+
+## List namespaces
+
+```
+GET /v1/namespaces
+GET /v1/namespaces?tenant_id=acme
+```
+
+Returns every tenant/namespace with hot data, compacted data, tombstones, a
+table schema, or a path schema. A tenant token always sees only its own tenant;
+an open or admin caller may use `tenant_id` to narrow the list. Entries are
+sorted by tenant, then namespace.
+
+```json
+{
+  "namespaces": [{
+    "tenant_id": "acme",
+    "namespace": "prod",
+    "span_count": 120,
+    "last_write_time": "2026-10-01T12:00:00.000Z"
+  }]
+}
+```
+
+`span_count` combines hot span keys and compacted segment counts.
+`last_write_time` is null until the namespace records a write.
 
 ## Ingest spans
 
@@ -217,6 +266,17 @@ Spans are sorted by `start_time`, then `span_id`. Hot spans override compacted
 copies with the same `span_id`. Returns 404 when no source holds the trace or
 when it has been deleted.
 
+### Unreadable spans
+
+When a writer opens the hot store, a hot span it cannot decode, a span stored
+under a key that is not its own, a span that cannot be summarized, or an invalid
+trace-tombstone key is moved unchanged into the quarantine key family and
+removed from normal reads. Startup continues after that batch is durable.
+Read-only servers quarantine nothing: they skip unreadable hot entries and log
+up to 20 keys. A trace with no readable hot or compacted spans therefore returns
+404. Unreadable record values are not quarantined, and damaged compacted segment
+files still return a server error rather than partial data.
+
 ## Delete a trace
 
 ```
@@ -274,9 +334,11 @@ matches when at least one span satisfies every structural filter. A path filter
 is evaluated against the whole trace according to its scope. `text_query` uses
 Tantivy query syntax and combines with the structural filters.
 
-Single-layer compacted traces are decided from segment summary tables without
-reading trace packs. Traces split across several segments or hot and compacted
-layers are rebuilt from their trace packs.
+Structural, full-text, and supported custom-path searches merge segment and hot
+summary tables without reading trace packs, including traces split across
+segments or hot and compacted layers. A custom filter an index cannot answer or
+a declared rollup can still decode values or spans from a pack; older segments
+without summaries use the legacy-summary fallback.
 
 Response:
 
@@ -367,10 +429,11 @@ needs a numeric field.
 
 The filter is optional. When set, it selects whole traces; every span of a
 matching trace is aggregated. An indexed single-span `attributes.*` predicate
-over cold single-segment traces, or over a hot-only namespace, reads the
-segment `.columns` or hot Parquet directly. Hot-cold traces, multi-segment
-traces, and predicates that need span attributes still work by hydrating the
-matching traces from their packs; both paths return exact results.
+reads the segment `.columns` and hot Parquet directly for hot-only,
+single-segment, multi-segment, and hot+cold layouts. Predicates or scopes that
+need span attributes still hydrate matching traces from their packs; the direct
+and fallback paths both return exact results, and legacy segments without a
+summary or path index use the fallback.
 
 Response:
 
@@ -440,8 +503,9 @@ Response:
 ```
 
 `field_type` is `bool`, `i64`, `f64`, `timestamp`, `string`, `json`, or an array
-such as `[]string`. Returns 404 until the namespace has observed or declared at
-least one path.
+such as `[]string`. Returns 404 only for an empty namespace. A namespace that
+has spans but no observed or declared paths returns 200 with an empty `paths`
+object.
 
 ### Declare paths
 
@@ -466,8 +530,15 @@ A new path requires `field_type`. Unspecified flags keep their inferred values.
 Declared paths pin their type; an incompatible observed value increments
 `conflicts` instead of changing the declared type.
 
-Span paths must start with `attributes`, `input`, or `output`. A `trace.*` path
-must declare a `rollup`:
+Path declarations may start with `attributes`, `input`, or `output`. For
+`POST /v1/traces/search`, however, span-scoped filter paths must start with
+`attributes`; `input.*`, `output.*`, and non-attribute span paths return 400
+because HTTP search never reads payload values. Trace-scoped filter paths start
+with `trace`. The legacy library `TraceLakeReader::search_traces` accepts
+payload filter paths and `TraceSearch.include_paths`; the HTTP search body has
+no `include_paths` field and rejects it as unknown.
+
+A `trace.*` path must declare a `rollup`:
 
 ```json
 {
@@ -481,7 +552,8 @@ must declare a `rollup`:
 ```
 
 `rollup` supports `root`, `max`, `min`, `sum`, and `count` over a span path.
-The result is available as `trace.max_score` in filters and `include_paths`.
+The result is available as `trace.max_score` in filters and in the legacy
+library's `include_paths` projections.
 
 Set `"materialize": true` on an `attributes.*` path to write it as a Parquet
 column during compaction. The path must have an ordered scalar type and no
@@ -797,8 +869,9 @@ Operators:
 | `contains_all` | array of scalars | Every element matches |
 | `text` | string | Case-insensitive token match |
 
-Span-scoped paths start with `attributes`, `input`, or `output`. Trace-scoped
-paths start with `trace`.
+For HTTP trace search, span-scoped paths must start with `attributes`; payload
+paths are rejected with 400. Trace-scoped paths start with `trace`. Declarations
+and the legacy library search also permit `input` and `output` span paths.
 
 The trace view exposes:
 

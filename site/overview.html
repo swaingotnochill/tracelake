@@ -36,6 +36,7 @@
 <li><a href="goal.html">Goal</a></li>
 <li><a href="release.html">Release</a></li>
 <li><a href="verification.html">Verification</a></li>
+<li><a href="verification-run-2026-12-19.html">Verification run 2026-12-19</a></li>
 </ul>
 <p class="nav-section">Research</p><ul>
 <li><a href="research.html">Research notes</a></li>
@@ -154,7 +155,7 @@ cargo run --release -p schema-tour</code></pre>
 <p>Every run prints the dataset shape, a corpus-derived oracle, the phase timings, and the scorecard path. A fast wrong answer fails the run. The measured numbers and their caveats are in <a href="benchmarks.html">docs/benchmarks.md</a>.</p>
 <h2 id="status-and-limits">Status and limits</h2>
 <p>Implemented: ingest, trace fetch, structural and full-text search with bounded previews, path filters, trace rollups, Parquet aggregation, typed tables with schema evolution, inspect-ai eval ingest, deletes, retention, crash-safe span and record compaction with no late-key watermark, fenced manifests, read-only serving, optional auth, local, S3, or GCS storage, OTLP/HTTP ingest, operational metrics at <code>/metrics</code>, an OpenAPI 3.1 contract at <code>openapi/tracelake.openapi.json</code> (served at <code>/openapi.json</code>), a generated TypeScript SDK in <code>clients/typescript</code>, a dependency-free Python client in <code>clients/python</code>, and the web viewer.</p>
-<p>Known gaps: GCS is configuration-tested only; some filtered span aggregation and layered-trace search paths read whole packs; no multi-region replication, vector search, or SDKs beyond Python. The full list and release criteria are in <a href="release.html">docs/release.md</a>.</p>
+<p>Known gaps: GCS is configuration-tested only; some custom-filter and filtered span-aggregation paths read stored values or packs as a fallback; no multi-region replication, vector search, or SDKs beyond Python and TypeScript. The full list and release criteria are in <a href="release.html">docs/release.md</a>.</p>
 <p>Chaos tests:</p>
 <pre><code class="language-bash">cargo run -p tracelake-chaos -- --runs 1000 --seed 42</code></pre>
 <p>The harness kills a real server with <code>kill -9</code> at seeded moments and named crash points, restarts it, and verifies that acknowledged spans are never lost, duplicated, or resurrected. See <a href="chaos.html">docs/chaos.md</a>.</p>

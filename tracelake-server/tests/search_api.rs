@@ -478,6 +478,51 @@ async fn every_sort_orders_with_missing_values_last() {
 }
 
 #[tokio::test]
+async fn search_requires_a_json_content_type() {
+    let app = app().await;
+    let body = json!({ "tenant_id": TENANT, "namespace": NAMESPACE }).to_string();
+    for content_type in [None, Some("text/plain")] {
+        let mut request = Request::builder().method("POST").uri("/v1/traces/search");
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from(body.clone()))
+                    .expect("request builds"),
+            )
+            .await
+            .expect("request completes");
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .expect("content type"),
+            "application/json"
+        );
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body reads")
+            .to_bytes();
+        let error: Value = serde_json::from_slice(&bytes).expect("error is JSON");
+        assert_eq!(error["error"], "content-type must be application/json");
+    }
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/traces/search")
+        .header("content-type", "application/json; charset=utf-8")
+        .body(Body::from(body))
+        .expect("request builds");
+    let response = app.oneshot(request).await.expect("request completes");
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn malformed_searches_are_400s() {
     let app = loaded_app().await;
     let (_, first) = search(&app, json!({ "limit": 1 })).await;

@@ -18,14 +18,14 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin tracelake \
     && install -d -o tracelake -g tracelake /data /app
-COPY --from=build /build/target/release/tracelake-server /usr/local/bin/tracelake-server
-COPY --from=ui /build/tracelake-ui/dist /app/ui
+COPY --from=build --chown=10001:10001 /build/target/release/tracelake-server /usr/local/bin/tracelake-server
+COPY --from=ui --chown=10001:10001 /build/tracelake-ui/dist /app/ui
 ENV TRACELAKE_ADDR=0.0.0.0:8080 \
     TRACELAKE_DATA_DIR=/data \
     TRACELAKE_UI_DIR=/app/ui
 VOLUME ["/data"]
 EXPOSE 8080
-USER tracelake
+USER 10001
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --retries=3 \
     CMD curl --fail --silent --show-error http://127.0.0.1:8080/health || exit 1
 ENTRYPOINT ["tracelake-server"]
