@@ -202,12 +202,18 @@ them in a DataFusion `SessionContext`, and run one SQL statement.
 
 - Unfiltered span aggregation reads the segment `.columns` files plus a
   temporary batch for hot spans.
-- Filtered span aggregation uses segment `.columns` for an indexed single-span
-  `attributes.*` predicate over a cold single-segment trace or a hot-only
-  namespace. It filters candidate trace ids and requested columns in Parquet.
-  Hot-cold traces, multi-segment traces, and predicates needing span attributes
-  collect matching traces through the path index and build a temporary batch
-  from their spans; both paths return exact results.
+- Filtered span aggregation uses segment `.columns` plus the hot Parquet batch
+  for an indexed single-span `attributes.*` predicate across hot-only, cold,
+  multi-segment, and hot+cold layered traces. It maps path-index span documents
+  to summary span ids and keeps the newest live copy per span id before reading
+  candidate columns. Predicates or scopes the path index cannot answer still
+  collect matching traces from their spans and build a temporary batch; both
+  paths return exact results.
+- Structural search merges layered traces from segment summary parts and hot
+  summary tables, so status, model, time, tag, type, score, and text filters do
+  not read trace packs. Only custom path predicates whose index cannot answer
+  (e.g. path `text`/set containment or truncated indexes) and declared rollups
+  decode path values or spans from a pack.
 - Record aggregation reads the table's `.columns` files plus a hot batch.
 - A `NOT IN (SELECT id FROM tombstones)` clause removes deleted ids.
 - A `ROW_NUMBER()` over `(trace_id, span_id)` or the record primary key keeps

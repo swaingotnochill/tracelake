@@ -173,9 +173,12 @@ POST /v1/traces/search
 The result is a list of `TraceSummary` objects, not full traces. A caller that
 needs payloads calls the fetch endpoint per trace.
 
-A structural search over single-layer compacted traces reads segment summary
-tables, not trace packs. Traces split across segments or hot and compacted
-layers are still rebuilt from packs. The
+A structural search reads segment summary tables and merges layered traces
+from their summary parts without trace packs. Custom path filters that the path
+index cannot answer and declared rollups may still decode attributes/spans from
+a pack. Filtered span aggregation uses segment columns across layers for
+indexed single-span `attributes.*` predicates, with a pack fallback for other
+predicate shapes. The
 time filter prunes at the segment level. Status and model filters are applied
 after the pack is decoded. A path index removes most of that cost when the query
 has a path filter, because it returns candidate trace ids. A text index narrows

@@ -11,7 +11,7 @@ use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slatedb::object_store::path::Path;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use tempfile::TempDir;
 use tracelake_compact::{
     build_record_batch, build_span_batch, encode_parquet, read_record_manifest,
@@ -376,23 +376,63 @@ impl TraceLakeReader {
         let Ok(span_path) = tracelake_core::Path::parse(&predicate.path) else {
             return Ok(None);
         };
-        let mut candidates: BTreeSet<String> = hot_spans
+        let mut hot_candidates: BTreeSet<String> = hot_spans
             .iter()
             .filter(|span| {
                 !deleted.contains(&span.trace_id) && predicate.matches_span(span, &span_path)
             })
             .map(|span| span.trace_id.clone())
             .collect();
+        let entries = manifest
+            .map(|manifest| manifest.segments.as_slice())
+            .unwrap_or(&[]);
+
+        let mut tables = Vec::with_capacity(entries.len());
+        let mut matched_docs = Vec::with_capacity(entries.len());
         let mut cold_candidates = BTreeSet::new();
-        let (scanned, pruned) = match self
-            .extend_indexed_candidates(manifest, filter, &mut cold_candidates)
-            .await?
-        {
-            Some(counts) => counts,
-            None => return Ok(None),
-        };
+        let mut scanned = 0u64;
+        let mut pruned = 0u64;
+        for entry in entries {
+            let has_summary = entry
+                .files
+                .iter()
+                .any(|file| file.kind == SegmentFileKind::Summary);
+            if !has_summary {
+                return Ok(None);
+            }
+            let table = self.segment_table(entry).await?;
+            if !table.aligned {
+                return Ok(None);
+            }
+            tables.push(table);
+            if !filter.may_match_segment(&entry.stats) {
+                pruned += 1;
+                matched_docs.push(None);
+                continue;
+            }
+            scanned += 1;
+            match self.lookup_path(entry, filter).await? {
+                crate::path_index::PathLookup::Found(slice) => {
+                    let table = tables.last().expect("table pushed for this entry");
+                    if slice.doc_count as usize != table.table.span_count() {
+                        return Ok(None);
+                    }
+                    let Some(docs) = predicate.matching_entry_docs(&slice.entry) else {
+                        return Ok(None);
+                    };
+                    cold_candidates.extend(slice.trace_ids);
+                    matched_docs.push(Some(docs));
+                }
+                crate::path_index::PathLookup::Absent => {
+                    matched_docs.push(Some(BTreeSet::new()));
+                }
+                crate::path_index::PathLookup::Unsupported => return Ok(None),
+            }
+        }
+        hot_candidates.retain(|trace_id| !deleted.contains(trace_id));
+        cold_candidates.retain(|trace_id| !deleted.contains(trace_id));
+        let mut candidates = hot_candidates;
         candidates.extend(cold_candidates);
-        candidates.retain(|trace_id| !deleted.contains(trace_id));
         if candidates.is_empty() {
             return Ok(Some(AggregateResult {
                 rows: Vec::new(),
@@ -400,50 +440,76 @@ impl TraceLakeReader {
                 pruned_segments: pruned,
             }));
         }
-        let entries = manifest
-            .map(|manifest| manifest.segments.as_slice())
-            .unwrap_or(&[]);
-        // A path match in an older copy is not a match on the visible trace.
-        // Hot copies beside compacted segments and multi-segment traces need
-        // the match-and-hydrate path.
-        if !entries.is_empty()
-            && candidates
-                .iter()
-                .any(|trace_id| hot_spans.iter().any(|span| &span.trace_id == trace_id))
-        {
-            return Ok(None);
-        }
-        let files = if entries.is_empty() {
-            Vec::new()
-        } else if entries.len() == 1 {
-            let Some(entry) = entries.first() else {
-                return Ok(None);
-            };
-            let Some(file) = entry
-                .files
-                .iter()
-                .find(|file| file.kind == SegmentFileKind::Columns)
-            else {
-                return Ok(None);
-            };
-            vec![file.path.clone()]
+
+        let locations = if entries.is_empty() {
+            None
         } else {
-            let locations = self.layer_index(tenant_id, namespace, entries).await?;
-            if candidates
-                .iter()
-                .any(|trace_id| locations.locations(trace_id).len() > 1)
-            {
-                return Ok(None);
+            Some(self.layer_index(tenant_id, namespace, entries).await?)
+        };
+        let mut hot_by_trace: HashMap<&str, Vec<&Span>> = HashMap::new();
+        for span in hot_spans {
+            if !deleted.contains(&span.trace_id) {
+                hot_by_trace
+                    .entry(span.trace_id.as_str())
+                    .or_default()
+                    .push(span);
             }
-            let Some(files) = Self::column_files_for_traces(entries, &locations, &candidates)
-            else {
-                return Ok(None);
-            };
-            files
+        }
+        let mut matched = BTreeSet::new();
+        let mut live: HashMap<String, bool> = HashMap::new();
+        for trace_id in &candidates {
+            live.clear();
+            if let Some(locations) = &locations {
+                for &(segment, trace_ordinal) in locations.locations(trace_id) {
+                    let Some(table) = tables.get(segment as usize) else {
+                        return Ok(None);
+                    };
+                    let docs = matched_docs.get(segment as usize).and_then(Option::as_ref);
+                    for &span_ordinal in table.table.trace_spans(trace_ordinal) {
+                        let span_id = table
+                            .table
+                            .spans
+                            .span_id
+                            .get(span_ordinal as usize)
+                            .to_string();
+                        let matches = docs.is_some_and(|docs| docs.contains(&span_ordinal));
+                        live.insert(span_id, matches);
+                    }
+                }
+            }
+            if let Some(spans) = hot_by_trace.get(trace_id.as_str()) {
+                for span in spans {
+                    live.insert(
+                        span.span_id.clone(),
+                        predicate.matches_span(span, &span_path),
+                    );
+                }
+            }
+            if live.values().any(|matched| *matched) {
+                matched.insert(trace_id.clone());
+            }
+        }
+        if matched.is_empty() {
+            return Ok(Some(AggregateResult {
+                rows: Vec::new(),
+                scanned_segments: scanned,
+                pruned_segments: pruned,
+            }));
+        }
+
+        let files = match &locations {
+            None => Vec::new(),
+            Some(locations) => {
+                let Some(files) = Self::column_files_for_traces(entries, locations, &matched)
+                else {
+                    return Ok(None);
+                };
+                files
+            }
         };
         let hot: Vec<Span> = hot_spans
             .iter()
-            .filter(|span| !deleted.contains(&span.trace_id) && candidates.contains(&span.trace_id))
+            .filter(|span| !deleted.contains(&span.trace_id) && matched.contains(&span.trace_id))
             .cloned()
             .collect();
         let hot_parquet = if hot.is_empty() {
@@ -460,7 +526,7 @@ impl TraceLakeReader {
                     pruned_segments: pruned,
                     dedupe_key: Some(vec!["trace_id".to_string(), "span_id".to_string()]),
                     dedupe_order: Some("start_time_ns"),
-                    include_traces: Some(candidates),
+                    include_traces: Some(matched),
                 },
                 request,
                 columns,
@@ -468,36 +534,6 @@ impl TraceLakeReader {
             )
             .await?;
         Ok(Some(result))
-    }
-
-    /// Adds path-index trace candidates from every segment the filter bounds
-    /// do not prune. Returns `None` when a segment cannot answer from its
-    /// index so the pack path must run.
-    async fn extend_indexed_candidates(
-        &self,
-        manifest: Option<&tracelake_core::SegmentManifest>,
-        filter: &PathFilter,
-        candidates: &mut BTreeSet<String>,
-    ) -> Result<Option<(u64, u64)>, QueryError> {
-        let mut scanned = 0u64;
-        let mut pruned = 0u64;
-        if let Some(manifest) = manifest {
-            for entry in &manifest.segments {
-                if !filter.may_match_segment(&entry.stats) {
-                    pruned += 1;
-                    continue;
-                }
-                scanned += 1;
-                match self.lookup_path(entry, filter).await? {
-                    crate::path_index::PathLookup::Found(slice) => {
-                        candidates.extend(slice.trace_ids);
-                    }
-                    crate::path_index::PathLookup::Absent => {}
-                    crate::path_index::PathLookup::Unsupported => return Ok(None),
-                }
-            }
-        }
-        Ok(Some((scanned, pruned)))
     }
 
     /// Column files of the segments that hold at least one candidate trace,

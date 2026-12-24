@@ -12,3 +12,7 @@ __pycache__/
 # Client dependencies and build output.
 clients/typescript/node_modules/
 clients/typescript/dist/
+
+# Self-host generated env and local Caddy root certificate.
+.env.selfhost
+.tracelake-caddy-root.crt

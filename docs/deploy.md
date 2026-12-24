@@ -52,37 +52,40 @@ checks `GET /health` every 30 seconds. Its defaults are:
 | `TRACELAKE_DATA_DIR` | `/data` |
 | `TRACELAKE_UI_DIR` | `/app/ui` |
 
-## Expose it with auth and TLS
+## One-command self-host with TLS
 
-Set an admin bearer token before binding a public interface. Tenant-scoped
-tokens use `tenant:token` for read and write, or `tenant:token:read` for reads.
+For a single production instance, run the bundled Caddy + TraceLake Compose
+stack:
+
+```bash
+./deploy/selfhost.sh traces.example.com
+```
+
+The script generates a bearer token into `.env.selfhost` (mode 600, gitignored),
+starts Caddy and TraceLake, waits for readiness, and prints the HTTPS URL.
+
+- Point the domain's DNS at the host and allow ports 80 and 443 so Caddy can
+  obtain and renew a public ACME certificate.
+- For a local TLS test, run `./deploy/selfhost.sh localhost`. Caddy uses its
+  internal CA and the script exports the root certificate to
+  `.tracelake-caddy-root.crt`; test with
+  `curl --cacert .tracelake-caddy-root.crt https://localhost/health`.
+- Caddy terminates TLS, redirects HTTP to HTTPS, gzip/zstd-compresses
+  responses, and adds HSTS and browser security headers. The TraceLake
+  container stays on the Compose network and remains bound to loopback
+  `127.0.0.1:${TRACELAKE_PORT:-8080}` for local health checks.
+- Override ports with `TRACELAKE_HTTP_PORT`, `TRACELAKE_HTTPS_PORT`, and
+  `TRACELAKE_PORT` if 80/443 are unavailable.
+- Re-run the same command or `docker compose -f compose.yaml -f compose.tls.yaml
+  up -d` to update. Edit `.env.selfhost` to change the token or storage settings.
+- Clients send `Authorization: Bearer $TRACELAKE_API_TOKEN`. The viewer asks
+  for the token and stores it in the browser only.
+
+For a plain HTTP loopback development server instead:
 
 ```bash
 export TRACELAKE_API_TOKEN="$(openssl rand -hex 32)"
-export TRACELAKE_BIND=0.0.0.0
-export TRACELAKE_PORT=8080
 docker compose up --build -d
-```
-
-Clients send `Authorization: Bearer $TRACELAKE_API_TOKEN`. The viewer asks for
-the token and stores it in the browser only.
-
-TraceLake does not terminate TLS itself. Put a reverse proxy in front of it.
-With Caddy on the same Compose network, map a domain and use
-[deploy/Caddyfile.example](../deploy/Caddyfile.example):
-
-```bash
-docker network create tracelake-edge
-docker network connect --alias tracelake tracelake-edge tracelake-tracelake-1
-
-TRACELAKE_DOMAIN=traces.example.com \
-docker run --rm -d --name tracelake-caddy \
-  --network tracelake-edge \
-  -p 80:80 -p 443:443 \
-  -e TRACELAKE_DOMAIN \
-  -v "$PWD/deploy/Caddyfile.example:/etc/caddy/Caddyfile:ro" \
-  -v caddy-data:/data -v caddy-config:/config \
-  caddy:2
 ```
 
 On a platform with managed TLS, terminate TLS at the load balancer or point
@@ -90,20 +93,89 @@ the platform's domain at the container's `8080` port. Keep the writer at one
 replica. Run readers at `TRACELAKE_READ_ONLY=1` behind the load balancer if
 read traffic needs more than one process.
 
+The Rust server itself does not listen for TLS. The bundled Caddy sidecar is
+the supported self-hosted TLS termination path; operating system package or
+proxy upgrades are handled by replacing the `caddy:2` image.
+
+## Encryption at rest
+
+TraceLake does not implement its own storage encryption. Use the storage
+layer's encryption; Compose is wired to pass the relevant settings through.
+
+### Local volume
+
+The data volume contains the SlateDB hot store and published segments. Put it
+on an encrypted filesystem:
+
+- Linux: LUKS-encrypted block device mounted at e.g. `/mnt/encrypted`.
+- macOS: FileVault-encrypted disk.
+- Cloud VM: encrypted EBS/GCE Persistent Disk/Azure managed disk.
+
+Bind an encrypted path with `TRACELAKE_DATA_PATH`:
+
+```bash
+TRACELAKE_DATA_PATH=/mnt/encrypted/tracelake \
+TRACELAKE_STORE=local \
+./deploy/selfhost.sh traces.example.com
+```
+
+`TRACELAKE_DATA_PATH` is written to `.env.selfhost` on first run. Backups of
+the data directory or volume must also be encrypted.
+
+### S3 or S3-compatible storage
+
+`compose.yaml` forwards the object store encryption variables. For SSE-S3:
+
+```bash
+TRACELAKE_STORE=s3 \
+TRACELAKE_BUCKET=tracelake \
+TRACELAKE_REGION=us-east-1 \
+AWS_SERVER_SIDE_ENCRYPTION=AES256 \
+./deploy/selfhost.sh traces.example.com
+```
+
+For SSE-KMS, set `AWS_SERVER_SIDE_ENCRYPTION=aws:kms` (or
+`aws:kms:dsse`) and `AWS_SSE_KMS_KEY_ID=<key-id>`; optional
+`AWS_SSE_BUCKET_KEY_ENABLED=true`. SSE-C is available through
+`AWS_SERVER_SIDE_ENCRYPTION=sse-c` and `AWS_SSE_CUSTOMER_KEY_BASE64`; the
+customer key must be stored outside the container and off-host in a secrets
+manager. `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE` are also forwarded
+for workload identity.
+
+### GCS
+
+GCS encrypts objects by default with Google-managed keys. Configure a
+customer-managed encryption key (CMEK) on the bucket when required; TraceLake
+uses the provider credential chain (`GOOGLE_APPLICATION_CREDENTIALS` and
+ADC).
+
+No application-level key management is performed by TraceLake, so `/metrics`
+and the server process never hold encryption keys for S3/GCS. The local
+volume path relies on the host's filesystem encryption and disk lock; keep
+the host and backup encryption keys outside the TraceLake container.
+
+## Legacy Caddy example
+
+[deploy/Caddyfile.example](../deploy/Caddyfile.example) is kept for external
+proxy deployments. The maintained self-host Caddyfile is
+[deploy/Caddyfile](../deploy/Caddyfile).
+
 ## Run with S3 or GCS
 
 For S3, set the bucket and region and use the provider credential chain
-(`AWS_*`, workload identity, or instance role). Compose forwards `AWS_*` from
-the host environment when set. `TRACELAKE_ENDPOINT` selects an S3-compatible
-endpoint such as MinIO.
+(`AWS_*`, workload identity, or instance role). Compose forwards the
+`AWS_*` credentials and server-side encryption settings from the host
+environment when set. `TRACELAKE_ENDPOINT` selects an S3-compatible endpoint
+such as MinIO.
 
 ```bash
 TRACELAKE_STORE=s3 \
 TRACELAKE_BUCKET=tracelake \
 TRACELAKE_REGION=us-east-1 \
 TRACELAKE_PREFIX=tracelake \
+AWS_SERVER_SIDE_ENCRYPTION=AES256 \
 TRACELAKE_API_TOKEN="$TRACELAKE_API_TOKEN" \
-docker compose up --build -d
+./deploy/selfhost.sh traces.example.com
 ```
 
 For GCS, set `TRACELAKE_STORE=gcs` and `TRACELAKE_BUCKET` and use

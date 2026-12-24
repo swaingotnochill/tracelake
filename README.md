@@ -33,6 +33,19 @@ curl -fsS http://127.0.0.1:8080/health
 ```
 
 Open `http://127.0.0.1:8080/ui`. Data is kept in the `tracelake-data` volume.
+
+For a self-hosted HTTPS instance in one command:
+
+```bash
+./deploy/selfhost.sh traces.example.com
+```
+
+That generates an API token in `.env.selfhost` and starts TraceLake behind
+Caddy with automatic ACME TLS (or a local CA for `localhost`), HSTS, and
+security headers. For encryption at rest, point `TRACELAKE_DATA_PATH` at an
+encrypted filesystem or use S3 SSE/KMS settings forwarded by Compose; see
+[docs/deploy.md](docs/deploy.md#encryption-at-rest).
+
 For a source checkout without Docker:
 
 ```bash

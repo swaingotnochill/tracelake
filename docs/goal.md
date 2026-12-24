@@ -88,9 +88,10 @@ that instance, and record the endpoint and operator steps.
   `createTraceLakeClient`; `clients/python` is a dependency-free Python client.
   Both have mock-transport tests for auth, JSON bodies, URL encoding, errors,
   pagination, records, evals, and metrics.
-- **TLS and encryption at rest** remain deployment controls for v0.1: terminate
-  TLS at a reverse proxy or platform and enable encryption on the volume or
-  object store.
+- **TLS and encryption at rest** are one-command self-hostable: `deploy/selfhost.sh`
+  starts Caddy + TraceLake with automatic HTTPS (ACME for a public domain or
+  local CA for localhost), and Compose supports encrypted paths via
+  `TRACELAKE_DATA_PATH` plus S3 SSE/KMS environment forwarding.
 
 ### 5. Operational metrics and span late keys: done
 
@@ -141,6 +142,18 @@ and reporting rules in [benchmarks.md](benchmarks.md).
    commit each verified unit with its evidence.
 
 ## Progress log
+
+### 2026-12-24
+
+- Added one-command TLS self-hosting in `deploy/selfhost.sh` + `compose.tls.yaml`:
+  generated API token, Caddy automatic HTTPS or local CA, HSTS/security headers,
+  health wait, and local root-certificate export. Compose now supports an
+  encrypted host path via `TRACELAKE_DATA_PATH` and forwards S3 SSE/KMS envs.
+- Extended indexed path-filtered span aggregation to multi-segment and hot+cold
+  layered traces using path-index span documents + summary span ids and segment
+  columns, with a pack fallback only for unsupported predicates/legacy segments.
+- Verified layered search without trace packs across structural, text-index,
+  and path-indexed filters.
 
 ### 2026-12-23
 

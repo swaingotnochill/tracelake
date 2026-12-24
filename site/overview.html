@@ -60,7 +60,11 @@
 <p>Run the server and viewer with Docker Compose:</p>
 <pre><code class="language-bash">docker compose up --build -d
 curl -fsS http://127.0.0.1:8080/health</code></pre>
-<p>Open <code>http://127.0.0.1:8080/ui</code>. Data is kept in the <code>tracelake-data</code> volume. For a source checkout without Docker:</p>
+<p>Open <code>http://127.0.0.1:8080/ui</code>. Data is kept in the <code>tracelake-data</code> volume.</p>
+<p>For a self-hosted HTTPS instance in one command:</p>
+<pre><code class="language-bash">./deploy/selfhost.sh traces.example.com</code></pre>
+<p>That generates an API token in <code>.env.selfhost</code> and starts TraceLake behind Caddy with automatic ACME TLS (or a local CA for <code>localhost</code>), HSTS, and security headers. For encryption at rest, point <code>TRACELAKE_DATA_PATH</code> at an encrypted filesystem or use S3 SSE/KMS settings forwarded by Compose; see <a href="deploy.html#encryption-at-rest">docs/deploy.md</a>.</p>
+<p>For a source checkout without Docker:</p>
 <pre><code class="language-bash">cargo run --release -p tracelake-server</code></pre>
 <p>It listens on <code>http://127.0.0.1:8080</code> and writes to <code>./tracelake-data</code>. The deployment guide covers auth, TLS, S3/GCS, health probes, and upgrades at <a href="deploy.html">docs/deploy.md</a>. Ingest a span:</p>
 <pre><code class="language-bash">curl -sS http://127.0.0.1:8080/v1/spans \

@@ -21,6 +21,8 @@ pub enum PathLookup {
 pub struct PathSlice {
     pub trace_ids: BTreeSet<String>,
     pub entry: PathEntry,
+    /// Number of span documents the entry was decoded against.
+    pub doc_count: u32,
 }
 
 impl TraceLakeReader {
@@ -80,6 +82,7 @@ impl TraceLakeReader {
             return Ok(PathLookup::Found(PathSlice {
                 trace_ids: BTreeSet::new(),
                 entry: path_entry,
+                doc_count: directory.doc_count,
             }));
         }
 
@@ -114,6 +117,7 @@ impl TraceLakeReader {
         Ok(PathLookup::Found(PathSlice {
             trace_ids,
             entry: path_entry,
+            doc_count: directory.doc_count,
         }))
     }
 

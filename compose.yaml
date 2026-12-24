@@ -23,9 +23,15 @@ services:
       - AWS_SESSION_TOKEN
       - AWS_REGION
       - AWS_DEFAULT_REGION
+      - AWS_SERVER_SIDE_ENCRYPTION
+      - AWS_SSE_KMS_KEY_ID
+      - AWS_SSE_BUCKET_KEY_ENABLED
+      - AWS_SSE_CUSTOMER_KEY_BASE64
+      - AWS_ROLE_ARN
+      - AWS_WEB_IDENTITY_TOKEN_FILE
       - GOOGLE_APPLICATION_CREDENTIALS
     volumes:
-      - tracelake-data:/data
+      - "${TRACELAKE_DATA_PATH:-tracelake-data}:/data"
     restart: unless-stopped
 
 volumes:

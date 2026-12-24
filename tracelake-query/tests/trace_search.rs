@@ -1105,3 +1105,37 @@ async fn status_and_model_search_do_not_read_trace_packs() {
     assert_eq!(modelled.total, 1);
     assert_eq!(modelled.traces[0].trace_id, "trace-001");
 }
+
+#[tokio::test]
+async fn layered_searches_do_not_read_trace_packs() {
+    let layers = corpus(5);
+    let traces = merged(&layers, &[]);
+    let (store, db) = layered_store(&layers, &[]).await;
+    let manifest = read_manifest(&store, BASE_PATH, TENANT, NAMESPACE)
+        .await
+        .expect("manifest reads")
+        .expect("manifest exists");
+    for entry in &manifest.segments {
+        let pack = entry
+            .files
+            .iter()
+            .find(|file| file.kind == SegmentFileKind::TracePack)
+            .expect("trace pack exists");
+        store
+            .delete(&slatedb::object_store::path::Path::from(pack.path.as_str()))
+            .await
+            .expect("trace pack deleted");
+    }
+    let reader = TraceLakeReader::new(db, store, BASE_PATH);
+    for (filters, keep) in filter_cases() {
+        let indexed_path = filters["filter"]["predicate"]["op"] != "text";
+        let text_query = filters["text_query"].is_null();
+        if !indexed_path || !text_query {
+            continue;
+        }
+        let want = expected(&traces, &keep, &start_value(), true);
+        let (got, last) = walk(&reader, &filters, 7).await;
+        assert_eq!(got, want, "filters {filters}");
+        assert_eq!(last.total, want.len(), "total for {filters}");
+    }
+}

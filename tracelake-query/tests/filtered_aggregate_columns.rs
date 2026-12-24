@@ -202,6 +202,13 @@ async fn columns_include_spans_from_pruned_segments_of_a_matching_trace() {
         .unwrap();
     compact(&source, &store).await;
 
+    let manifest = read_manifest(&store, BASE_PATH, TENANT, NAMESPACE)
+        .await
+        .unwrap()
+        .unwrap();
+    for entry in &manifest.segments {
+        delete_file(&store, entry, SegmentFileKind::TracePack).await;
+    }
     let cold = TraceLakeReader::new(
         TraceLakeDb::open_in_memory("/columns-pruned-cold")
             .await
@@ -231,6 +238,114 @@ async fn columns_include_spans_from_pruned_segments_of_a_matching_trace() {
     assert_eq!(result.rows[0]["sum_cost_usd"], json!(3.0));
     assert_eq!(result.scanned_segments, 1);
     assert_eq!(result.pruned_segments, 1);
+}
+
+#[tokio::test]
+async fn layered_and_hot_traces_match_on_the_visible_newest_span() {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = TraceLakeDb::open_in_memory("/columns-layered-source")
+        .await
+        .unwrap();
+    source
+        .put_spans(&[
+            span(
+                "matched",
+                "root",
+                None,
+                1,
+                json!({"user_id": "bob"}),
+                "cold",
+                1.0,
+            ),
+            span("matched", "child", None, 2, json!({}), "cold", 2.0),
+            span(
+                "dropped",
+                "root",
+                None,
+                3,
+                json!({"user_id": "alice"}),
+                "old",
+                10.0,
+            ),
+            span(
+                "cold-only",
+                "root",
+                None,
+                4,
+                json!({"user_id": "alice"}),
+                "old",
+                20.0,
+            ),
+        ])
+        .await
+        .unwrap();
+    compact(&source, &store).await;
+    let manifest = read_manifest(&store, BASE_PATH, TENANT, NAMESPACE)
+        .await
+        .unwrap()
+        .unwrap();
+    for entry in &manifest.segments {
+        delete_file(&store, entry, SegmentFileKind::TracePack).await;
+    }
+
+    let hot = TraceLakeDb::open_in_memory("/columns-layered-hot")
+        .await
+        .unwrap();
+    hot.put_spans(&[
+        span(
+            "matched",
+            "root",
+            None,
+            5,
+            json!({"user_id": "alice"}),
+            "hot",
+            4.0,
+        ),
+        span(
+            "matched",
+            "late",
+            None,
+            6,
+            json!({"user_id": "bob"}),
+            "hot",
+            8.0,
+        ),
+        span(
+            "dropped",
+            "root",
+            None,
+            7,
+            json!({"user_id": "bob"}),
+            "hot",
+            40.0,
+        ),
+    ])
+    .await
+    .unwrap();
+    let result = TraceLakeReader::new(hot, store, BASE_PATH)
+        .aggregate_spans(
+            TENANT,
+            NAMESPACE,
+            &request(
+                alice(),
+                &[],
+                vec![
+                    AggregateMetric::Count,
+                    AggregateMetric::Sum {
+                        field: "cost_usd".into(),
+                    },
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+
+    // matched: hot root 4 + cold child 2 + hot late 8 = 3 spans, 14.
+    // dropped: the newer hot root is bob, so the old alice copy must not
+    // keep the trace in the result.
+    // cold-only: one cold span, 20.
+    assert_eq!(result.rows[0]["count"], json!(4));
+    assert_eq!(result.rows[0]["sum_cost_usd"], json!(34.0));
 }
 
 #[tokio::test]

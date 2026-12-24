@@ -56,6 +56,7 @@ docker compose up --build -d
 | Auth | Optional admin token and tenant-scoped read or write tokens |
 | Limits | Request size, query timeout, per-tenant concurrency and rate, result limit cap |
 | Operations | `/health` and `/health/live` probes, `/metrics` Prometheus endpoint, graceful SIGTERM/Ctrl-C shutdown, Docker image |
+| Self-host TLS and encryption | `./deploy/selfhost.sh <domain>` starts Caddy + TraceLake with automatic HTTPS, generated token, HSTS, and security headers; encrypted host paths or S3 SSE/KMS/GCS CMEK cover encryption at rest |
 
 ## What is not ready
 
@@ -64,28 +65,39 @@ These are known gaps, not hidden risks:
 - **GCS is configuration-tested only.** S3 was exercised against an
   S3-compatible emulator. A live GCS run is still required if GCS is the
   production store.
-- **Structural search hydrates layered traces from packs.** Status and model
-  filters on single-layer compacted traces are answered from segment summary
-  tables without reading trace packs. A trace split across several segments or
-  across hot and compacted layers is rebuilt from its trace packs, and legacy
-  segments without summaries build one from the pack once.
-- **Filtered span aggregation has a pack fallback.** Indexed single-span
-  `attributes.*` predicates read matching rows from segment `.columns` for cold
-  single-segment traces, and hot-only namespaces read the hot Parquet batch.
-  Hot-cold traces, multi-segment traces, and predicates that need span
-  attributes (`root`, `all`, `trace`, text, `contains`, negation) still hydrate
-  matching traces from packs. Both paths return exact results.
+- **Structural search uses summaries for ordinary filters; some custom filters
+  still decode packs.** Status, model, time, tag, score, and text filters on
+  single-layer and layered traces are answered from summary tables, layer
+  indexes, and text indexes without trace packs. A custom `attributes.*`
+  predicate the path index cannot answer (e.g. `contains_any`, `contains_all`,
+  or text on an unindexed path, or a truncated legacy index), a declared
+  `trace.*` rollup, or a legacy segment without a summary still decodes the
+  needed path values or spans from its pack.
+- **Filtered span aggregation uses columns across layers; unsupported filters
+  use packs.** Indexed single-span `attributes.*` predicates (`exists`, `eq`,
+  `ne`, ordering, `in`) read matching rows from segment `.columns` and hot
+  Parquet across any number of segments and hot+cold layers, using the path
+  index and summary span ids to keep the newest visible copy. Predicates or
+  scopes that need span attributes (`root`, `all`, `trace`, `contains`,
+  `contains_any`, `contains_all`, `text`), and legacy segments lacking a
+  summary or path index, still hydrate matching traces from packs. Both paths
+  return exact results.
 - **No SDKs beyond Python and TypeScript.** The TypeScript SDK is generated
   from the OpenAPI contract and the Python client covers spans, OTLP, search,
   aggregates, path schemas, tables, records, evals, retention, and compaction.
   Other clients use the JSON API (`openapi/tracelake.openapi.json`) or
   OTLP/HTTP.
 - **No threads, vector search, SQL, or multi-region replication.**
-- **No TLS is built in.** Terminate TLS at a reverse proxy or platform, as in
-  [deploy.md](deploy.md). Run one writer per data directory or bucket prefix and
-  use read-only replicas beside it.
-- **No encryption at rest of its own.** Delegate it to the object store or an
-  encrypted local volume.
+- **TLS is terminated by Caddy, not the Rust listener.** Run
+  `./deploy/selfhost.sh <domain>` for the bundled Caddy + TraceLake Compose
+  stack with automatic HTTPS, or terminate TLS at a platform proxy, as in
+  [deploy.md](deploy.md). Run one writer per data directory or bucket prefix
+  and use read-only replicas beside it.
+- **No encryption at rest of its own.** Use an encrypted local volume
+  (`TRACELAKE_DATA_PATH` on LUKS/FileVault/encrypted cloud disk), S3 SSE
+  (`AWS_SERVER_SIDE_ENCRYPTION` and optional KMS key), or GCS default/CMEK
+  encryption. Compose forwards the S3 encryption settings; TraceLake holds no
+  encryption keys.
 
 ## Versioning
 

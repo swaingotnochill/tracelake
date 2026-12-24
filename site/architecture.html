@@ -115,7 +115,7 @@
   → apply structural filters to each span
   → summarize each trace, sort by latest match, truncate to limit</code></pre>
 <p>The result is a list of <code>TraceSummary</code> objects, not full traces. A caller that needs payloads calls the fetch endpoint per trace.</p>
-<p>A structural search over single-layer compacted traces reads segment summary tables, not trace packs. Traces split across segments or hot and compacted layers are still rebuilt from packs. The time filter prunes at the segment level. Status and model filters are applied after the pack is decoded. A path index removes most of that cost when the query has a path filter, because it returns candidate trace ids. A text index narrows which spans survive the filter, but a query with only text still decodes the segment pack.</p>
+<p>A structural search reads segment summary tables and merges layered traces from their summary parts without trace packs. Custom path filters that the path index cannot answer and declared rollups may still decode attributes/spans from a pack. Filtered span aggregation uses segment columns across layers for indexed single-span <code>attributes.*</code> predicates, with a pack fallback for other predicate shapes. The time filter prunes at the segment level. Status and model filters are applied after the pack is decoded. A path index removes most of that cost when the query has a path filter, because it returns candidate trace ids. A text index narrows which spans survive the filter, but a query with only text still decodes the segment pack.</p>
 <h3 id="aggregate-spans">Aggregate spans</h3>
 <pre><code>POST /v1/spans/aggregate
   → unfiltered: read the `.columns` Parquet files and the hot spans as one
