@@ -53,7 +53,7 @@
 <article>
 <h1 id="tracelake">TraceLake</h1>
 <p>A database for LLM agent traces. Recent spans live in a hot store; older spans compact into immutable segments in the configured store. One trace is one block read, not a distributed row reconstruction. Text search, path filters, and columnar aggregation sit beside the trace store instead of in a second system.</p>
-<p>TraceLake is at version 0.1.0 and has no tagged release. Treat it as alpha.</p>
+<p>TraceLake is at version 0.1.0, tagged <code>v0.1.0</code>. Treat it as alpha.</p>
 <h2 id="what-it-does">What it does</h2>
 <ul><li><strong>Ingest</strong> spans from any LLM app over HTTP.</li><li><strong>Fetch</strong> a full trace tree with three range reads: header, directory, and the one block that holds the trace.</li><li><strong>Search</strong> prompts, outputs, tool errors, and custom attributes.</li><li><strong>Aggregate</strong> latency, cost, tokens, and scores over Parquet columns.</li><li><strong>Store side data</strong> in typed tables, including inspect-ai eval samples.</li><li><strong>Explore</strong> traces in the bundled web viewer at <code>/ui</code>.</li><li><strong>Receive</strong> OpenTelemetry traces over OTLP/HTTP, protobuf or JSON.</li></ul>
 <p>One process owns the hot store and serves the JSON API; read-only processes can serve reads beside it. With a remote store, object storage is the source of truth and local disk is a disposable cache. With the local store, the data directory is the source of truth.</p>

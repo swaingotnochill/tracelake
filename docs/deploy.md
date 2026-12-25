@@ -245,10 +245,12 @@ also accepts `--api-token` or `TRACELAKE_API_TOKEN` for a secured server. See
 
 ## Container publishing
 
-`.github/workflows/release.yml` builds and pushes a container image to
-`ghcr.io/<owner>/<repo>` for every tag matching `v*`, and on manual dispatch
-with a `sha-<commit>` tag. Until the first tag is pushed, build locally with the
-commands above. The image is a normal OCI container and runs on Fly.io, Render,
-Railway, AWS App Runner, ECS, Kubernetes, or any host with Docker; attach a
-persistent volume for `local` storage or provide S3/GCS credentials for remote
-storage.
+`.github/workflows/release.yml` builds and pushes a multi-platform container
+image (`linux/amd64` and `linux/arm64`, built on native runners and merged into
+one image index) to `ghcr.io/<owner>/<repo>` for every tag matching `v*`, and
+on manual dispatch with a `sha-<commit>` tag. Each platform is pushed by digest
+with provenance and SBOM attestations before the index is created. Until the
+first tag is pushed, build locally with the commands above. The image is a
+normal OCI container and runs on Fly.io, Render, Railway, AWS App Runner, ECS,
+Kubernetes, or any host with Docker; attach a persistent volume for `local`
+storage or provide S3/GCS credentials for remote storage.

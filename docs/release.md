@@ -1,10 +1,11 @@
 # Release
 
-TraceLake is at version 0.1.0. There is no tagged release and no published
-crate. The `main` branch is the release. A container image can be built locally
-from the root `Dockerfile`, and `.github/workflows/release.yml` publishes one to
-`ghcr.io/<owner>/<repo>` on `v*` tags. This document states what that means,
-what a release must prove, and what an operator must know before running it.
+TraceLake is at version 0.1.0, tagged `v0.1.0`. No crate is published. A
+container image can be built locally from the root `Dockerfile`, and
+`.github/workflows/release.yml` publishes a multi-platform image
+(`linux/amd64`, `linux/arm64`) to `ghcr.io/<owner>/<repo>` on `v*` tags. This
+document states what that means, what a release must prove, and what an
+operator must know before running it.
 
 ## Current state
 
@@ -12,11 +13,11 @@ what a release must prove, and what an operator must know before running it.
 |---|---|
 | Version | `0.1.0` in every workspace crate |
 | Stage | Alpha |
-| Tag | None |
+| Tag | `v0.1.0` |
 | Branch | `main` |
 | Artifact | `tracelake-server` binary and OCI image built from the root `Dockerfile` |
 | Crates.io | Not published |
-| Container | Root `Dockerfile`; published on `v*` tags by `release.yml` |
+| Container | Root `Dockerfile`; multi-platform image published on `v*` tags by `release.yml` (`linux/amd64`, `linux/arm64`) |
 | License | Apache-2.0 |
 
 Both `cargo install --path tracelake-server` and `cargo install --path .` install
@@ -153,9 +154,12 @@ Then:
 5. Confirm the audit exceptions in `.cargo/audit.toml` are still accurate.
 6. Confirm the working tree is clean and the commit is the one you intend to
    tag.
-7. Tag `v0.1.0` and write release notes from `CHANGELOG.md` and the commit
-   log. The initial Unreleased section records this readiness wave.
+7. Tag `v0.1.0` and create the GitHub release with notes from `CHANGELOG.md`
+   and the commit log. The `[0.1.0]` section records this readiness wave.
 8. Attach the benchmark scorecards and the commit hash to the release notes.
+9. Wait for `release.yml` to publish the image index and confirm both
+   `linux/amd64` and `linux/arm64` manifests are listed in
+   `docker buildx imagetools inspect ghcr.io/<owner>/<repo>:<tag>`.
 
 CI runs the same core checks:
 
@@ -165,6 +169,7 @@ CI runs the same core checks:
 | `ci.yml` (Miri) | `cargo +nightly miri test -p tracelake-core`, non-blocking |
 | `kani.yml` | `cargo kani -p tracelake-core -p tracelake-query` default tier on core or query changes |
 | `audit.yml` | RustSec advisories on lockfile changes and weekly |
+| `release.yml` | on `v*` tags: tag/version check, full `ci.yml`, and a native `linux/amd64` + `linux/arm64` image build pushed by digest then merged into one image index with provenance and SBOM |
 
 ## Deployment
 
