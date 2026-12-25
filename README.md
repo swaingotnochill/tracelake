@@ -5,7 +5,7 @@ compact into immutable segments in the configured store. One trace is one block
 read, not a distributed row reconstruction. Text search, path filters, and columnar
 aggregation sit beside the trace store instead of in a second system.
 
-TraceLake is at version 0.1.0 and has no tagged release. Treat it as alpha.
+TraceLake is at version 0.1.0, tagged `v0.1.0`. Treat it as alpha.
 
 ## What it does
 

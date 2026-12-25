@@ -5,7 +5,7 @@ store and compacts older spans into immutable segments in the configured store.
 A trace pack makes "give me this trace" a few range reads; separate column,
 text, and path files serve search and aggregation.
 
-The project is at version 0.1.0 and has no tagged release. Start with the
+The project is at version 0.1.0, tagged `v0.1.0`. Start with the
 architecture if you are evaluating it, the API if you are integrating, and the
 deploy guide if you are running it.
 
