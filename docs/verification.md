@@ -175,10 +175,14 @@ non-blocking) on `tracelake-core`.
   this is deliberate, not a coverage cut. Four harness groups exceed the PR CI
   solver budget and sit behind `--features heavy-proofs`: timestamp round-trip
   and ordering, merge L3/L4, trace-pack corruption, and record-pack corruption.
-  The timestamp ordering harness alone ran for six hours on the x86_64 GitHub
-  runner without finishing (the workflow was cancelled at GitHub's job limit,
-  and the other heavy harnesses likewise do not finish in minutes), so they
-  are recorded as KANI HARNESS, not PROVEN, until a run completes.
+  Measurements from the v0.1.0 audit (Apple Silicon, 8 GiB, Kani 0.68, CBMC
+  6.11): the timestamp ordering harness ran six hours on the x86_64 GitHub
+  runner before the job limit cancelled it; a parse-based round-trip variant
+  exhausts memory (CBMC status 15) after about three minutes; a single merge L3
+  harness exceeded thirty minutes after the query build; and the pack corruption
+  harnesses were still in symbolic execution after seven minutes even with the
+  CRC stubbed out, because std's UTF-8 validation runs over symbolic-length id
+  slices. They are recorded as KANI HARNESS, not PROVEN, until a run completes.
 - Fuzzing with `cargo-fuzz` targets over the three parsers is planned. Miri
   already runs in CI on `tracelake-core` as a non-blocking nightly job; it is
   insurance because the codebase has no `unsafe` today.
